@@ -276,6 +276,50 @@ fn brace_limit_is_an_explicit_error() {
     assert!(!dir.path().join("AFTER").exists());
 }
 
+/// R2-B2 (review round 2): brace output is bounded in bytes per command, so
+/// long words fail with the D-BR error instead of exhausting memory. Run
+/// under a 512 MiB address-space limit (Linux); before the fix rfb-0003
+/// aborted with SIGABRT under 2 GiB.
+#[cfg(target_os = "linux")]
+#[test]
+fn brace_output_is_bounded_under_a_memory_limit() {
+    use std::os::unix::process::CommandExt;
+    unsafe extern "C" {
+        fn setrlimit(resource: i32, rlim: *const [u64; 2]) -> i32;
+    }
+    const RLIMIT_AS: i32 = 9;
+    let long_word = format!("/bin/true {}{{1..150000}}; /bin/touch AFTER", "p".repeat(2000));
+    let product = format!("/bin/true {}; /bin/touch AFTER", "{a,b}".repeat(1000));
+    let wide = format!(
+        "/bin/true {0}{{1..100000}} {0}{{1..100000}}; /bin/touch AFTER",
+        "q".repeat(100)
+    );
+    for script in [long_word, product, wide] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("oxsh"));
+        cmd.current_dir(dir.path()).args(["-c", &script]);
+        // SAFETY: setrlimit is async-signal-safe; the array matches
+        // `struct rlimit` (two rlim_t = u64) on Linux.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setrlimit(RLIMIT_AS, &[512 << 20, 512 << 20]) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Command::from_std(cmd)
+            .timeout(std::time::Duration::from_secs(60))
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains(
+                "brace expansion would produce more than 262144 words or 16777216 bytes",
+            ));
+        assert!(!dir.path().join("AFTER").exists());
+    }
+}
+
 #[test]
 fn redirect_target_must_be_exactly_one_field() {
     // D4: zero or several fields are an ambiguous redirect; nothing runs or is written (I5).

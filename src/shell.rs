@@ -1,4 +1,4 @@
-use crate::expand::{self, ExpandCtx, ExpandError, Field, Interrupted, RedirectTarget};
+use crate::expand::{self, BraceBudget, ExpandCtx, ExpandError, Field, Interrupted, RedirectTarget};
 use crate::syntax::parse::{self as sparse, Arg, ChainOp, Item, RedirKind, Stage, StageItem};
 use crate::syntax::{self, OpKind, Token};
 use crate::{builtins, config::Config, context, executor, parser, prompt::OxshPrompt, scripting, structured};
@@ -252,11 +252,15 @@ fn d5_violation(
 /// Expand one argument position. D1(b) cut words and unquoted alias-body
 /// words that expand to a single empty field produce no field (main parity,
 /// see the empty-argument table in docs/design/expansion.md).
-fn expand_arg(a: &Arg, ctx: &mut dyn ExpandCtx) -> Result<Vec<Field>, ExpandError> {
+fn expand_arg(
+    a: &Arg,
+    ctx: &mut dyn ExpandCtx,
+    budget: &mut BraceBudget,
+) -> Result<Vec<Field>, ExpandError> {
     match a {
         Arg::OpText(k) => Ok(vec![Field::op_text(*k)]),
         Arg::Word { word, from_alias } => {
-            let f = expand::expand_word(word, ctx)?;
+            let f = expand::expand_word_in(word, ctx, budget)?;
             let single_empty = f.len() == 1 && f.first().is_some_and(|x| x.as_str().is_empty());
             if single_empty && (word.is_cut() || (*from_alias && !word.has_quoted())) {
                 return Ok(Vec::new());
@@ -267,7 +271,11 @@ fn expand_arg(a: &Arg, ctx: &mut dyn ExpandCtx) -> Result<Vec<Field>, ExpandErro
 }
 
 /// Expand a stage into an executor command, in source order.
-fn build_command(st: &Stage, ctx: &mut dyn ExpandCtx) -> Result<parser::Command, ExpandError> {
+fn build_command(
+    st: &Stage,
+    ctx: &mut dyn ExpandCtx,
+    budget: &mut BraceBudget,
+) -> Result<parser::Command, ExpandError> {
     let mut cmd = parser::Command {
         args: Vec::new(),
         stdin_redirect: None,
@@ -280,10 +288,10 @@ fn build_command(st: &Stage, ctx: &mut dyn ExpandCtx) -> Result<parser::Command,
         match item {
             StageItem::Arg(a) => cmd
                 .args
-                .extend(expand_arg(a, ctx)?.into_iter().map(Field::into_string)),
+                .extend(expand_arg(a, ctx, budget)?.into_iter().map(Field::into_string)),
             StageItem::MergeStderr => cmd.merge_stderr = true,
             StageItem::Redirect { kind, target } => {
-                let t = RedirectTarget::from_fields(expand_arg(target, ctx)?)?.into_string();
+                let t = RedirectTarget::from_fields(expand_arg(target, ctx, budget)?)?.into_string();
                 match kind {
                     RedirKind::In => cmd.stdin_redirect = Some(t),
                     RedirKind::Out => cmd.stdout_redirect = Some(parser::Redirect::Truncate(t)),
@@ -935,8 +943,10 @@ impl Shell {
                 vars: &self.shell_vars,
                 glob: self.config.shell.glob,
             };
+            // D-BR: one brace-output budget for the whole pipeline.
+            let mut budget = BraceBudget::default();
             for st in &stages {
-                match build_command(st, &mut ctx) {
+                match build_command(st, &mut ctx, &mut budget) {
                     Ok(c) => cmds.push(c),
                     Err(e) => return self.expand_failed(e),
                 }
@@ -1020,8 +1030,9 @@ impl Shell {
             }
             ExpandError::BraceLimit => {
                 eprintln!(
-                    "oxsh: brace expansion would produce more than {} words; the command and the rest of the line were not run",
-                    expand::MAX_BRACE_FIELDS
+                    "oxsh: brace expansion would produce more than {} words or {} bytes; the command and the rest of the line were not run",
+                    expand::MAX_BRACE_FIELDS,
+                    expand::MAX_BRACE_BYTES
                 );
                 self.last_exit_code = 1;
                 Flow::Stop
