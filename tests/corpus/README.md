@@ -6,10 +6,11 @@ Versioned shell-behaviour cases for the lexer/expander (issue #10), run by
 
 | File | Cases | Source |
 |---|---|---|
-| `maintainer.jsonl` | 1,039 | maintainer corpus: #28 review rounds, historical regressions, curated findings |
+| `maintainer.jsonl` | 1,067 | maintainer corpus: #28 review rounds, historical regressions, curated findings; `c2-*` from the PR #33 round-1 review (B1–B3) |
 | `validator.jsonl` | 155 | adversarial validator, written before the implementation |
 | `advocate.jsonl` | 215 | adversarial advocate (main-compatibility objections) |
-| `refuter.jsonl` | 298 | adversarial refuter (invariant violations, I1–I6) |
+| `refuter.jsonl` | 325 | adversarial refuter (invariant violations, I1–I6); `rfa-01xx` from the PR #33 round-1 review |
+| `pty/refuter.jsonl` | 13 | the refuter's round-1 Ctrl-C cases, run through a PTY by `tests/interactive_signals.rs` (`pty_corpus`), not by the corpus runner |
 
 ## Running
 
@@ -20,11 +21,19 @@ OXSH_CORPUS_FILTER=rf-02 cargo test --test corpus_runner -- --nocapture
 
 The summary (file, class, pass/fail/skip counts) is printed to stderr. Knobs:
 `OXSH_CORPUS_FILTER` (substring of the case id), `OXSH_CORPUS_JOBS` (parallel runs,
-default min(cores, 8)), `OXSH_CORPUS_RECORD=path` (write observations as JSONL).
+default min(cores, 8)), `OXSH_CORPUS_RECORD=path` (write observations as JSONL),
+`OXSH_CORPUS_BIN=path` (run another build, e.g. main, to classify new cases; never in CI).
 
 The scripts are adversarial shell input (they create, truncate and delete files in
 their fixture directory). Each case runs in a fresh temporary directory with a clean
-environment, but developers should run the corpus inside a sandbox.
+environment, in its own process group (killed with SIGKILL when the case ends or
+times out, so no background job outlives it) and, on Linux, under resource limits
+(30 s CPU, 256 MiB file size, 4 GiB address space, no core files). Developers should
+still run the corpus inside a sandbox.
+
+The runner refuses (fails without running) any case whose script or arguments
+contain `--setup`, `--init` or `--init-force`: those flags write the user's config
+or `/etc/shells` (debt B17). Cases that exercise them stay in the corpus as `skip`.
 
 ## Case schema
 
@@ -42,7 +51,7 @@ One JSON object per line:
   `LANG=C.UTF-8`, `TERM=dumb`, stdin `/dev/null`, cwd `<T>/work`, 10 s limit.
 - `expect`: any of `rc`, `rc_not`, `stdout` (or `stdout_lines`, sorted lines, when a
   background job's `[bg] pid=N` notice races with output; or `stdout_len` +
-  `stdout_fnv64` for long output), `stdout_contains`, `stdout_absent`, `stderr_absent`,
+  `stdout_fnv64` for long output), `stdout_contains`, `stdout_absent`, `stderr_contains`, `stderr_absent`,
   `stderr_nonempty`, `work` and `home` (every file: first 200 bytes, lossy UTF-8; an
   empty directory is `"dir/": null`), `files_present`, `files_absent`, `file_equals`,
   `file_max_lines` (`~/name` means HOME), `no_new_files`, `home_unchanged`, `max_ms`.
@@ -56,6 +65,12 @@ One JSON object per line:
   that hang until killed as on main). Skips are counted in the summary.
 
 A case with neither `expect` nor `skip` is unresolved and fails the test.
+
+PTY cases (`pty/*.jsonl`) have `steps` instead of `script`: `["type", line]` (typed
+and sent with Enter), `["wait", seconds]`, `["ctrl_c", null]`. The last `type` step
+that prints `MARK` is the status probe; the harness replaces it with its own marked
+probe. `expect` keys: `after_status` (`$?` after the interrupt), `after_stdout_contains`
+(in the probe line, which also prints `X=[$X]`), `files_absent`, `file_equals`.
 
 ## Changing an expectation
 
