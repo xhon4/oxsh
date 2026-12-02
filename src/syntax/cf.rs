@@ -611,6 +611,33 @@ mod tests {
         assert!(p("if c then x fi").is_ok());
     }
 
+    /// CF2: random soups of keywords, words and operators always give a
+    /// list or an error (no panic), deterministically.
+    #[test]
+    fn keyword_soups_never_panic() {
+        const V: [&str; 20] = [
+            "if", "then", "elif", "else", "fi", "while", "do", "done", "for", "in", "i", ";", "&&",
+            "||", "|", ">", "f", "'fi'", "$X", "&",
+        ];
+        let mut x: u64 = 0x5eed;
+        for _ in 0..3000 {
+            let mut s = String::new();
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            for _ in 0..(x % 40) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s += V[(x % V.len() as u64) as usize];
+                s += " ";
+            }
+            let toks = lex(&s).unwrap();
+            let a = parse(&toks, &s).map(|l| show(&l));
+            assert_eq!(a, parse(&toks, &s).map(|l| show(&l)), "{s}");
+        }
+    }
+
     #[test]
     fn nesting_is_bounded() {
         let nest = |n: usize| format!("{}x{}", "if a; then ".repeat(n), "; fi".repeat(n));
