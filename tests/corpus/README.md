@@ -9,7 +9,7 @@ Versioned shell-behaviour cases for the lexer/expander (issue #10), run by
 | `maintainer.jsonl` | 1,085 | maintainer corpus: #28 review rounds, historical regressions, curated findings; `c2-*` from the PR #33 round-1 review (B1–B3); `c3-*` from round 2 (R2-B1, R2-B2, the D5 disclosure list) |
 | `validator.jsonl` | 155 | adversarial validator, written before the implementation |
 | `advocate.jsonl` | 215 | adversarial advocate (main-compatibility objections) |
-| `refuter.jsonl` | 331 | adversarial refuter (invariant violations, I1–I6); `rfa-01xx` from the PR #33 round-1 review, `rfb-*` from round 2 |
+| `refuter.jsonl` | 360 | adversarial refuter (invariant violations, I1–I6); `rfa-01xx` from the PR #33 round-1 review, `rfb-*` from round 2, `rfc-*` from round 3 |
 | `pty/refuter.jsonl` | 13 | the refuter's round-1 Ctrl-C cases, run through a PTY by `tests/interactive_signals.rs` (`pty_corpus`), not by the corpus runner |
 
 ## Running
