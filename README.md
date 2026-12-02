@@ -120,7 +120,14 @@ cd oxsh
 ./install.sh
 ```
 
-This builds the release binary, copies it to `/usr/local/bin`, generates `~/.oxshrc`, and registers oxsh in `/etc/shells`.
+`install.sh` must be run as your normal user (never with `sudo`). It checks that `rustc` meets the minimum version before building, builds with `cargo build --release --locked`, and copies the binary to `/usr/local/bin` (`INSTALL_DIR=...` to change it), using `sudo` only for that copy and only when you cannot write to the directory.
+
+- A root-owned location (the default, `/usr/local/bin`): it then runs `oxsh --setup`, which writes `~/.oxshrc` if missing and adds oxsh to `/etc/shells` through `sudo`.
+- A directory you own (for example `INSTALL_DIR=$HOME/.local/bin ./install.sh`): no `sudo` at all; it only runs `oxsh --init`. A binary your user can modify is never offered as a login shell.
+
+Neither the script nor `--setup` changes your login shell. They print the `chsh` command and how to switch back; try `oxsh` from your current shell first. Remember that oxsh cannot run script files yet (see Known Limitations), so tools that run `$SHELL script` will fail if oxsh is your login shell.
+
+`--init`, `--init-force` and `--setup` exit with a non-zero status when a step fails (no write access, no `/etc/shells`, `sudo` missing or denied), and `--setup` prints "Setup complete!" only when everything succeeded. `--setup` registers only the canonical path of the running binary, and only if every directory from `/` to the file is owned by root and not writable by your user or by everyone; temporary directories, your home directory, symlinks, and paths with spaces or control characters are refused with the reason. It never runs as root. On macOS, Homebrew prefixes are owned by your user and are therefore refused.
 
 On macOS, CI only type-checks the tree (`cargo check`); it does not build or run tests. `./install.sh` has not been functionally verified on macOS.
 
@@ -132,8 +139,9 @@ Not working yet: Windows does not currently compile ([#30](https://github.com/xh
 
 ```bash
 cargo build --release
-sudo cp target/release/oxsh /usr/local/bin/
+sudo install -m 755 target/release/oxsh /usr/local/bin/oxsh
 oxsh --init   # generate default config
+oxsh --setup  # optional: register in /etc/shells (see above)
 ```
 
 ### Running a single command
