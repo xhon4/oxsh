@@ -5,6 +5,10 @@
 #   INSTALL_DIR=~/.local/bin ./install.sh
 #                                     build, install without sudo, run `oxsh --init`
 #
+#   ./install.sh --dry-run            print what it would do; build and change nothing
+#   ./install.sh --uninstall [--dry-run] [--purge] [--yes]
+#                                     run `$INSTALL_DIR/oxsh --uninstall` (see ./install.sh --help)
+#
 # Run it with bash (`./install.sh` or `bash install.sh`), not `sh install.sh`.
 # A relative INSTALL_DIR is taken relative to the directory you run the script
 # from (not the repository); a literal leading `~` (your shell did not expand
@@ -36,6 +40,45 @@ ok()    { echo -e "${green} ✓  $1${reset}"; }
 warn()  { echo -e "${yellow} !  $1${reset}"; }
 fail()  { echo -e "${red} ✗  $1${reset}"; }
 
+usage() {
+    cat <<'USAGE'
+usage: ./install.sh [--dry-run]
+       ./install.sh --uninstall [--dry-run] [--purge] [--yes]
+       ./install.sh --help
+
+  (no option)   build oxsh (cargo build --release --locked) and install it to
+                $INSTALL_DIR (default /usr/local/bin); never as root.
+  --dry-run     print what would be done; build nothing, change nothing, no sudo.
+  --uninstall   run `$INSTALL_DIR/oxsh --uninstall`: remove the exact line for that
+                binary from /etc/shells (sudo), delete the binary, and refuse while
+                oxsh is your login shell. Your config and history stay unless
+                --purge is given (they are backed up first). --yes skips the question.
+
+Environment: INSTALL_DIR (absolute, or relative to where you run the script; a
+leading '~' is refused: use $HOME).
+USAGE
+}
+
+MODE=install
+DRY_RUN=0
+PURGE=0
+YES=0
+for arg in "$@"; do
+    case "$arg" in
+        --help|-h) usage; exit 0 ;;
+        --uninstall) MODE=uninstall ;;
+        --dry-run) DRY_RUN=1 ;;
+        --purge) PURGE=1 ;;
+        --yes) YES=1 ;;
+        *) fail "unknown argument: $arg"; usage >&2; exit 2 ;;
+    esac
+done
+if [[ "$MODE" != uninstall ]] && (( PURGE || YES )); then
+    fail "--purge and --yes only go with --uninstall"
+    usage >&2
+    exit 2
+fi
+
 # Never build or install as root: it leaves root-owned files in the checkout
 # and runs the compiler and every build script with full privileges.
 if [[ "$(id -u)" -eq 0 ]]; then
@@ -56,9 +99,35 @@ case "$INSTALL_DIR" in
         echo "  Use \$HOME instead:  INSTALL_DIR=\$HOME${rest:+/$rest} ./install.sh"
         exit 1
         ;;
+    "~"*)
+        fail "INSTALL_DIR starts with '~' ($INSTALL_DIR): '~user' is not expanded here"
+        echo "  Use an absolute path, e.g.  INSTALL_DIR=/home/NAME/bin ./install.sh"
+        exit 1
+        ;;
     /*) ;;
     *)  INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
 esac
+
+if [[ "$MODE" == uninstall ]]; then
+    # The binary does the work (one audited implementation of the path rules and
+    # of the /etc/shells edit). No cargo or rustc needed.
+    DEST="$INSTALL_DIR/oxsh"
+    if [[ -L "$DEST" ]]; then
+        fail "$DEST is a symlink; run the real binary's own --uninstall instead:  oxsh --uninstall"
+        exit 1
+    fi
+    if [[ ! -f "$DEST" ]]; then
+        fail "no oxsh found at $DEST"
+        echo "  Installed elsewhere?  INSTALL_DIR=/that/dir ./install.sh --uninstall"
+        echo "  or run the binary itself:  /path/to/oxsh --uninstall"
+        exit 1
+    fi
+    uargs=(--uninstall)
+    (( DRY_RUN )) && uargs+=(--dry-run)
+    (( PURGE )) && uargs+=(--purge)
+    (( YES )) && uargs+=(--yes)
+    exec "$DEST" "${uargs[@]}"
+fi
 
 # Work from the repository root, wherever the script was started from.
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -108,16 +177,6 @@ if (( f_major < m_major || (f_major == m_major && f_minor < m_minor) )); then
 fi
 ok "Rust $found (needs $MSRV or newer)"
 
-info "Building oxsh (release)..."
-cargo build --release --locked
-
-BINARY="${CARGO_TARGET_DIR:-target}/release/$BINARY_NAME"
-if [[ ! -f "$BINARY" ]]; then
-    fail "Build failed — $BINARY not found"
-    exit 1
-fi
-ok "Build successful ($(du -h "$BINARY" | cut -f1) binary)"
-
 # sudo only when the install directory (or its nearest existing parent) is not
 # writable by the current user.
 probe_dir="$INSTALL_DIR"
@@ -135,6 +194,30 @@ if [[ ! -w "$probe_dir" ]]; then
 fi
 
 DEST="$INSTALL_DIR/$BINARY_NAME"
+if (( DRY_RUN )); then
+    info "Dry run: nothing will be built, installed or changed, and sudo will not be called."
+    echo "  1. cargo build --release --locked"
+    if (( use_sudo )); then
+        echo "  2. sudo mkdir -p \"$INSTALL_DIR\" && sudo install -m 755 <built binary> \"$DEST\""
+        echo "  3. \"$DEST\" --setup   (config + /etc/shells through sudo, root-owned binary only)"
+    else
+        echo "  2. mkdir -p \"$INSTALL_DIR\" && install -m 755 <built binary> \"$DEST\"   (no sudo)"
+        echo "  3. \"$DEST\" --init    (config only: a binary you can modify is not offered as a login shell)"
+    fi
+    echo "  oxsh never runs chsh for you."
+    exit 0
+fi
+
+info "Building oxsh (release)..."
+cargo build --release --locked
+
+BINARY="${CARGO_TARGET_DIR:-target}/release/$BINARY_NAME"
+if [[ ! -f "$BINARY" ]]; then
+    fail "Build failed — $BINARY not found"
+    exit 1
+fi
+ok "Build successful ($(du -h "$BINARY" | cut -f1) binary)"
+
 info "Installing to $INSTALL_DIR..."
 if (( use_sudo )); then
     sudo mkdir -p "$INSTALL_DIR"
