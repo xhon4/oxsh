@@ -10,8 +10,13 @@
 //! - Each case runs in its own process group, which is killed (SIGKILL) when
 //!   the case ends or times out, under resource limits (`limit_resources`).
 //! - A case whose argv contains `--setup`, `--init` or `--init-force` is
-//!   refused without running: those flags write the user's config or
-//!   `/etc/shells` (debt B17), so they must only ever appear in skipped cases.
+//!   refused without running, unless it is marked `"flag_probe": true`.
+//!   Those flags write the user's config or `/etc/shells` (debt B17, fixed
+//!   in #38: after `-c SCRIPT` they are plain arguments). A probe runs with
+//!   a PATH that holds only a stub `sudo` (it records the call and fails),
+//!   so a regression cannot reach the real `sudo`, and the case fails if the
+//!   stub was called. The runner always passes `-c` first, so it can never
+//!   make the flags the sole argument, the only way they are honoured.
 //! - Knobs: `OXSH_CORPUS_FILTER=<substring of id>`, `OXSH_CORPUS_JOBS=<n>`,
 //!   `OXSH_CORPUS_RECORD=<path>` (write observations as JSONL; used to
 //!   produce snapshots after review, never in CI), `OXSH_CORPUS_BIN=<path>`
@@ -32,7 +37,8 @@ use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// oxsh flags that change the machine or the user's files; never run them.
+/// oxsh flags that change the machine or the user's files; only run them in
+/// a `flag_probe` case (stub `sudo`, see the module doc).
 const REFUSED_FLAGS: &[&str] = &["--setup", "--init", "--init-force"];
 
 unsafe extern "C" {
@@ -208,6 +214,8 @@ struct Obs {
     home: BTreeMap<String, Value>,
     work0: BTreeMap<String, Value>,
     home0: BTreeMap<String, Value>,
+    /// A `flag_probe` case reached its stub `sudo`.
+    sudo_called: bool,
 }
 
 fn run_case(bin: &str, c: &Value) -> Obs {
@@ -234,6 +242,24 @@ fn run_case(bin: &str, c: &Value) -> Obs {
     } else {
         panic!("{}: no script", c["id"])
     };
+    // A probe's PATH holds only a stub `sudo`; it must be the only way to it.
+    let probe = c["flag_probe"].as_bool() == Some(true);
+    if let Some(why) = probe_env_violation(c) {
+        panic!("{}: {why}", c["id"]);
+    }
+    let stub = tmp.path().join("stub");
+    let sudo_marker = tmp.path().join("sudo-called");
+    if probe {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(&stub).unwrap();
+        let sudo = stub.join("sudo");
+        std::fs::write(
+            &sudo,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", sudo_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut cmd = Command::new(bin);
     cmd.arg("-c").args(script);
     cmd.process_group(0);
@@ -249,7 +275,14 @@ fn run_case(bin: &str, c: &Value) -> Obs {
         cmd.args(a.iter().map(|a| a.as_str().unwrap_or("")));
     }
     cmd.env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env(
+            "PATH",
+            if probe {
+                stub.to_string_lossy().into_owned()
+            } else {
+                "/usr/local/bin:/usr/bin:/bin".into()
+            },
+        )
         .env("HOME", &home)
         .env("SHELL", "/bin/sh")
         .env("LANG", "C.UTF-8")
@@ -325,6 +358,7 @@ fn run_case(bin: &str, c: &Value) -> Obs {
         home: snap(&home, &t),
         work0,
         home0,
+        sudo_called: sudo_marker.exists(),
     }
 }
 
@@ -355,6 +389,10 @@ fn lookup<'a>(o: &'a Obs, path: &str) -> Option<&'a Value> {
 /// Every mismatch between the observation and the expectation.
 fn check(o: &Obs, e: &Map<String, Value>) -> Vec<String> {
     let mut v = Vec::new();
+    // Always: a flag_probe case must never reach its stub `sudo` (B17).
+    if o.sudo_called {
+        v.push("setup ran: the stub sudo was called".into());
+    }
     // Always: no panic, no death by signal, no hang (I3).
     // `allow_panic` (with the debt it belongs to) pins a known panic of main.
     if (o.rc == json!(101) || o.stderr.contains("panicked")) && e.get("allow_panic").is_none() {
@@ -468,6 +506,50 @@ fn check(o: &Obs, e: &Map<String, Value>) -> Vec<String> {
     v
 }
 
+/// A `flag_probe` case runs with the runner's own environment only: HOME is
+/// the temporary directory, SHELL is `/bin/sh`, PATH holds only the stub
+/// `sudo`. Any `env` entry could point HOME, SHELL, PATH, XDG_*, LD_* ... at
+/// the real user's files or tools, so a probe may not set any.
+fn probe_env_violation(c: &Value) -> Option<String> {
+    if c["flag_probe"].as_bool() != Some(true) {
+        return None;
+    }
+    let keys: Vec<&String> = match &c["env"] {
+        Value::Null => return None,
+        Value::Object(m) => m.keys().collect(),
+        _ => return Some("a flag_probe case must not have a non-object env".into()),
+    };
+    (!keys.is_empty()).then(|| format!("a flag_probe case must not set env ({keys:?})"))
+}
+
+#[test]
+fn flag_probe_cases_cannot_override_the_environment() {
+    let ok = |c: Value| probe_env_violation(&c).is_none();
+    assert!(ok(json!({"flag_probe": true})));
+    assert!(ok(json!({"flag_probe": true, "env": {}})));
+    for k in ["HOME", "SHELL", "PATH", "XDG_CONFIG_HOME", "LD_PRELOAD", "HOME_HEX", "X"] {
+        assert!(!ok(json!({"flag_probe": true, "env": {k: "/root"}})), "{k}");
+    }
+    assert!(!ok(json!({"flag_probe": true, "env": "HOME=/root"})));
+    // Ordinary cases are unaffected.
+    assert!(ok(json!({"env": {"HOME": "/x"}})));
+    // And every probe case in the corpus obeys it.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let mut probes = 0;
+    for f in std::fs::read_dir(dir).unwrap().flatten() {
+        if f.path().extension().is_some_and(|x| x == "jsonl") {
+            for line in std::fs::read_to_string(f.path()).unwrap().lines() {
+                let c: Value = serde_json::from_str(line).unwrap();
+                if c["flag_probe"].as_bool() == Some(true) {
+                    probes += 1;
+                    assert_eq!(probe_env_violation(&c), None, "{}", c["id"]);
+                }
+            }
+        }
+    }
+    assert!(probes >= 5, "{probes} probe cases");
+}
+
 /// A refused flag among the case's script and arguments, if any.
 fn refused_flag(c: &Value) -> Option<String> {
     let mut argv: Vec<String> = Vec::new();
@@ -543,8 +625,10 @@ fn corpus() {
                 let Some((_, c)) = cases.get(i) else { break };
                 let (status, problems, rec) = if let Some(reason) = c["skip"].as_str() {
                     ("skip", vec![reason.to_string()], None)
-                } else if let Some(flag) = refused_flag(c) {
-                    ("fail", vec![format!("refused: the case passes {flag} (N5)")], None)
+                } else if let Some(flag) =
+                    refused_flag(c).filter(|_| c["flag_probe"].as_bool() != Some(true))
+                {
+                    ("fail", vec![format!("refused: the case passes {flag} without flag_probe (N5)")], None)
                 } else {
                     let o = run_case(bin, c);
                     let rec = record.as_ref().map(|_| {

@@ -433,32 +433,264 @@ fn partial_pipeline_consumer_does_not_hang() {
         .stdout(predicate::str::contains("line1").and(predicate::str::contains("line2").not()));
 }
 
-/// Debt B17 pin (validator N9): `--init`/`--init-force` anywhere in argv,
-/// even as a `-c` script argument, writes the default config and the script
-/// never runs. The corpus runner refuses these flags (rf-0184/0185 are
-/// skipped), so this test pins the debt with HOME in a temporary directory
-/// and checks that the write lands there.
+// ── Issue #38 (debt B17): argv flags are options only before `-c`'s script ──
+//
+// Every test below runs oxsh with an empty environment, HOME in a temporary
+// directory, a temporary working directory, and PATH pointing only at a stub
+// `sudo` that records that it was called and fails. First-time setup (the only
+// code that runs `sudo`) is never started for real: a sole `--setup` is not
+// run here at all, and every other `--setup` must be refused or be plain data.
+
+/// Result of one probe run.
+#[cfg(unix)]
+struct Probe {
+    out: std::process::Output,
+    home: tempfile::TempDir,
+    work: tempfile::TempDir,
+    sudo_called: bool,
+}
+
+#[cfg(unix)]
+impl Probe {
+    fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.out.stdout).into_owned()
+    }
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.out.stderr).into_owned()
+    }
+    fn rc(&self) -> i32 {
+        self.out.status.code().expect("oxsh was killed by a signal")
+    }
+    /// Nothing was written anywhere oxsh could have written, and `sudo` was
+    /// never reached.
+    fn assert_wrote_nothing(&self, what: &str) {
+        let names = |d: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(self.home.path()), Vec::<String>::new(), "{what}: HOME");
+        assert_eq!(names(self.work.path()), Vec::<String>::new(), "{what}: cwd");
+        assert!(!self.sudo_called, "{what}: sudo was called");
+    }
+}
+
+#[cfg(unix)]
+fn probe(args: &[&str]) -> Probe {
+    probe_with(args, &[])
+}
+
+#[cfg(unix)]
+fn probe_with(args: &[&str], extra_env: &[(&str, &std::ffi::OsStr)]) -> Probe {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, work, stub) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let marker = stub.path().join("sudo-called");
+    let sudo = stub.path().join("sudo");
+    std::fs::write(&sudo, format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display())).unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = oxsh()
+        .current_dir(work.path())
+        .env_clear()
+        .env("PATH", stub.path())
+        .env("HOME", home.path())
+        .env("TERM", "dumb")
+        .envs(extra_env.iter().copied())
+        .args(args)
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    Probe { out, home, work, sudo_called: marker.exists() }
+}
+
+/// The reproduction from the issue: a flag among `-c`'s arguments is data.
 #[cfg(unix)]
 #[test]
-fn init_flag_among_script_args_is_debt_b17() {
+fn flags_among_script_arguments_are_data_not_options() {
+    for flag in [
+        "--init",
+        "--init-force",
+        "--setup",
+        "--version",
+        "-v",
+        "--help",
+        "-h",
+        "--bogus",
+        "-c",
+        "--",
+    ] {
+        // `$1` is the first argument after the script (oxsh keeps its
+        // documented numbering: there is no `$0` slot, unlike bash).
+        // The oracle is `printf -- FORMAT DATA`: `--` before the format keeps
+        // the host printf from reading `--version`, `--help` or `--` in the
+        // data as its own options (GNU coreutils prints them as data; uutils
+        // 0.10.0, the GitHub runner's /usr/bin/printf, does not).
+        let p = probe(&["-c", "/usr/bin/printf -- '[%s]' \"$1\"", flag]);
+        assert_eq!(p.stdout(), format!("[{flag}]"), "{flag}");
+        assert_eq!(p.rc(), 0, "{flag}: {}", p.stderr());
+        p.assert_wrote_nothing(flag);
+        // Second position, after another argument.
+        let p = probe(&["-c", "/usr/bin/printf -- '[%s]' \"$2\"", "_", flag]);
+        assert_eq!(p.stdout(), format!("[{flag}]"), "{flag} as $2");
+        p.assert_wrote_nothing(flag);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn flags_in_the_issue_examples_write_nothing() {
+    for argv in [
+        &["-c", "echo x", "--init"][..],
+        &["-c", "echo x", "--init-force"],
+        &["-c", "echo x", "--setup"],
+        &["-c", "echo $1", "_", "--init"],
+        &["-c", "echo $1", "_", "--setup"],
+        &["-c", "echo x", "--", "--setup"],
+        &["-l", "-c", "echo x", "--setup"],
+    ] {
+        let p = probe(argv);
+        assert_eq!(p.rc(), 0, "{argv:?}: {}", p.stderr());
+        assert!(p.stdout().starts_with("x") || p.stdout().starts_with("_"), "{argv:?}");
+        p.assert_wrote_nothing(&format!("{argv:?}"));
+    }
+}
+
+/// A file-writing flag combined with anything else is a usage error that
+/// changes nothing and runs nothing (the script would have printed).
+#[cfg(unix)]
+#[test]
+fn file_writing_flags_must_be_the_only_argument() {
+    for flag in ["--init", "--init-force", "--setup"] {
+        for argv in [
+            vec![flag, "-c", "echo SCRIPT-RAN"],
+            vec!["-c", flag, "echo SCRIPT-RAN"],
+            vec!["-l", flag],
+            vec![flag, "x"],
+            vec![flag, flag],
+            vec!["--", flag],
+        ] {
+            let p = probe(&argv);
+            assert_eq!(p.rc(), 2, "{argv:?}: {}", p.stderr());
+            assert_eq!(p.stdout(), "", "{argv:?}");
+            assert!(!p.stderr().contains("SCRIPT-RAN"));
+            assert!(p.stderr().starts_with("oxsh: "), "{argv:?}: {}", p.stderr());
+            p.assert_wrote_nothing(&format!("{argv:?}"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_errors_exit_2_without_side_effects() {
+    for (argv, msg) in [
+        (vec!["--bogus"], "unknown option: --bogus"),
+        (vec!["-lx", "echo x"], "unknown option: -lx"),
+        (vec!["-ec", "echo x"], "unknown option: -ec"),
+        (vec!["-cs", "echo x"], "unknown option: -cs"),
+        (vec!["-c", "-z", "echo x"], "unknown option: -z"),
+        (vec!["-c"], "-c: option requires an argument"),
+        (vec!["-l", "-c"], "-c: option requires an argument"),
+        (vec!["-c", "--"], "-c: option requires an argument"),
+        (vec!["foo.sh"], "foo.sh: script files are not supported"),
+    ] {
+        let p = probe(&argv);
+        assert_eq!(p.rc(), 2, "{argv:?}");
+        assert_eq!(p.stdout(), "", "{argv:?}");
+        assert!(p.stderr().contains(msg), "{argv:?}: {}", p.stderr());
+        assert!(p.stderr().contains("--help"), "{argv:?}");
+        p.assert_wrote_nothing(&format!("{argv:?}"));
+    }
+}
+
+/// Options before the script keep working: `--` and `-l`, and an option
+/// between `-c` and the script (`--version`) is still an option there.
+#[cfg(unix)]
+#[test]
+fn options_before_the_script_are_still_options() {
+    let p = probe(&["-c", "--", "echo $1", "hi"]);
+    assert_eq!((p.stdout().as_str(), p.rc()), ("hi\n", 0));
+    p.assert_wrote_nothing("-c -- script");
+    let p = probe(&["-l", "-c", "echo hi"]);
+    assert_eq!((p.stdout().as_str(), p.rc()), ("hi\n", 0));
+    let p = probe(&["-c", "--version"]);
+    assert!(p.stdout().starts_with("oxsh "), "{}", p.stdout());
+    p.assert_wrote_nothing("-c --version");
+}
+
+/// A sole `--init` / `--init-force` still works, in the temporary HOME only.
+#[cfg(unix)]
+#[test]
+fn sole_init_flags_still_write_the_config_in_home() {
     for flag in ["--init", "--init-force"] {
-        let home = tempfile::tempdir().unwrap();
-        let work = tempfile::tempdir().unwrap();
-        oxsh()
-            .current_dir(work.path())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", home.path())
-            .args(["-c", "/usr/bin/printf '[%s]' \"$1\"", flag])
-            .assert()
-            .success()
-            .stdout(
-                predicate::str::contains("Config written to:")
-                    .and(predicate::str::contains("[").not()),
-            );
-        let rc = home.path().join(".oxshrc");
-        assert!(rc.is_file(), "{flag}: the write must land in the temp HOME");
-        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1, "{flag}");
-        assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0, "{flag}");
+        let p = probe(&[flag]);
+        assert_eq!(p.rc(), 0, "{flag}: {}", p.stderr());
+        assert!(p.stdout().contains("Config written to:"), "{flag}");
+        assert!(p.home.path().join(".oxshrc").is_file(), "{flag}");
+        assert_eq!(std::fs::read_dir(p.home.path()).unwrap().count(), 1, "{flag}");
+        assert_eq!(std::fs::read_dir(p.work.path()).unwrap().count(), 0, "{flag}");
+        assert!(!p.sudo_called, "{flag}");
+    }
+}
+
+/// `$SHELL -lc '...'` (VS Code, ssh, su, wrappers): clusters of `c`, `i`, `l`
+/// mean the separate letters; nothing in or after a cluster reaches setup.
+#[cfg(unix)]
+#[test]
+fn clusters_of_c_i_l_run_the_script() {
+    for cluster in ["-lc", "-cl", "-ic", "-ci", "-lic", "-ilc", "-cil"] {
+        let p = probe(&[cluster, "echo hi"]);
+        assert_eq!((p.stdout().as_str(), p.rc()), ("hi\n", 0), "{cluster}: {}", p.stderr());
+        p.assert_wrote_nothing(cluster);
+        // Arguments after the script stay data, flags included.
+        for flag in ["--init", "--init-force", "--setup", "-lc", "--version"] {
+            let p = probe(&[cluster, "/usr/bin/printf -- '[%s]' \"$1\"", flag]);
+            assert_eq!(p.stdout(), format!("[{flag}]"), "{cluster} {flag}");
+            assert_eq!(p.rc(), 0, "{cluster} {flag}: {}", p.stderr());
+            p.assert_wrote_nothing(&format!("{cluster} {flag}"));
+        }
+        // A file-writing flag next to a cluster is a usage error: nothing runs.
+        for flag in ["--init", "--init-force", "--setup"] {
+            for argv in [vec![cluster, flag, "echo SCRIPT-RAN"], vec![flag, cluster, "echo SCRIPT-RAN"]] {
+                let p = probe(&argv);
+                assert_eq!(p.rc(), 2, "{argv:?}: {}", p.stderr());
+                assert!(!p.stdout().contains("SCRIPT-RAN"), "{argv:?}");
+                p.assert_wrote_nothing(&format!("{argv:?}"));
+            }
+        }
+    }
+    // `-c` inside a cluster still needs a script.
+    let p = probe(&["-lc"]);
+    assert_eq!(p.rc(), 2);
+    assert!(p.stderr().contains("-c: option requires an argument"), "{}", p.stderr());
+}
+
+/// Command substitution runs `$SHELL -c TEXT`. With `SHELL` = oxsh, text that
+/// starts with `-` must be a command that is not found, never an option of
+/// the inner oxsh (version, help, usage error, setup).
+#[cfg(unix)]
+#[test]
+fn command_substitution_text_starting_with_dash_is_data() {
+    let oxsh_bin = assert_cmd::cargo::cargo_bin("oxsh");
+    for text in ["--version", "-v", "--help", "-h", "-x", "-lc", "--init", "--setup", "-"] {
+        let script = format!("echo A$({text})B");
+        let p = probe_with(&["-c", &script], &[("SHELL", oxsh_bin.as_os_str())]);
+        assert_eq!(p.stdout(), "AB\n", "$({text})");
+        assert_eq!(p.rc(), 0, "$({text}): {}", p.stderr());
+        // A failed command, not oxsh's own version/help/usage-error text.
+        assert!(p.stderr().starts_with(&format!("oxsh: {text}:")), "$({text}): {}", p.stderr());
+        assert!(!p.stderr().contains("unknown option"), "$({text}): {}", p.stderr());
+        assert!(!p.stderr().contains("must be the only argument"), "$({text})");
+        p.assert_wrote_nothing(&format!("$({text})"));
+    }
+    // The same text through `-c -- TEXT` is command-not-found (127).
+    for text in ["--version", "-x", "--setup"] {
+        let p = probe(&["-c", "--", text]);
+        assert_eq!(p.rc(), 127, "{text}: {}", p.stderr());
+        assert_eq!(p.stdout(), "", "{text}");
+        p.assert_wrote_nothing(text);
     }
 }

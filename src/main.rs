@@ -1,4 +1,5 @@
 mod builtins;
+mod cli;
 mod completer;
 mod config;
 mod context;
@@ -79,33 +80,44 @@ use std::collections::HashMap;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    if args.contains(&"--version".into()) || args.contains(&"-v".into()) {
-        println!("oxsh {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
+    // Parse the whole command line first (pure); only then act. Options are
+    // recognised only before `-c`'s script, so script arguments such as
+    // `--init` can never trigger setup (debt B17, issue #38).
+    let action = match cli::parse(&args) {
+        Ok(a) => a,
+        Err(cli::UsageError(msg)) => {
+            eprintln!("oxsh: {msg}");
+            eprintln!("Try 'oxsh --help' for usage.");
+            std::process::exit(2);
+        }
+    };
 
-    if args.contains(&"--help".into()) || args.contains(&"-h".into()) {
-        print_usage();
-        return;
-    }
-
-    // --init: generate default config file
-    if args.contains(&"--init".into()) {
-        config::generate_default_config(false);
-        return;
-    }
-
-    // --init --force: overwrite existing config
-    if args.contains(&"--init-force".into()) {
-        config::generate_default_config(true);
-        return;
-    }
-
-    // --setup: full first-time setup (config + register shell on Linux)
-    if args.contains(&"--setup".into()) {
-        setup::run_setup();
-        return;
-    }
+    // --init-force: overwrite existing config; --init: generate it if missing;
+    // --setup: full first-time setup (config + register shell on Linux).
+    let command = match action {
+        cli::Action::Version => {
+            println!("oxsh {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        cli::Action::Help => {
+            print_usage();
+            return;
+        }
+        cli::Action::Init => {
+            config::generate_default_config(false);
+            return;
+        }
+        cli::Action::InitForce => {
+            config::generate_default_config(true);
+            return;
+        }
+        cli::Action::Setup => {
+            setup::run_setup();
+            return;
+        }
+        cli::Action::Command { script, args } => Some((script, args)),
+        cli::Action::Interactive => None,
+    };
 
     let config = Config::load();
     config.apply_env();
@@ -113,14 +125,14 @@ fn main() {
     // oxsh -c "command [args...]"
     // Route through the full shell engine so `;`, `&&`, loops, and all
     // builtins (including stateful ones like `read`) work correctly.
-    if args.len() > 2 && args[1] == "-c" {
+    if let Some((script, script_args)) = command {
         let line_editor = Reedline::create();
         let mut sh = shell::Shell::new(config, line_editor);
         // Expose positional parameters ($1, $2, ...) for script use
-        for (i, arg) in args.iter().skip(3).enumerate() {
+        for (i, arg) in script_args.iter().enumerate() {
             sh.set_positional(i + 1, arg);
         }
-        let exit_code = sh.run_command(&args[2]);
+        let exit_code = sh.run_command(&script);
         std::process::exit(exit_code);
     }
 
@@ -301,12 +313,15 @@ fn print_usage() {
     println!();
     println!("USAGE:");
     println!("  oxsh                    Start interactive shell");
-    println!("  oxsh -c \"command\"       Execute a command and exit");
+    println!("  oxsh -c \"command\" [args...]  Execute a command and exit (args: $1, $2, ...)");
     println!("  oxsh --init             Generate default config (~/.oxshrc)");
     println!("  oxsh --init-force       Overwrite existing config");
     println!("  oxsh --setup            Full first-time setup");
     println!("  oxsh --version          Show version");
     println!("  oxsh --help             Show this help");
+    println!();
+    println!("Options are read only before the -c script; --init, --init-force and");
+    println!("--setup are accepted only as the sole argument.");
     println!();
     println!("CONFIG:");
     println!("  Linux/macOS:  ~/.oxshrc");

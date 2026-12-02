@@ -100,8 +100,16 @@ fn run_cmdsub(src: &str) -> Result<String, Interrupted> {
         return Ok(String::new());
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
-    let out = std::process::Command::new(&shell)
-        .arg("-c")
+    // The substitution text is data for `-c`. When it starts with `-`, end
+    // the options first (`-c -- TEXT`; bash, dash, zsh and oxsh all take it),
+    // so `$(--version)` or `$(-x)` is a command that is not found, never an
+    // option of the shell (#38).
+    let mut shell_cmd = std::process::Command::new(&shell);
+    shell_cmd.arg("-c");
+    if cmd.starts_with('-') {
+        shell_cmd.arg("--");
+    }
+    let out = shell_cmd
         .arg(cmd)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())

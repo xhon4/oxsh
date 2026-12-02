@@ -369,7 +369,7 @@ PR-A is not a general redesign of execution. It replaces the lexer and expansion
 | PR-J | Builtins in pipes and redirects (#11): real redirect and pipe support for builtins, together with PR-P's external fallback | **High priority** (owner decision, review round 2): it removes the D5 regression (the lines listed in D5 that worked on main) properly; no `/dev/null` special case. Then remove the D5 error |
 | PR-K | Command lists in alias bodies | — |
 | PR-L | on_startup expansion | Owner decision |
-| PR-M | `-c` argv: stop scanning script arguments for flags; `$0`/`$1` numbering (Q11) | **High priority:** `oxsh -c '…' x --init` writes `~/.oxshrc` (rf-0184) |
+| PR-M | `-c` argv: stop scanning script arguments for flags; `$0`/`$1` numbering (Q11) | **Flag scanning: done in PR #41** (`src/cli.rs`, issue #38, debt B17; `-lc`-style clusters of `c`, `i`, `l` accepted; `$(…)` text starting with `-` is data). **Open:** `$0`/`$1` numbering (oxsh keeps `$1` = first argument after the script), script files, and the other POSIX invocation options (`-e`, `-x`, `-n`, `--norc`, ...) which fail closed (exit 2) |
 | ~~PR-N~~ | Control-flow parser: **folded into PR-A in v5** (§12), after the round-3 stop rule | done |
 | PR-O | Non-UTF-8 argv and `unset`/`export` panics | I3 debt |
 | PR-P | #11 quick win: run a builtin that has a pipe or redirect as its external binary (`/bin/echo`, `/bin/pwd`, …) when one exists, instead of the D5 refusal | advocate, round 1. Part of the high-priority PR-J (round 2). Not done in PR-A |
@@ -392,7 +392,7 @@ PR-A is not a general redesign of execution. It replaces the lexer and expansion
 | 8 | Control-flow bodies | In scope where they reach the same path (they do); the rest is debt. | §2 step 6 | rf ctl group; rf-0161/0170/0176/0177 debt |
 | 9 | `$((` | Never a command. | D-AR | rf-0073–0076 |
 | 10 | Newlines, here-docs | Newline in `-c` keeps main. Here-docs out of scope, but a quoted body must never run substitutions. | §3 | rf-0151 (K), rf-0143/0145 |
-| 11 | `-c` argv / `--init` scanning | Separate high-priority PR (debt). The corpus runner refuses to run `--setup`/`--init`/`--init-force` cases (rf-0184–0186 are skips). | PR-M | rf-0184–0193 (debt) |
+| 11 | `-c` argv / `--init` scanning | Fixed in PR #41 (issue #38): options only before the script, `--init`/`--init-force`/`--setup` only as the sole argument. rf-0184–0190 and rf-0199 now assert the fixed behaviour; the runner still refuses flag cases unless `flag_probe` (stub-`sudo` PATH, no `env`). The `$0`/`$1` numbering stays open (PR-M). | PR-M | rf-0184–0199, `argv.jsonl` |
 | 12 | Alias bodies and Ctrl-C | Ctrl-C aborts alias bodies. | D12 | rf-0274, `ctrl_c_in_a_substitution_commits_nothing` |
 
 ## 10. Corpus and tests
@@ -412,9 +412,9 @@ PR-A is not a general redesign of execution. It replaces the lexer and expansion
 - Skipped (62, counted, with reasons): 56 interactive cases that need a PTY (covered by `tests/interactive_signals.rs`
   and the reviewers' harnesses), one nondeterministic case (c0150), two cases that hang or run until killed, as on
   main, and three that pass `--setup`/`--init`/`--init-force` (rf-0184–0186, debt B17), which the runner refuses to
-  run (v2 said "three hang"; validator N2). B17 stays pinned by `tests/cli.rs`
-  `init_flag_among_script_args_is_debt_b17`, which runs `--init`/`--init-force` with HOME in a temporary directory
-  (validator N9).
+  run (v2 said "three hang"; validator N2). B17 was pinned by `tests/cli.rs`
+  `init_flag_among_script_args_is_debt_b17` (validator N9); PR #41 fixed it, un-skipped rf-0184–0186 and replaced that
+  test with ones that assert the fixed behaviour.
 - The runner runs each case in its own process group (SIGKILL on timeout and when the case ends) and, on Linux, under
   resource limits (CPU, file size, address space, no core files).
 - `src/syntax/props.rs`: the refuter's lexer properties P1–P6 (no panic, bounded time, purity, P4 operators only from
@@ -430,8 +430,7 @@ running cmd eagerly; Ctrl-C committing assignments or running the rest of the li
 unterminated constructs executing; quoted results glob/brace/tilde-expanded.
 
 Kept (each pinned in the corpus as B-debt or K):
-- **B17, high priority:** `-c` scans every argv word for flags (`--init` writes `~/.oxshrc`, rf-0184; pinned by
-  `init_flag_among_script_args_is_debt_b17`).
+- ~~**B17, high priority:** `-c` scans every argv word for flags~~ **Fixed in PR #41 (issue #38)**; see PR-M.
 - **PR-D, high priority:** `rm -v x.bak> b.log` deletes `b.log` (glued operator on a literal word, D1a; rf-0262).
 - B12 (rest): `for` items are main's raw text split on blanks, not expanded words (`for f in "a b"` gives `"a` and
   `b"`; `for i in {1..3}` runs once with `i` = `{1..3}`, which prints `1 2 3` on one line where used unquoted; `for i in

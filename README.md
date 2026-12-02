@@ -67,6 +67,8 @@ oxsh is not a full POSIX shell yet. Notable gaps, most of them tracked in the [i
 - Very large brace ranges are not bounded ([#25](https://github.com/xhon4/oxsh/issues/25)).
 - A glob in a `for` list (`for f in *.log`) is passed as a single item.
 - Only a trailing `&` starts a background job, and there is no job control yet.
+- Command line: there is no script-file mode (`oxsh script.sh`, `oxsh -` and shebangs are a usage error, exit status 2), and an unknown option is also exit status 2 (`-e`, `-x`, `-n`, `-s`, `--norc`, `--noprofile`, `+x`, ...). Only `-c`, `-i`, `-l` (alone or clustered: `-lc`, `-ic`, `-lic`, ...), `--login`, `-v`/`--version` and `-h`/`--help` are options; `-v` is the version, not bash's verbose mode.
+- With `oxsh -c SCRIPT ARG...` the first argument after the script is `$1`; bash, dash and zsh make it `$0` (oxsh has no `$0` slot yet).
 
 **Platforms**: developed and tested on Linux (CI builds and runs the test suite on Ubuntu). macOS has a check-only CI job (`cargo check`: type-checked, not built or tested; verified on GitHub Actions). Windows does not currently compile ([#30](https://github.com/xhon4/oxsh/issues/30)); there is no Windows CI job until that is fixed. Neither macOS nor Windows has been functionally verified.
 
@@ -138,7 +140,12 @@ oxsh --init   # generate default config
 
 ```bash
 oxsh -c 'ls | wc -l'
+oxsh -c 'echo "first: $1"' --init   # arguments after the script are $1, $2, ... (never options)
 ```
+
+Options are read only before the script. `--init`, `--init-force` and `--setup` write
+files, so they are accepted only as the sole argument (`oxsh --setup`); combined with
+anything else they are a usage error (exit status 2) and change nothing.
 
 ## ⚙️ Configuration
 
