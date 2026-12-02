@@ -1101,12 +1101,18 @@ fn a_fresh_init_leaves_ls_ll_la_cat_and_grep_working_without_eza_or_bat() {
         let o = pc.run(&["-c", script]);
         let (so, se) = (text(&o.stdout), text(&o.stderr));
         assert_eq!(o.status.code(), Some(0), "{script}: {se}");
-        assert!(so.contains("a.txt") && so.contains("b.txt"), "{script}: {so}");
+        assert!(
+            so.contains("a.txt") && so.contains("b.txt"),
+            "{script}: {so}"
+        );
         assert!(so.contains("-rw"), "{script} is a long listing: {so}");
         assert!(!se.contains("eza") && !se.contains("bat"), "{script}: {se}");
     }
     let la = text(&pc.run(&["-c", "la"]).stdout);
-    assert!(la.lines().any(|l| l.ends_with(" .")), "la shows dotfiles: {la}");
+    assert!(
+        la.lines().any(|l| l.ends_with(" .")),
+        "la shows dotfiles: {la}"
+    );
 }
 
 /// A3: the default does not shadow a real `jq`.
@@ -1139,7 +1145,11 @@ fn an_existing_oxshrc_is_untouched_and_never_backed_up_by_init_or_setup() {
             let f = h.join(".oxshrc");
             std::fs::write(&f, mine).unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
-            std::fs::File::options().write(false).read(true).open(&f).unwrap();
+            std::fs::File::options()
+                .write(false)
+                .read(true)
+                .open(&f)
+                .unwrap();
             // set_modified needs a writable handle on some platforms: use a
             // temporary writable mode, then restore it.
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -1157,10 +1167,18 @@ fn an_existing_oxshrc_is_untouched_and_never_backed_up_by_init_or_setup() {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec![".oxshrc".to_string()], "{flag}: no backups, no extra files");
+        assert_eq!(
+            names,
+            vec![".oxshrc".to_string()],
+            "{flag}: no backups, no extra files"
+        );
         if flag == "--init" {
             assert_eq!(p.rc(), 0, "{}", p.stderr());
-            assert!(p.stdout().contains("Config already exists"), "{}", p.stdout());
+            assert!(
+                p.stdout().contains("Config already exists"),
+                "{}",
+                p.stdout()
+            );
             assert!(!p.stdout().contains("Backed up"), "{}", p.stdout());
         }
     }
@@ -1185,9 +1203,15 @@ fn init_force_saves_the_old_config_and_says_where() {
     let backup = std::path::PathBuf::from(line);
     assert_eq!(backup.parent().unwrap(), p.home.path());
     let name = backup.file_name().unwrap().to_string_lossy().into_owned();
-    assert!(name.starts_with(".oxshrc.bak.") && name.len() == ".oxshrc.bak.".len() + 15, "{name}");
+    assert!(
+        name.starts_with(".oxshrc.bak.") && name.len() == ".oxshrc.bak.".len() + 15,
+        "{name}"
+    );
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), mine);
-    assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let new = std::fs::read_to_string(p.home.path().join(".oxshrc")).unwrap();
     assert!(new.contains("[aliases]") && !new.contains("precious"));
     assert!(out.contains("Config written to:"), "{out}");
@@ -1200,7 +1224,9 @@ fn init_force_saves_the_old_config_and_says_where() {
 fn init_force_changes_nothing_when_the_backup_cannot_be_made() {
     use std::os::unix::fs::PermissionsExt;
     if !read_only_directories_block_writes() {
-        eprintln!("SKIPPED: this process ignores directory permissions (root); covered by unit tests");
+        eprintln!(
+            "SKIPPED: this process ignores directory permissions (root); covered by unit tests"
+        );
         return;
     }
     let p = probe_prepared(&["--init-force"], &[], &|h| {
@@ -1210,7 +1236,10 @@ fn init_force_changes_nothing_when_the_backup_cannot_be_made() {
     std::fs::set_permissions(p.home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(p.rc(), 1, "{}", p.stdout());
     assert!(p.stderr().contains("cannot back it up"), "{}", p.stderr());
-    assert_eq!(std::fs::read_to_string(p.home.path().join(".oxshrc")).unwrap(), "# keep me\n");
+    assert_eq!(
+        std::fs::read_to_string(p.home.path().join(".oxshrc")).unwrap(),
+        "# keep me\n"
+    );
     assert!(!p.stdout().contains("Config written"), "{}", p.stdout());
 }
 
@@ -1227,13 +1256,27 @@ fn init_and_init_force_do_not_orphan_the_legacy_config() {
     for flag in ["--init", "--init-force"] {
         let p = probe_prepared(&[flag], &[], &prepare);
         let legacy = p.home.path().join(".config/oxsh/config.toml");
-        assert!(!p.home.path().join(".oxshrc").exists(), "{flag}: ~/.oxshrc must not be created");
-        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_text, "{flag}");
+        assert!(
+            !p.home.path().join(".oxshrc").exists(),
+            "{flag}: ~/.oxshrc must not be created"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap(),
+            legacy_text,
+            "{flag}"
+        );
         let (out, err) = (p.stdout(), p.stderr());
         if flag == "--init" {
             assert_eq!(p.rc(), 0, "{err}");
             assert!(out.contains("legacy"), "{out}");
-            assert!(out.contains(&format!("cp '{}' '{}'", legacy.display(), p.home.path().join(".oxshrc").display())), "{out}");
+            assert!(
+                out.contains(&format!(
+                    "cp '{}' '{}'",
+                    legacy.display(),
+                    p.home.path().join(".oxshrc").display()
+                )),
+                "{out}"
+            );
         } else {
             assert_eq!(p.rc(), 1, "{out}");
             assert!(err.contains("would hide your existing config"), "{err}");
@@ -1256,21 +1299,29 @@ fn init_and_init_force_do_not_orphan_the_legacy_config() {
 fn the_legacy_guard_follows_xdg_config_home() {
     // legacy config at the XDG location: guarded
     let xdg = tempfile::tempdir().unwrap();
-    let p = probe_prepared(&["--init"], &[("XDG_CONFIG_HOME", xdg.path().as_os_str())], &|_| {
-        let d = xdg.path().join("oxsh");
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("config.toml"), "x = 1\n").unwrap();
-    });
+    let p = probe_prepared(
+        &["--init"],
+        &[("XDG_CONFIG_HOME", xdg.path().as_os_str())],
+        &|_| {
+            let d = xdg.path().join("oxsh");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("config.toml"), "x = 1\n").unwrap();
+        },
+    );
     assert_eq!(p.rc(), 0, "{}", p.stderr());
     assert!(!p.home.path().join(".oxshrc").exists());
     // legacy file under ~/.config, but XDG points elsewhere: the loader would
     // not read it, so writing ~/.oxshrc hides nothing
     let elsewhere = tempfile::tempdir().unwrap();
-    let p = probe_prepared(&["--init"], &[("XDG_CONFIG_HOME", elsewhere.path().as_os_str())], &|h| {
-        let d = h.join(".config").join("oxsh");
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("config.toml"), "x = 1\n").unwrap();
-    });
+    let p = probe_prepared(
+        &["--init"],
+        &[("XDG_CONFIG_HOME", elsewhere.path().as_os_str())],
+        &|h| {
+            let d = h.join(".config").join("oxsh");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("config.toml"), "x = 1\n").unwrap();
+        },
+    );
     assert_eq!(p.rc(), 0, "{}", p.stderr());
     assert!(p.home.path().join(".oxshrc").is_file());
 }
@@ -1281,6 +1332,9 @@ fn the_legacy_guard_follows_xdg_config_home() {
 fn help_mentions_the_backup_of_init_force() {
     let o = oxsh().arg("--help").output().unwrap();
     let so = text(&o.stdout);
-    let line = so.lines().find(|l| l.contains("--init-force")).expect("help lists --init-force");
+    let line = so
+        .lines()
+        .find(|l| l.contains("--init-force"))
+        .expect("help lists --init-force");
     assert!(line.contains(".bak"), "{line}");
 }

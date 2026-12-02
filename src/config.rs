@@ -227,9 +227,14 @@ pub fn init_config_with_legacy(
             eprintln!("then run oxsh --init-force again if you still want the default file.");
             return ConfigOutcome::Failed;
         }
-        println!("Config already exists (legacy location): {}", legacy.display());
+        println!(
+            "Config already exists (legacy location): {}",
+            legacy.display()
+        );
         println!("Not writing {}, which would hide it.", path.display());
-        println!("To switch to the new location, copy it (then remove the old file when you are happy):");
+        println!(
+            "To switch to the new location, copy it (then remove the old file when you are happy):"
+        );
         println!("  {migrate}");
         return ConfigOutcome::AlreadyExists(legacy.to_path_buf());
     }
@@ -319,7 +324,9 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
             }
             // A regular file (checked above): the user's config, left alone.
             println!("Config already exists: {}", path.display());
-            println!("Use --init-force to replace it (the current file is saved as a .bak copy first).");
+            println!(
+                "Use --init-force to replace it (the current file is saved as a .bak copy first)."
+            );
             return ConfigOutcome::AlreadyExists(path.to_path_buf());
         }
         Err(e) => {
@@ -474,12 +481,13 @@ fn config_file_path() -> PathBuf {
 
     // Windows primary: %APPDATA%\oxsh\config.toml
     if cfg!(windows)
-        && let Some(config_dir) = dirs::config_dir() {
-            let win_config = config_dir.join("oxsh").join("config.toml");
-            if win_config.exists() {
-                return win_config;
-            }
+        && let Some(config_dir) = dirs::config_dir()
+    {
+        let win_config = config_dir.join("oxsh").join("config.toml");
+        if win_config.exists() {
+            return win_config;
         }
+    }
 
     // Fallback: ~/.config/oxsh/config.toml (legacy)
     if let Some(config_dir) = dirs::config_dir() {
@@ -649,15 +657,26 @@ mod init_tests {
         let p = d.path().join(".oxshrc");
         std::fs::write(&p, "# MINE\naliases = 1\n").unwrap();
         assert_eq!(init_config_at(&p, true), ConfigOutcome::Written(p.clone()));
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), default_config_content());
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            default_config_content()
+        );
         let b = baks(d.path());
         assert_eq!(b.len(), 1, "{b:?}");
         let name = b[0].file_name().unwrap().to_string_lossy().into_owned();
         let stamp = name.strip_prefix(".oxshrc.bak.").unwrap();
         assert_eq!(stamp.len(), 15, "{name}");
         assert_eq!(&stamp[8..9], "T");
-        assert!(stamp.bytes().enumerate().all(|(i, c)| i == 8 || c.is_ascii_digit()));
-        assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), "# MINE\naliases = 1\n");
+        assert!(
+            stamp
+                .bytes()
+                .enumerate()
+                .all(|(i, c)| i == 8 || c.is_ascii_digit())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b[0]).unwrap(),
+            "# MINE\naliases = 1\n"
+        );
         let mode = std::fs::metadata(&b[0]).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
@@ -690,17 +709,25 @@ mod init_tests {
         let missing = d.path().join("not-there");
         std::fs::write(d.path().join(format!(".oxshrc.bak.{stamp}")), "OLD BACKUP").unwrap();
         std::fs::create_dir(d.path().join(format!(".oxshrc.bak.{stamp}.1"))).unwrap();
-        std::os::unix::fs::symlink(&victim, d.path().join(format!(".oxshrc.bak.{stamp}.2"))).unwrap();
-        std::os::unix::fs::symlink(&missing, d.path().join(format!(".oxshrc.bak.{stamp}.3"))).unwrap();
+        std::os::unix::fs::symlink(&victim, d.path().join(format!(".oxshrc.bak.{stamp}.2")))
+            .unwrap();
+        std::os::unix::fs::symlink(&missing, d.path().join(format!(".oxshrc.bak.{stamp}.3")))
+            .unwrap();
         let b = backup_existing(&p, stamp).unwrap();
-        assert_eq!(b.file_name().unwrap().to_string_lossy(), format!(".oxshrc.bak.{stamp}.4"));
+        assert_eq!(
+            b.file_name().unwrap().to_string_lossy(),
+            format!(".oxshrc.bak.{stamp}.4")
+        );
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "CONFIG");
         assert_eq!(
             std::fs::read_to_string(d.path().join(format!(".oxshrc.bak.{stamp}"))).unwrap(),
             "OLD BACKUP"
         );
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "PRECIOUS");
-        assert!(!missing.exists(), "a dangling link must not be created through");
+        assert!(
+            !missing.exists(),
+            "a dangling link must not be created through"
+        );
     }
 
     /// A9: every candidate taken -> an error, and `--init-force` writes nothing.
@@ -772,8 +799,16 @@ mod init_tests {
         let p = d.path().join(".oxshrc");
         std::os::unix::fs::symlink(&real, &p).unwrap();
         assert_eq!(init_config_at(&p, true), ConfigOutcome::Written(p.clone()));
-        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), default_config_content());
+        assert!(
+            std::fs::symlink_metadata(&p)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            default_config_content()
+        );
         let b = baks(d.path());
         assert_eq!(b.len(), 1);
         assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), "# MANAGED\n");
@@ -800,7 +835,10 @@ mod init_tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join(".oxshrc");
         std::fs::write(&p, "# MINE\n").unwrap();
-        assert_eq!(init_config_at(&p, false), ConfigOutcome::AlreadyExists(p.clone()));
+        assert_eq!(
+            init_config_at(&p, false),
+            ConfigOutcome::AlreadyExists(p.clone())
+        );
         assert!(baks(d.path()).is_empty());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "# MINE\n");
     }
@@ -908,10 +946,16 @@ mod init_tests {
         let dest = d.path().join("new dir; touch pwned").join(".oxshrc");
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         let cmd = migrate_command(&legacy, &dest);
-        let st = std::process::Command::new("sh").arg("-c").arg(&cmd).status().unwrap();
+        let st = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .status()
+            .unwrap();
         assert!(st.success(), "{cmd}");
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "x = 1\n");
-        assert!(!d.path().join("pwned").exists() && !d.path().join("new dir").join("pwned").exists());
+        assert!(
+            !d.path().join("pwned").exists() && !d.path().join("new dir").join("pwned").exists()
+        );
         assert!(!dest.parent().unwrap().join("pwned").exists());
     }
 
@@ -931,7 +975,11 @@ mod init_tests {
             ("windows", include_str!("defaults/config_windows.toml")),
         ] {
             let c = active(content);
-            assert!(c.env.is_empty(), "{name}: no environment is forced: {:?}", c.env);
+            assert!(
+                c.env.is_empty(),
+                "{name}: no environment is forced: {:?}",
+                c.env
+            );
             assert!(!c.aliases.contains_key("cat"), "{name}");
             assert!(!c.aliases.contains_key("jq"), "{name}");
             for (k, v) in &c.aliases {
@@ -944,14 +992,21 @@ mod init_tests {
         let linux = active(include_str!("defaults/config_linux.toml"));
         assert!(!linux.aliases.contains_key("ls"), "ls stays the system ls");
         let keys: std::collections::BTreeSet<_> = linux.aliases.keys().cloned().collect();
-        let want: std::collections::BTreeSet<_> =
-            ["..", "...", "ll", "la", "grep"].iter().map(|s| s.to_string()).collect();
+        let want: std::collections::BTreeSet<_> = ["..", "...", "ll", "la", "grep"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(keys, want);
         assert_eq!(linux.aliases["ll"], "ls -l");
         assert_eq!(linux.aliases["la"], "ls -la");
         // the same tools are offered as comments, not dropped
         let raw = include_str!("defaults/config_linux.toml");
-        for example in ["# ls = \"eza", "# cat = \"bat", "# jq = \"from-json\"", "# EDITOR = \"nvim\""] {
+        for example in [
+            "# ls = \"eza",
+            "# cat = \"bat",
+            "# jq = \"from-json\"",
+            "# EDITOR = \"nvim\"",
+        ] {
             assert!(raw.contains(example), "missing example {example}");
         }
     }
@@ -974,9 +1029,14 @@ mod init_tests {
             .find("<!-- default-config:start -->")
             .expect("README marks the start of the default config");
         let rest = &readme[start..];
-        let open = rest.find("```toml\n").expect("a toml block follows the marker") + "```toml\n".len();
+        let open = rest
+            .find("```toml\n")
+            .expect("a toml block follows the marker")
+            + "```toml\n".len();
         let close = rest[open..].find("\n```").expect("the block is closed") + open;
-        let end = rest.find("<!-- default-config:end -->").expect("README marks the end");
+        let end = rest
+            .find("<!-- default-config:end -->")
+            .expect("README marks the end");
         assert!(close < end);
         assert_eq!(
             format!("{}\n", &rest[open..close]),
