@@ -127,6 +127,64 @@ enum Flow {
     Exit,
     /// Ctrl-C during expansion: abandon the rest of the line with `$?=130`.
     Abort,
+    /// A refused command (D5): abandon the rest of the line, keeping `$?`.
+    Stop,
+}
+
+/// Does this segment have a pipe or redirect operator (not `;`/`&&`/`||`/`&`)?
+fn has_pipe_or_redirect(items: &[Item]) -> bool {
+    items.iter().any(|i| {
+        i.tok
+            .op_kind()
+            .is_some_and(|k| !k.is_chain() && k != OpKind::Background)
+    })
+}
+
+/// D5, checked before anything on the line runs: the first chain segment
+/// whose literal command word (after one env-prefix assignment and alias
+/// resolution with the aliases defined now) is a builtin, and that has a
+/// pipe or redirect operator. Returns the builtin's name.
+fn d5_violation(tokens: &[Token], aliases: &HashMap<String, String>) -> Option<String> {
+    for (seg, _) in sparse::split_chain(tokens.to_vec()) {
+        if let Some(Token::Word(w)) = seg.first()
+            && matches!(w.literal_text().as_deref(), Some("for" | "while" | "if"))
+        {
+            continue;
+        }
+        let mut items: Vec<Item> = seg
+            .into_iter()
+            .map(|tok| Item {
+                tok,
+                from_alias: false,
+            })
+            .collect();
+        if let Some(Item {
+            tok: Token::Word(w),
+            ..
+        }) = items.first()
+            && w.assignment().is_some()
+            && items.len() > 1
+        {
+            items.remove(0);
+        }
+        // Alias errors are reported when the segment runs.
+        let Ok(items) = resolve_alias_items(items, aliases) else {
+            continue;
+        };
+        if !has_pipe_or_redirect(&items) {
+            continue;
+        }
+        if let Some(Item {
+            tok: Token::Word(w),
+            ..
+        }) = items.first()
+            && let Some(name) = w.literal_text()
+            && builtins::BUILTIN_NAMES.contains(&name.as_str())
+        {
+            return Some(name);
+        }
+    }
+    None
 }
 
 /// Expand one argument position. D1(b) cut words and unquoted alias-body
@@ -578,6 +636,16 @@ impl Shell {
                 return false;
             }
         };
+        // D5 fails closed for the whole line, like a syntax error: a refused
+        // builtin must not let later commands run in the wrong state (`cd sub
+        // > /dev/null; rm …`).
+        if let Some(name) = d5_violation(&tokens, &self.aliases) {
+            eprintln!(
+                "oxsh: {name}: redirections and pipes are not supported for builtins yet (#11); nothing on the line was run"
+            );
+            self.last_exit_code = 1;
+            return false;
+        }
         let chars: Vec<char> = input.chars().collect();
         for (seg, op) in sparse::split_chain(tokens) {
             // Ctrl-C abandons the rest of the command line, like other shells.
@@ -627,6 +695,7 @@ impl Shell {
                     self.last_exit_code = 130;
                     break;
                 }
+                Flow::Stop => break,
                 Flow::Next => {}
             }
             if should_skip(op, self.last_exit_code) {
@@ -761,11 +830,7 @@ impl Shell {
         };
         // Any pipe or redirect operator token, even one left as a literal
         // argument because it has no target (D5 is lexical).
-        let has_ops = items.iter().any(|i| {
-            i.tok
-                .op_kind()
-                .is_some_and(|k| !k.is_chain() && k != OpKind::Background)
-        });
+        let has_ops = has_pipe_or_redirect(&items);
         let stages = sparse::parse_pipeline(items);
 
         let mut cmds: Vec<parser::Command> = Vec::with_capacity(stages.len());
@@ -790,13 +855,16 @@ impl Shell {
             .and_then(|c| c.args.first())
             .cloned()
             .unwrap_or_default();
-        // D5: builtins cannot honour redirects or pipes yet (#11).
+        // D5: builtins cannot honour redirects or pipes yet (#11). Literal
+        // command words were refused before the line ran (d5_violation); this
+        // catches a word that becomes a builtin only by expansion or by an
+        // alias defined earlier on the line, and stops the rest of the line.
         if has_ops && builtins::BUILTIN_NAMES.contains(&first.as_str()) {
             eprintln!(
-                "oxsh: {first}: redirections and pipes are not supported for builtins yet (#11)"
+                "oxsh: {first}: redirections and pipes are not supported for builtins yet (#11); the rest of the line was not run"
             );
             self.last_exit_code = 1;
-            return Flow::Next;
+            return Flow::Stop;
         }
 
         if !has_ops && cmds.len() == 1 {

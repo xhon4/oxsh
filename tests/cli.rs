@@ -156,6 +156,51 @@ fn builtin_with_pipe_or_redirect_is_an_explicit_error() {
     assert!(!dir.path().join("out.txt").exists());
 }
 
+/// B1 (review round 1): a D5 refusal rejects the whole line before anything
+/// on it runs, like a syntax error, so later commands never run in the state
+/// the refused builtin would have set (cwd, variables, exit).
+#[test]
+fn builtin_refusal_rejects_the_whole_line() {
+    for script in [
+        "cd sub > /dev/null; rm -v a.txt",
+        "cd sub 2> /dev/null; rm -v a.txt",
+        "export K=1 > /dev/null; /bin/rm a.txt",
+        "exit 1 > /dev/null; /bin/rm a.txt",
+        "/bin/rm a.txt; cd sub | cat",
+        "/bin/rm a.txt && X=1 cd sub > /dev/null",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "DATA\n").unwrap();
+        std::fs::write(dir.path().join("sub/a.txt"), "SUB\n").unwrap();
+        oxsh()
+            .current_dir(dir.path())
+            .args(["-c", script])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains("nothing on the line was run"));
+        assert!(dir.path().join("a.txt").exists(), "{script}");
+        assert!(dir.path().join("sub/a.txt").exists(), "{script}");
+    }
+}
+
+/// A command word that becomes a builtin only by expansion is refused when
+/// it is reached, and the rest of the line does not run.
+#[test]
+fn builtin_refusal_by_expansion_stops_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    oxsh()
+        .current_dir(dir.path())
+        .args(["-c", "X=echo; $X hi > o.txt; /bin/touch AFTER"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("the rest of the line was not run"));
+    assert!(!dir.path().join("o.txt").exists());
+    assert!(!dir.path().join("AFTER").exists());
+}
+
 #[test]
 fn redirect_target_must_be_exactly_one_field() {
     // D4: zero or several fields are an ambiguous redirect; nothing runs or is written (I5).
