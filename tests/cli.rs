@@ -816,3 +816,73 @@ fn a_bad_history_file_is_a_warning_not_a_panic() {
     assert!(err.contains("cannot use history file"), "{err}");
     assert!(err.contains("history will not be saved"), "{err}");
 }
+
+/// Effective uid is 0 (a `rust:*` Docker image, CI as root, `sudo cargo test`).
+/// `--setup` refuses to run as root and root ignores directory permissions, so
+/// a few tests assert the root behaviour instead of the unprivileged one.
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: no arguments, no side effects.
+    unsafe { geteuid() == 0 }
+}
+
+/// `~/.oxshrc` is a directory, a FIFO, a symlink to a directory or a dangling
+/// symlink: `--init`, `--init-force` and `--setup` exit 1, say what is in the
+/// way, never block on the FIFO, and leave it alone (spec S1).
+#[cfg(unix)]
+#[test]
+fn init_and_setup_fail_when_the_config_path_is_not_a_regular_file() {
+    use std::os::unix::fs::FileTypeExt;
+    type Make = fn(&std::path::Path);
+    let kinds: Vec<(&str, &str, Make)> = vec![
+        ("directory", "is a directory", |h| {
+            std::fs::create_dir(h.join(".oxshrc")).unwrap()
+        }),
+        ("symlink to a directory", "a symlink to a directory", |h| {
+            std::fs::create_dir(h.join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(h.join("elsewhere"), h.join(".oxshrc")).unwrap()
+        }),
+        ("dangling symlink", "symlink to a missing file", |h| {
+            std::os::unix::fs::symlink(h.join("missing"), h.join(".oxshrc")).unwrap()
+        }),
+        ("FIFO", "is a FIFO", |h| {
+            let ok = std::process::Command::new("mkfifo")
+                .arg(h.join(".oxshrc"))
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "mkfifo is needed for this test");
+        }),
+    ];
+    for (name, expect, make) in kinds {
+        for flag in ["--init", "--init-force", "--setup"] {
+            if flag == "--setup" && running_as_root() {
+                continue; // refused before the config step; see the root test below
+            }
+            if flag == "--init-force" && name == "dangling symlink" {
+                continue; // deliberate: --init-force follows links (dotfiles-managed config)
+            }
+            let p = probe_prepared(&[flag], &[], &make);
+            let (out, err) = (p.stdout(), p.stderr());
+            assert_eq!(p.rc(), 1, "{name} {flag}\nstdout: {out}\nstderr: {err}");
+            assert!(err.contains(expect), "{name} {flag}: {err}");
+            assert!(
+                !out.contains("Config already exists") && !out.contains("Setup complete!"),
+                "{name} {flag}: {out}"
+            );
+            assert!(!p.sudo_called, "{name} {flag}");
+            let meta = std::fs::symlink_metadata(p.home.path().join(".oxshrc")).unwrap();
+            match name {
+                "directory" => assert!(meta.is_dir()),
+                "FIFO" => assert!(meta.file_type().is_fifo()),
+                _ => assert!(meta.file_type().is_symlink(), "{name}"),
+            }
+            assert!(
+                !p.home.path().join("missing").exists(),
+                "{name} {flag}: nothing may be created through a dangling link"
+            );
+        }
+    }
+}

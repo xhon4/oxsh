@@ -200,6 +200,23 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
         return ConfigOutcome::Failed;
     }
 
+    // Whatever is at the path (a symlink is followed) must be a regular file or
+    // not exist. A directory, FIFO, socket or device is not a config: report it
+    // instead of calling it "already exists", and never open it for writing
+    // (opening a FIFO for writing would block forever).
+    if let Ok(m) = std::fs::metadata(path)
+        && !m.is_file()
+    {
+        let link = std::fs::symlink_metadata(path).is_ok_and(|l| l.file_type().is_symlink());
+        eprintln!(
+            "oxsh: {} is {}{}, not a config file; move or remove it, then run oxsh --init again",
+            path.display(),
+            if link { "a symlink to " } else { "" },
+            describe_file_type(&m.file_type()),
+        );
+        return ConfigOutcome::Failed;
+    }
+
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
     if force {
@@ -222,6 +239,7 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
                 );
                 return ConfigOutcome::Failed;
             }
+            // A regular file (checked above): the user's config, left alone.
             println!("Config already exists: {}", path.display());
             println!("Use --init-force to overwrite.");
             return ConfigOutcome::AlreadyExists(path.to_path_buf());
@@ -242,6 +260,28 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
             eprintln!("oxsh: cannot write {}: {e}", path.display());
             ConfigOutcome::Failed
         }
+    }
+}
+
+/// "a directory", "a FIFO", ... for the error message.
+fn describe_file_type(ft: &std::fs::FileType) -> &'static str {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if ft.is_fifo() {
+            return "a FIFO (named pipe)";
+        }
+        if ft.is_socket() {
+            return "a socket";
+        }
+        if ft.is_block_device() || ft.is_char_device() {
+            return "a device file";
+        }
+    }
+    if ft.is_dir() {
+        "a directory"
+    } else {
+        "not a regular file"
     }
 }
 
@@ -344,13 +384,62 @@ mod init_tests {
         assert!(!target.exists(), "the link target must not be created");
     }
 
+    /// Something that exists but is not a regular file is not a config: both
+    /// modes fail (exit 1), say what it is, and leave it alone (spec S1).
     #[test]
-    fn a_directory_in_the_way_fails() {
+    fn a_directory_in_the_way_fails_in_both_modes() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join(".oxshrc");
         std::fs::create_dir(&p).unwrap();
-        assert_eq!(init_config_at(&p, true), ConfigOutcome::Failed);
-        let r = init_config_at(&p, false);
-        assert_eq!(r, ConfigOutcome::AlreadyExists(p.clone()));
+        for force in [true, false] {
+            let r = init_config_at(&p, force);
+            assert_eq!(r, ConfigOutcome::Failed, "force={force}");
+            assert_eq!(r.exit_code(), 1, "force={force}");
+        }
+        assert!(p.is_dir() && std::fs::read_dir(&p).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn a_fifo_in_the_way_fails_and_never_blocks() {
+        use std::os::unix::fs::FileTypeExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&p)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("SKIPPED: mkfifo is not available on this machine");
+            return;
+        }
+        // Opening a FIFO for writing blocks until a reader shows up: reaching
+        // `open` at all would hang this test, so a pass proves it is not.
+        for force in [true, false] {
+            let r = init_config_at(&p, force);
+            assert_eq!(r, ConfigOutcome::Failed, "force={force}");
+        }
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn a_symlink_to_a_directory_fails_and_a_symlink_to_a_file_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        let dir = d.path().join("adir");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &p).unwrap();
+        for force in [true, false] {
+            assert_eq!(init_config_at(&p, force), ConfigOutcome::Failed);
+        }
+        // A link to a regular file is a dotfiles-managed config: `--init` keeps it.
+        std::fs::remove_file(&p).unwrap();
+        let real = d.path().join("managed");
+        std::fs::write(&real, "# MANAGED\n").unwrap();
+        std::os::unix::fs::symlink(&real, &p).unwrap();
+        assert_eq!(
+            init_config_at(&p, false),
+            ConfigOutcome::AlreadyExists(p.clone())
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "# MANAGED\n");
     }
 }
