@@ -32,7 +32,7 @@ struct Session {
     child: Child,
     master: File,
     output: Arc<Mutex<Vec<u8>>>,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 impl Session {
@@ -105,8 +105,12 @@ impl Session {
             child,
             master,
             output,
-            _home: home,
+            home,
         }
+    }
+
+    fn dir(&self) -> &std::path::Path {
+        self.home.path()
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -244,4 +248,165 @@ fn ctrl_c_during_command_substitution_aborts_the_command() {
         !out.contains("BODY_RAN"),
         "loop body command ran after ^C interrupted its $(...)"
     );
+}
+
+/// Interrupt one `$(...)` of a line, then check what the rest of the line did.
+fn interrupt(sh: &mut Session, line: &str) {
+    sh.send(format!("{line}\r").as_bytes());
+    std::thread::sleep(Duration::from_millis(500));
+    sh.send(b"\x03");
+}
+
+/// Ctrl-C during a substitution abandons the whole line (spec decisions 6 and
+/// 12, invariant I4): assignments are not committed, an env-prefixed command
+/// and later substitutions never run, and alias bodies abort the same way.
+#[test]
+fn ctrl_c_in_a_substitution_commits_nothing() {
+    let mut sh = Session::start();
+    sh.run_marked("X=old; echo READY\"_\"3", "READY_3");
+
+    // `X=$(slow)` keeps the old value (intentional difference: bash commits "").
+    interrupt(&mut sh, "X=$(sleep 5)");
+    sh.run_marked("echo KEPT\"_\"[$X]\"_\"$?", "KEPT_[old]_130");
+
+    // An env-prefix whose value is interrupted does not run its command.
+    interrupt(&mut sh, "Y=$(sleep 5) touch prefixed");
+    sh.run_marked("test -e prefixed; echo PREFIX\"_\"$?", "PREFIX_1");
+
+    // Substitutions after the interrupted one do not run.
+    interrupt(&mut sh, "/bin/echo $(sleep 5) $(touch later)");
+    sh.run_marked("test -e later; echo LATER\"_\"$?", "LATER_1");
+
+    // Nor does the rest of the line after an interrupted alias body.
+    sh.run_marked(
+        "alias slow='/bin/echo $(sleep 5)'; echo ALIAS\"_\"SET",
+        "ALIAS_SET",
+    );
+    interrupt(&mut sh, "slow; touch after_alias");
+    sh.run_marked("test -e after_alias; echo ALIASED\"_\"$?", "ALIASED_1");
+}
+
+/// The fixture of `tests/corpus` (`basic-v1`, plus `zz` for `basic-v1+zz`),
+/// created in the session's directory before anything is typed.
+fn pty_fixture(dir: &std::path::Path, kind: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    for (f, c) in [
+        ("a.txt", "DATA\n"),
+        ("b.txt", ""),
+        ("b.log", "x\n"),
+        (".hidden", ""),
+    ] {
+        std::fs::write(dir.join(f), c).unwrap();
+    }
+    if kind == "basic-v1+zz" {
+        std::fs::write(dir.join("zz"), "#!/bin/sh\nsleep 3\n").unwrap();
+        std::fs::set_permissions(dir.join("zz"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Run one PTY corpus case; return its problems.
+fn run_pty_case(c: &serde_json::Value) -> Vec<String> {
+    let mut sh = Session::start();
+    pty_fixture(sh.dir(), c["fixture"].as_str().unwrap_or("basic-v1"));
+    sh.run_marked("echo READY\"_\"P", "READY_P");
+    let steps = c["steps"].as_array().cloned().unwrap_or_default();
+    // The last `type` step is the refuter's status probe; it is replaced by a
+    // marked one so the typed echo cannot match.
+    let probe_at = steps
+        .iter()
+        .rposition(|s| s[0] == "type" && s[1].as_str().is_some_and(|t| t.contains("MARK")));
+    for (i, st) in steps.iter().enumerate() {
+        if Some(i) == probe_at {
+            break;
+        }
+        match st[0].as_str() {
+            Some("type") => sh.send(format!("{}\r", st[1].as_str().unwrap_or("")).as_bytes()),
+            Some("wait") => {
+                std::thread::sleep(Duration::from_secs_f64(st[1].as_f64().unwrap_or(0.5)))
+            }
+            Some("ctrl_c") => sh.send(b"\x03"),
+            other => panic!("{}: unknown step {other:?}", c["id"]),
+        }
+    }
+    sh.run_marked("/bin/echo MA\"\"RK st=$? X=[$X] END", "MARK st=");
+    sh.wait_for(" END", Duration::from_secs(5));
+    let out = String::from_utf8_lossy(&sh.output.lock().unwrap()).to_string();
+    let line: String = out
+        .rsplit("MARK st=")
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| *c != '\r' && *c != '\n')
+        .collect();
+    let e = &c["expect"];
+    let mut bad = Vec::new();
+    if let Some(want) = e["after_status"].as_i64()
+        && !line.starts_with(&format!("{want} "))
+    {
+        bad.push(format!("status line {line:?}, want {want}"));
+    }
+    for s in e["after_stdout_contains"].as_array().into_iter().flatten() {
+        let s = s.as_str().unwrap_or("");
+        if !line.contains(s) {
+            bad.push(format!("status line {line:?} lacks {s:?}"));
+        }
+    }
+    for f in e["files_absent"].as_array().into_iter().flatten() {
+        let f = f.as_str().unwrap_or("");
+        if sh.dir().join(f).exists() {
+            bad.push(format!("unexpected file {f}"));
+        }
+    }
+    if let Some(m) = e["file_equals"].as_object() {
+        for (f, want) in m {
+            let got = std::fs::read_to_string(sh.dir().join(f)).ok();
+            if got.as_deref() != want.as_str() {
+                bad.push(format!("{f}={got:?} != {want}"));
+            }
+        }
+    }
+    let known = [
+        "after_status",
+        "after_stdout_contains",
+        "files_absent",
+        "file_equals",
+    ];
+    if let Some(m) = e.as_object() {
+        for k in m.keys().filter(|k| !known.contains(&k.as_str())) {
+            bad.push(format!("unsupported expect key {k}"));
+        }
+    }
+    bad
+}
+
+/// Ctrl-C cases from `tests/corpus/pty/*.jsonl` (the refuter's PR-A round-1
+/// cases): ^C during a `$(...)` commits nothing on the line (D12, I4).
+#[test]
+fn pty_corpus() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/pty");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    files.sort();
+    let mut failures = Vec::new();
+    let mut n = 0;
+    for f in &files {
+        for line in std::fs::read_to_string(f).unwrap().lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let c: serde_json::Value = serde_json::from_str(line).unwrap();
+            n += 1;
+            let p = run_pty_case(&c);
+            if !p.is_empty() {
+                failures.push(format!("{}: {}", c["id"], p.join("; ")));
+            }
+        }
+    }
+    eprintln!("pty corpus: {n} cases, {} failed", failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
