@@ -423,3 +423,33 @@ fn partial_pipeline_consumer_does_not_hang() {
         .success()
         .stdout(predicate::str::contains("line1").and(predicate::str::contains("line2").not()));
 }
+
+/// Debt B17 pin (validator N9): `--init`/`--init-force` anywhere in argv,
+/// even as a `-c` script argument, writes the default config and the script
+/// never runs. The corpus runner refuses these flags (rf-0184/0185 are
+/// skipped), so this test pins the debt with HOME in a temporary directory
+/// and checks that the write lands there.
+#[cfg(unix)]
+#[test]
+fn init_flag_among_script_args_is_debt_b17() {
+    for flag in ["--init", "--init-force"] {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        oxsh()
+            .current_dir(work.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .args(["-c", "/usr/bin/printf '[%s]' \"$1\"", flag])
+            .assert()
+            .success()
+            .stdout(
+                predicate::str::contains("Config written to:")
+                    .and(predicate::str::contains("[").not()),
+            );
+        let rc = home.path().join(".oxshrc");
+        assert!(rc.is_file(), "{flag}: the write must land in the temp HOME");
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1, "{flag}");
+        assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0, "{flag}");
+    }
+}
