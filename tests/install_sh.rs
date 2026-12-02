@@ -50,12 +50,17 @@ cat > "$d/oxsh" <<'EOS'
 echo "oxsh $*" >> "$LOG"
 case "$1" in
   --version) echo "oxsh 0.0.0" ;;
-  --setup) exit "${FAKE_SETUP_RC:-0}" ;;
+  --setup|--init) exit "${FAKE_SETUP_RC:-0}" ;;
 esac
 exit 0
 EOS
 chmod 755 "$d/oxsh"
 "#;
+
+/// `id -u` always reports an ordinary user, so the suite behaves the same when
+/// `cargo test` itself runs as root (a `rust:*` container). The root refusal is
+/// tested by replacing this stub with one that says 0.
+const FAKE_ID: &str = "#!/bin/sh\necho 1000\n";
 
 const FAKE_RUSTC: &str = "#!/bin/sh\necho \"rustc $FAKE_RUSTC_VERSION (fake 2026-01-01)\"\n";
 
@@ -92,6 +97,7 @@ fn setup() -> Setup {
     write_exec(&stubs.join("cargo"), FAKE_CARGO);
     write_exec(&stubs.join("rustc"), FAKE_RUSTC);
     write_exec(&stubs.join("sudo"), FAKE_SUDO);
+    write_exec(&stubs.join("id"), FAKE_ID);
     let log = root.path().join("log");
     std::fs::write(&log, "").unwrap();
     Setup {
@@ -115,6 +121,16 @@ impl Setup {
         extra: &[(&str, &str)],
         without_stub: &[&str],
     ) -> Output {
+        self.run_with("/bin/bash", cwd, rustc, extra, without_stub)
+    }
+    fn run_with(
+        &self,
+        interpreter: &str,
+        cwd: &Path,
+        rustc: &str,
+        extra: &[(&str, &str)],
+        without_stub: &[&str],
+    ) -> Output {
         // Per-run PATH: the stubs minus the ones the test removes, then the tools.
         let stubs = self.root.path().join("stubs-run");
         let _ = std::fs::remove_dir_all(&stubs);
@@ -126,7 +142,7 @@ impl Setup {
                 std::fs::copy(entry.path(), stubs.join(&name)).unwrap();
             }
         }
-        Command::new("/bin/bash")
+        Command::new(interpreter)
             .arg(self.repo.join("install.sh"))
             .current_dir(cwd)
             .env_clear()
@@ -244,20 +260,45 @@ fn a_user_owned_prefix_never_calls_sudo_and_only_writes_the_config() {
     assert!(t.contains("not offered as a login shell"), "{t}");
 }
 
+/// A directory the current user cannot write to, or `None` when this process
+/// ignores directory permissions (a real root): the script's `-w` test then
+/// sees every directory as writable, so a protected prefix cannot be modelled.
 fn read_only_dir(s: &Setup) -> Option<PathBuf> {
     let dir = s.root.path().join("sysdir");
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     if std::fs::write(dir.join("probe"), "").is_ok() {
-        return None; // running as root: cannot model a protected directory
+        return None;
     }
     Some(dir)
+}
+
+/// What the script does when it is run (as the stubbed ordinary user) by a
+/// process that ignores directory permissions: the directory counts as
+/// writable, so no sudo, no registration, only `--init`. This replaces the
+/// protected-prefix tests in that environment.
+fn assert_root_like_process_takes_the_user_owned_path(s: &Setup, test: &str) {
+    eprintln!(
+        "{test}: this process ignores directory permissions (uid 0 with DAC override), so a \
+         protected prefix cannot be modelled; asserting the writable-prefix behaviour instead"
+    );
+    let dir = s.root.path().join("sysdir");
+    let o = s.run("1.100.1", &[("INSTALL_DIR", dir.to_str().unwrap())], &[]);
+    assert_eq!(rc(&o), 0, "{}", text(&o));
+    let log = s.log();
+    assert!(!log.contains("sudo"), "{log}");
+    assert!(
+        log.contains("oxsh --init") && !log.contains("--setup"),
+        "{log}"
+    );
 }
 
 #[test]
 fn a_protected_prefix_uses_sudo_only_for_the_copy_then_runs_setup() {
     let s = setup();
-    let Some(dir) = read_only_dir(&s) else { return };
+    let Some(dir) = read_only_dir(&s) else {
+        return assert_root_like_process_takes_the_user_owned_path(&s, "protected_prefix");
+    };
     let o = s.run(
         "1.100.1",
         &[
@@ -284,7 +325,11 @@ fn a_protected_prefix_uses_sudo_only_for_the_copy_then_runs_setup() {
 #[test]
 fn a_failed_setup_is_reported_honestly_with_a_failing_status() {
     let s = setup();
-    let Some(dir) = read_only_dir(&s) else { return };
+    let Some(dir) = read_only_dir(&s) else {
+        // The same honesty rule is asserted for every uid by
+        // `a_failed_init_is_reported_honestly_with_a_failing_status` below.
+        return assert_root_like_process_takes_the_user_owned_path(&s, "failed_setup");
+    };
     let o = s.run(
         "1.100.1",
         &[
@@ -303,7 +348,9 @@ fn a_failed_setup_is_reported_honestly_with_a_failing_status() {
 #[test]
 fn a_protected_prefix_without_sudo_is_a_clear_error_and_builds_no_install() {
     let s = setup();
-    let Some(dir) = read_only_dir(&s) else { return };
+    let Some(dir) = read_only_dir(&s) else {
+        return assert_root_like_process_takes_the_user_owned_path(&s, "no_sudo");
+    };
     let o = s.run(
         "1.100.1",
         &[("INSTALL_DIR", dir.to_str().unwrap())],
@@ -345,4 +392,116 @@ fn it_builds_from_the_script_directory_and_honours_cargo_target_dir() {
     );
     assert!(dest.join("oxsh").is_file());
     assert!(!s.root.path().join("target").exists());
+}
+
+#[test]
+fn a_failed_init_is_reported_honestly_with_a_failing_status() {
+    // Works for every uid: a user-owned prefix, and the config step fails.
+    let s = setup();
+    let dest = s.root.path().join("bin");
+    let o = s.run(
+        "1.100.1",
+        &[
+            ("INSTALL_DIR", dest.to_str().unwrap()),
+            ("FAKE_SETUP_RC", "1"),
+        ],
+        &[],
+    );
+    let t = text(&o);
+    assert_eq!(rc(&o), 1, "{t}");
+    assert!(t.contains("setup did not finish"), "{t}");
+    assert!(!t.contains("installed successfully"), "{t}");
+    assert!(dest.join("oxsh").is_file(), "the binary stays installed");
+}
+
+#[test]
+fn it_refuses_to_run_under_sh_or_dash_with_a_clear_message() {
+    let Some(dash) = ["/usr/bin/dash", "/bin/dash"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+    else {
+        eprintln!("SKIPPED: dash is not installed on this machine");
+        return;
+    };
+    for interpreter in [dash, "/bin/sh"] {
+        // /bin/sh may be bash itself (Fedora, macOS); then the script is fine.
+        let s = setup();
+        // Even with a uid-0 `id`, the guard must speak before anything else.
+        write_exec(&s.stubs.join("id"), "#!/bin/sh\necho 0\n");
+        let o = s.run_with(interpreter, &s.repo, "1.100.1", &[], &[]);
+        let t = text(&o);
+        let is_bash = interpreter == "/bin/sh"
+            && Command::new(interpreter)
+                .args(["-c", "test -n \"$BASH_VERSION\""])
+                .status()
+                .is_ok_and(|st| st.success());
+        if is_bash {
+            continue;
+        }
+        assert_eq!(rc(&o), 1, "{interpreter}: {t}");
+        assert!(
+            t.contains("needs bash") && t.contains("bash install.sh"),
+            "{interpreter}: {t}"
+        );
+        assert!(
+            !t.contains("not found") && !t.contains("Bad substitution"),
+            "{interpreter}: {t}"
+        );
+        assert_eq!(s.log(), "", "{interpreter}: nothing may run");
+    }
+}
+
+#[test]
+fn a_relative_install_dir_is_relative_to_where_the_script_was_started() {
+    let s = setup();
+    let cwd = s.root.path().join("elsewhere");
+    std::fs::create_dir(&cwd).unwrap();
+    let o = s.run_in(&cwd, "1.100.1", &[("INSTALL_DIR", "rel/bin")], &[]);
+    let t = text(&o);
+    assert_eq!(rc(&o), 0, "{t}");
+    let cwd = cwd.canonicalize().unwrap();
+    assert!(cwd.join("rel/bin/oxsh").is_file(), "{t}");
+    assert!(
+        !s.repo.join("rel").exists(),
+        "must not land inside the repository"
+    );
+    assert!(
+        t.contains(&format!("{}/rel/bin/oxsh", cwd.display())),
+        "{t}"
+    );
+    // A directory named like an option is just a directory.
+    let o = s.run_in(&cwd, "1.100.1", &[("INSTALL_DIR", "-x")], &[]);
+    assert_eq!(rc(&o), 0, "{}", text(&o));
+    assert!(cwd.join("-x/oxsh").is_file());
+}
+
+#[test]
+fn a_literal_tilde_in_install_dir_is_refused_not_created_in_the_repo() {
+    for dir in ["~", "~/bin", "~/.local/bin"] {
+        let s = setup();
+        let o = s.run("1.100.1", &[("INSTALL_DIR", dir)], &[]);
+        let t = text(&o);
+        assert_eq!(rc(&o), 1, "{dir}: {t}");
+        assert!(
+            t.contains("literal '~'") && t.contains("$HOME"),
+            "{dir}: {t}"
+        );
+        assert_eq!(s.log(), "", "{dir}: nothing may run");
+        assert!(!s.repo.join("~").exists(), "{dir}");
+    }
+}
+
+#[test]
+fn rust_versions_with_leading_zeros_are_compared_as_decimals() {
+    // "1.088.0" is 1.88, not an invalid octal number that slips through.
+    let s = setup();
+    let o = s.run("1.087.0", &[], &[]);
+    assert_eq!(rc(&o), 1, "{}", text(&o));
+    assert!(!text(&o).contains("value too great"), "{}", text(&o));
+    assert!(!s.log().contains("cargo build"));
+    let s = setup();
+    let dest = s.root.path().join("bin");
+    let o = s.run("1.088.0", &[("INSTALL_DIR", dest.to_str().unwrap())], &[]);
+    assert_eq!(rc(&o), 0, "{}", text(&o));
+    assert!(!text(&o).contains("value too great"), "{}", text(&o));
 }

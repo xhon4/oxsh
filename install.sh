@@ -5,12 +5,24 @@
 #   INSTALL_DIR=~/.local/bin ./install.sh
 #                                     build, install without sudo, run `oxsh --init`
 #
+# Run it with bash (`./install.sh` or `bash install.sh`), not `sh install.sh`.
+# A relative INSTALL_DIR is taken relative to the directory you run the script
+# from (not the repository); a literal leading `~` (your shell did not expand
+# it) is refused.
+#
 # What it will and will not do:
 #   - never runs as root and never builds as root (run it as your normal user);
 #   - refuses to build with a Rust older than the `rust-version` in Cargo.toml;
 #   - uses sudo only to copy the binary into a directory you cannot write to;
 #   - never changes your login shell: `oxsh --setup` may add oxsh to /etc/shells
 #     (through sudo, and only for a root-owned binary), and prints what to do next.
+# POSIX-only on purpose: under dash/sh the bash-only syntax below would be
+# misread (the root check would silently not run), so stop here with a message.
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "install.sh needs bash. Run it as:  bash install.sh   (or ./install.sh)" >&2
+    exit 1
+fi
+
 set -euo pipefail
 
 bold='\033[1m'
@@ -33,6 +45,21 @@ if [[ "$(id -u)" -eq 0 ]]; then
     exit 1
 fi
 
+# Resolve INSTALL_DIR against the directory the script was started from,
+# BEFORE moving to the repository root below.
+INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
+case "$INSTALL_DIR" in
+    "~"|"~/"*)
+        fail "INSTALL_DIR starts with a literal '~' (your shell did not expand it): $INSTALL_DIR"
+        rest="${INSTALL_DIR#"~"}"
+        rest="${rest#/}"
+        echo "  Use \$HOME instead:  INSTALL_DIR=\$HOME${rest:+/$rest} ./install.sh"
+        exit 1
+        ;;
+    /*) ;;
+    *)  INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
+esac
+
 # Work from the repository root, wherever the script was started from.
 cd "$(dirname "${BASH_SOURCE[0]}")"
 if [[ ! -f Cargo.toml ]] || ! grep -q '^name = "oxsh"' Cargo.toml; then
@@ -40,7 +67,6 @@ if [[ ! -f Cargo.toml ]] || ! grep -q '^name = "oxsh"' Cargo.toml; then
     exit 1
 fi
 
-INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 BINARY_NAME="oxsh"
 
 # Check for the Rust toolchain, and for a new enough one, BEFORE building.
@@ -67,6 +93,9 @@ for n in "$f_major" "$f_minor" "$m_major" "$m_minor"; do
         exit 1
     fi
 done
+# Decimal, even with leading zeros ("08" would be an invalid octal number).
+f_major=$((10#$f_major)); f_minor=$((10#$f_minor))
+m_major=$((10#$m_major)); m_minor=$((10#$m_minor))
 if (( f_major < m_major || (f_major == m_major && f_minor < m_minor) )); then
     fail "oxsh needs Rust $MSRV or newer, but $RUSTC_BIN is $found ($(command -v "$RUSTC_BIN"))."
     echo "  Distribution packages are often older. Install or update with rustup:"
