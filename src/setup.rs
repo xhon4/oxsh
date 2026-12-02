@@ -8,6 +8,8 @@
 //!   element from `/` to the file is a real file/directory owned by root, not
 //!   world-writable and not writable by the invoking user (see
 //!   [`check_shell_path`]);
+//! - the running program must be oxsh itself (named `oxsh*`): started through a
+//!   loader (`ld.so ./oxsh`) or a wrapper, `current_exe()` is that program;
 //! - paths with whitespace or control characters (a newline would inject a
 //!   second `/etc/shells` line) are refused;
 //! - any failure (no `/etc/shells`, sudo missing or denied, the line not there
@@ -51,6 +53,8 @@ pub enum Refusal {
     NotCanonical,
     NotUtf8,
     BadChars,
+    /// The running program is not oxsh (a dynamic loader, valgrind, qemu...).
+    NotOxsh(String),
     Temp(PathBuf),
     Home(PathBuf),
     Stat(PathBuf, String),
@@ -70,6 +74,10 @@ impl std::fmt::Display for Refusal {
             Refusal::BadChars => write!(
                 f,
                 "the path contains whitespace or control characters (a newline would add a second line to /etc/shells)"
+            ),
+            Refusal::NotOxsh(name) => write!(
+                f,
+                "the running program is '{name}', not oxsh (was oxsh started through a loader such as ld.so, or a wrapper such as valgrind or qemu?)"
             ),
             Refusal::Temp(d) => write!(
                 f,
@@ -124,6 +132,13 @@ pub fn check_shell_path(
     {
         return Err(Refusal::NotCanonical);
     }
+    // The policy judges the running program: it must be oxsh itself. Started
+    // as `ld-linux-x86-64.so.2 ./oxsh`, `current_exe()` is the loader, which
+    // passes every ownership check and must never become somebody's shell.
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !name.starts_with("oxsh") {
+        return Err(Refusal::NotOxsh(name.to_string()));
+    }
     for t in temp_dirs {
         if path.starts_with(t) {
             return Err(Refusal::Temp(t.clone()));
@@ -136,6 +151,20 @@ pub fn check_shell_path(
         return Err(Refusal::Home(h.to_path_buf()));
     }
 
+    check_ownership_chain(path, stat)
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+/// Every element from `/` to `path` is a real file/directory owned by root,
+/// not writable by everyone or by the invoking user; the last one is an
+/// executable file.
+fn check_ownership_chain(
+    path: &Path,
+    stat: &dyn Fn(&Path) -> std::io::Result<Meta>,
+) -> Result<(), Refusal> {
     let comps: Vec<_> = path.components().collect();
     let mut cur = PathBuf::new();
     for (i, c) in comps.iter().enumerate() {
@@ -345,7 +374,7 @@ pub fn register_login_shell(env: &Env<'_>) -> Result<Registered, SetupError> {
     }
 }
 
-/// Single-quote `s` for a POSIX shell.
+/// Single-quote `s` for a POSIX shell, only when it needs it.
 fn sh_quote(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
@@ -353,12 +382,54 @@ fn sh_quote(s: &str) -> String {
     {
         return s.to_string();
     }
+    sh_quote_always(s)
+}
+
+/// Single-quote `s` for a POSIX shell, always (copy-paste commands).
+fn sh_quote_always(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The platforms whose recovery and install advice differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub enum Os {
+    Linux,
+    MacOs,
+}
+
+impl Os {
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    pub fn current() -> Os {
+        if cfg!(target_os = "macos") {
+            Os::MacOs
+        } else {
+            Os::Linux
+        }
+    }
+
+    /// The shell to fall back to when `$SHELL` says nothing usable.
+    fn default_shell(self) -> &'static str {
+        match self {
+            Os::Linux => "/bin/bash",
+            Os::MacOs => "/bin/zsh",
+        }
+    }
+}
+
 /// The shell to go back to: `$SHELL` when it is a sane absolute path that is
-/// not oxsh itself, else `/bin/bash`.
-fn previous_shell(shell_env: Option<&str>) -> String {
+/// not oxsh itself, else the platform's stock shell.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn previous_shell(shell_env: Option<&str>, os: Os) -> String {
     match shell_env {
         Some(s)
             if s.starts_with('/')
@@ -367,14 +438,26 @@ fn previous_shell(shell_env: Option<&str>) -> String {
         {
             s.to_string()
         }
-        _ => "/bin/bash".to_string(),
+        _ => os.default_shell().to_string(),
     }
 }
 
 /// The "try first, then chsh, and how to get back" text.
-fn next_steps(binary: &Path, shell_env: Option<&str>) -> String {
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn next_steps(binary: &Path, shell_env: Option<&str>, os: Os) -> String {
     let bin = sh_quote(&binary.to_string_lossy());
-    let prev = sh_quote(&previous_shell(shell_env));
+    let prev = sh_quote(&previous_shell(shell_env, os));
+    let admin = match os {
+        Os::Linux => {
+            format!("  (or, as root: usermod -s {prev} YOUR_USER; or: su -s {prev} YOUR_USER)\n")
+        }
+        Os::MacOs => format!(
+            "  (or, from an administrator account: sudo dscl . -create /Users/YOUR_USER UserShell {prev})\n"
+        ),
+    };
     format!(
         "\
 Try oxsh before making it your login shell: run `oxsh` from your current shell,
@@ -392,27 +475,216 @@ Before you do:
 
 If login ever fails, switch back from another session or a rescue shell:
   chsh -s {prev}
-  (or, as root: usermod -s {prev} YOUR_USER; or: su -s {prev} YOUR_USER)
-"
+{admin}"
     )
 }
 
-/// Help printed when registration is refused or fails.
-fn refusal_help(binary: Option<&Path>) -> String {
-    let install = match binary {
-        Some(b) => format!(
-            "  sudo install -m 755 {} /usr/local/bin/oxsh && /usr/local/bin/oxsh --setup\n",
-            sh_quote(&b.to_string_lossy())
-        ),
-        None => "  sudo install -m 755 /path/to/oxsh /usr/local/bin/oxsh && /usr/local/bin/oxsh --setup\n".into(),
+/// Directories oxsh can be installed to for a login shell, best first.
+const INSTALL_DIRS: [&str; 2] = ["/usr/local/bin", "/opt/oxsh/bin"];
+
+/// Everything the help text reads from the machine (injectable for tests).
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub struct HelpCtx<'a> {
+    /// Canonical path of the running binary, when it is known.
+    pub binary: Option<&'a Path>,
+    pub shells_file: &'a Path,
+    pub os: Os,
+    pub home: Option<&'a Path>,
+    pub temp_dirs: &'a [PathBuf],
+    /// `$PATH`, to find an oxsh that is already installed in a safe place.
+    pub path_env: Option<&'a str>,
+    pub stat: &'a dyn Fn(&Path) -> std::io::Result<Meta>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirState {
+    /// Exists, and root alone controls it and everything above it.
+    Ready,
+    /// Missing, but the nearest existing parent is controlled by root alone
+    /// (`sudo mkdir -p` makes it).
+    NeedsMkdir,
+    /// Owned or writable by someone else than root (e.g. Intel Homebrew's
+    /// `/usr/local`): a copy there would be refused too.
+    Unsafe,
+}
+
+fn dir_state(dir: &Path, stat: &dyn Fn(&Path) -> std::io::Result<Meta>) -> DirState {
+    let mut cur = PathBuf::new();
+    let mut missing = false;
+    for c in dir.components() {
+        cur.push(c);
+        if missing {
+            continue;
+        }
+        match stat(&cur) {
+            Ok(m) => {
+                if !m.is_dir || m.uid != 0 || m.mode & 0o002 != 0 || m.writable_by_me {
+                    return DirState::Unsafe;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
+            Err(_) => return DirState::Unsafe,
+        }
+    }
+    if missing {
+        DirState::NeedsMkdir
+    } else {
+        DirState::Ready
+    }
+}
+
+/// An `oxsh` on `$PATH` (other than the running one) that `--setup` would accept.
+fn safe_install_on_path(cx: &HelpCtx<'_>) -> Option<PathBuf> {
+    for dir in cx.path_env?.split(':') {
+        if !dir.starts_with('/') {
+            continue;
+        }
+        let Ok(real) = Path::new(dir).join("oxsh").canonicalize() else {
+            continue;
+        };
+        if Some(real.as_path()) == cx.binary {
+            continue;
+        }
+        if check_shell_path(&real, cx.home, cx.temp_dirs, cx.stat).is_ok() {
+            return Some(real);
+        }
+    }
+    None
+}
+
+/// Help for a binary the policy refused: where to put it so it is accepted.
+fn refusal_help(cx: &HelpCtx<'_>) -> String {
+    let mut out = String::from(
+        "oxsh works without being a login shell: just run `oxsh` from your current shell.\n\
+         To register it as a login shell, the binary must live where only root can write.\n",
+    );
+    if let Some(found) = safe_install_on_path(cx) {
+        let f = sh_quote(&found.to_string_lossy());
+        out.push_str(&format!(
+            "A root-owned oxsh is already installed; run its setup instead:\n  {f} --setup\n"
+        ));
+        return out;
+    }
+    let src = cx
+        .binary
+        .and_then(|b| b.to_str())
+        .map_or_else(|| "/path/to/oxsh".to_string(), sh_quote);
+    let example = match cx.os {
+        Os::MacOs => " (Intel Homebrew owns /usr/local)",
+        Os::Linux => "",
+    };
+    let mut skipped = None;
+    for dir in INSTALL_DIRS {
+        match dir_state(Path::new(dir), cx.stat) {
+            DirState::Unsafe => {
+                skipped.get_or_insert(dir);
+            }
+            state => {
+                let dest = format!("{dir}/oxsh");
+                if let Some(d) = skipped {
+                    out.push_str(&format!(
+                        "{d} cannot be used here: it, or a directory above it, is owned by your user or writable by you{example}, so a binary there would be refused too.\n"
+                    ));
+                }
+                if cx.binary == Some(Path::new(&dest)) {
+                    out.push_str(&format!(
+                        "The binary is already in {dir}; fix the problem named above instead of copying it.\n"
+                    ));
+                    return out;
+                }
+                let mkdir = if state == DirState::NeedsMkdir {
+                    format!("sudo mkdir -p {dir} && ")
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "Copy it to a root-owned directory and run --setup from there:\n  {mkdir}sudo install -m 0755 {src} {dest} && {dest} --setup\n"
+                ));
+                if dir != INSTALL_DIRS[0] {
+                    out.push_str(&format!(
+                        "({dir} is not on your PATH by default; chsh takes the full path, and you can add it to PATH if you like.)\n"
+                    ));
+                }
+                return out;
+            }
+        }
+    }
+    out.push_str(
+        "No root-owned directory for programs was found on this machine (/usr/local/bin and /opt/oxsh/bin are both writable by you or by someone else than root); ask whoever administers it for one.\n",
+    );
+    out
+}
+
+/// The exact command that finishes registration by hand, for a path that
+/// already passed the policy.
+fn manual_command(binary: &str, shells: &Path, content: Option<&[u8]>, with_sudo: bool) -> String {
+    // `tee -a` appends at the very end: without a final newline the path would
+    // be glued to the last entry.
+    let fmt = match content {
+        Some(c) if !c.is_empty() && !c.ends_with(b"\n") => "'\\n%s\\n'",
+        _ => "'%s\\n'",
     };
     format!(
-        "\
-oxsh works without being a login shell: just run `oxsh` from your current shell.
-To register it as a login shell, install the binary where only root can write
-(check that /usr/local/bin is not owned by your user) and run --setup from there:
-{install}"
+        "printf {fmt} {} | {}tee -a {}",
+        sh_quote_always(binary),
+        if with_sudo { "sudo " } else { "" },
+        sh_quote(&shells.to_string_lossy())
     )
+}
+
+/// What to do next for each kind of failure (each has its own, accurate text).
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub fn error_help(e: &SetupError, cx: &HelpCtx<'_>) -> String {
+    let shells = sh_quote(&cx.shells_file.to_string_lossy());
+    let manual = |why: &str| {
+        let bin = cx
+            .binary
+            .and_then(|b| b.to_str())
+            .unwrap_or("/path/to/oxsh");
+        let content = std::fs::read(cx.shells_file).ok();
+        format!(
+            "oxsh passed the safety checks, so you can finish this step by hand:\n  {}\n\
+             {why}\
+             Then run `oxsh --setup` again (it only checks that the line is there), or go on with `chsh`.\n\
+             oxsh works without being a login shell: just run `oxsh` from your current shell.\n",
+            manual_command(bin, cx.shells_file, content.as_deref(), true),
+        )
+    };
+    match e {
+        SetupError::Root => "Run it again as your normal user: oxsh --setup\n".to_string(),
+        SetupError::BinaryGone(_) => "Run oxsh from the file that is installed on disk (not from a moved or deleted copy), then run --setup again.\n".to_string(),
+        SetupError::Refused(Refusal::NotOxsh(_)) => "Run the oxsh binary itself, not through a loader or wrapper, for example:\n  /usr/local/bin/oxsh --setup\n(oxsh works without being a login shell: just run `oxsh` from your current shell.)\n".to_string(),
+        SetupError::Refused(_) => refusal_help(cx),
+        SetupError::ShellsMissing(_) => format!(
+            "This system has no {shells}. Its `chsh` probably does not need one, so there may be nothing to register; oxsh works without being a login shell.\n\
+             If you create {shells} yourself, list every shell that must stay valid (for example /bin/sh) and the full path of oxsh, one per line. Do not create it with oxsh alone.\n"
+        ),
+        SetupError::ShellsUnreadable(..) => format!(
+            "Check the file and its permissions (ls -l {shells}), fix them, and run `oxsh --setup` again.\n"
+        ),
+        SetupError::SudoUnavailable(_) => {
+            let bin = cx.binary.and_then(|b| b.to_str()).unwrap_or("/path/to/oxsh");
+            let content = std::fs::read(cx.shells_file).ok();
+            format!(
+                "oxsh passed the safety checks, but sudo cannot run here. Install sudo, or finish this step by hand as root (without sudo):\n  {}\n\
+                 Then run `oxsh --setup` again (it only checks that the line is there), or go on with `chsh`.\n\
+                 oxsh works without being a login shell: just run `oxsh` from your current shell.\n",
+                manual_command(bin, cx.shells_file, content.as_deref(), false),
+            )
+        }
+        SetupError::SudoDenied(_) => manual(
+            "If sudo asked for a password and you cancelled, run it again; if your account may not use sudo, ask an administrator to run it.\n",
+        ),
+        SetupError::NotVerified(_) => manual(
+            "If the line still does not appear, /etc/shells may be generated or read-only on this system; edit its source instead.\n",
+        ),
+    }
 }
 
 /// Full first-time setup: config, then platform registration. Returns the
@@ -506,21 +778,30 @@ fn platform_setup() -> i32 {
             ok = false;
             eprintln!("[!!] {e}");
             eprintln!();
-            let show = match e {
-                SetupError::BinaryGone(_) => None,
-                _ => binary.as_deref().ok(),
+            let path_env = std::env::var("PATH").ok();
+            let cx = HelpCtx {
+                binary: binary.as_deref().ok(),
+                shells_file: env.shells_file,
+                os: Os::current(),
+                home: env.home.as_deref(),
+                temp_dirs: &env.temp_dirs,
+                path_env: path_env.as_deref(),
+                stat: env.stat,
             };
-            eprint!("{}", refusal_help(show));
+            eprint!("{}", error_help(e, &cx));
         }
     }
     println!();
 
     if !ok {
-        eprintln!("Setup incomplete: see the [!!] message(s) above. The exit status is non-zero.");
+        eprintln!("Setup did not finish: see the [!!] message(s) above.");
         return 1;
     }
     if let Ok(b) = &binary {
-        print!("{}", next_steps(b, std::env::var("SHELL").ok().as_deref()));
+        print!(
+            "{}",
+            next_steps(b, std::env::var("SHELL").ok().as_deref(), Os::current())
+        );
         println!();
     }
     println!("Setup complete!");
@@ -764,11 +1045,8 @@ mod tests {
             Err(Refusal::NotExecutable)
         );
         assert_eq!(
-            check(
-                "/usr/local/bin",
-                &[("/usr/local/bin", meta(0, 0o755, true))]
-            ),
-            Err(Refusal::NotRegular("/usr/local/bin".into()))
+            check("/opt/oxsh", &[("/opt/oxsh", meta(0, 0o755, true))]),
+            Err(Refusal::NotRegular("/opt/oxsh".into()))
         );
     }
 
@@ -814,7 +1092,8 @@ mod tests {
         let Ok(sh) = Path::new("/bin/sh").canonicalize() else {
             return;
         };
-        let r = check_shell_path(&sh, None, &[], &sys::stat);
+        // The ownership walk only: the file is not named oxsh.
+        let r = check_ownership_chain(&sh, &sys::stat);
         assert_eq!(r, Ok(()), "{}", sh.display());
     }
 
@@ -860,14 +1139,27 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/oxsh"));
             let st = tree(path.to_str().unwrap(), &[]);
-            register_login_shell(&Env {
-                binary: bin,
-                shells_file: &self.shells,
-                sudo: self.sudo.as_os_str(),
-                home: Some("/home/u".into()),
-                temp_dirs: vec!["/tmp".into()],
-                stat: &st,
-            })
+            // The stub was written a moment ago. If another test thread forks
+            // while its write handle is open, exec fails once with ETXTBSY
+            // ("Text file busy", nothing was executed): retry, boundedly.
+            let mut attempt = 0;
+            loop {
+                let r = register_login_shell(&Env {
+                    binary: bin.clone(),
+                    shells_file: &self.shells,
+                    sudo: self.sudo.as_os_str(),
+                    home: Some("/home/u".into()),
+                    temp_dirs: vec!["/tmp".into()],
+                    stat: &st,
+                });
+                match &r {
+                    Err(SetupError::SudoUnavailable(m)) if m.contains("busy") && attempt < 50 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    _ => return r,
+                }
+            }
         }
         fn shells(&self) -> String {
             std::fs::read_to_string(&self.shells).unwrap()
@@ -1041,23 +1333,404 @@ mod tests {
 
     #[test]
     fn next_steps_text_warns_about_scripts_and_explains_recovery() {
-        let t = next_steps(Path::new("/usr/local/bin/oxsh"), Some("/usr/bin/zsh"));
+        let t = next_steps(
+            Path::new("/usr/local/bin/oxsh"),
+            Some("/usr/bin/zsh"),
+            Os::Linux,
+        );
         assert!(t.contains("chsh -s /usr/local/bin/oxsh"));
         assert!(t.contains("oxsh script.sh"));
         assert!(t.contains("usage errors"));
         assert!(t.contains("chsh -s /usr/bin/zsh"));
         assert!(t.contains("Try oxsh before"));
-        // $SHELL being oxsh or odd falls back to bash.
+        // $SHELL being oxsh or odd falls back to the platform's stock shell.
         assert!(
             next_steps(
                 Path::new("/usr/local/bin/oxsh"),
-                Some("/usr/local/bin/oxsh")
+                Some("/usr/local/bin/oxsh"),
+                Os::Linux
             )
             .contains("chsh -s /bin/bash")
         );
-        assert_eq!(previous_shell(Some("zsh")), "/bin/bash");
-        assert_eq!(previous_shell(Some("/bin/z sh")), "/bin/bash");
-        assert_eq!(previous_shell(None), "/bin/bash");
+        assert_eq!(previous_shell(Some("zsh"), Os::Linux), "/bin/bash");
+        assert_eq!(previous_shell(Some("/bin/z sh"), Os::Linux), "/bin/bash");
+        assert_eq!(previous_shell(None, Os::Linux), "/bin/bash");
         assert_eq!(sh_quote("/a b/o'x"), "'/a b/o'\\''x'");
+    }
+
+    #[test]
+    fn recovery_text_is_correct_for_the_platform() {
+        let bin = Path::new("/usr/local/bin/oxsh");
+        let linux = next_steps(bin, None, Os::Linux);
+        assert!(linux.contains("chsh -s /bin/bash"), "{linux}");
+        assert!(linux.contains("usermod -s /bin/bash"), "{linux}");
+        assert!(!linux.contains("dscl"), "{linux}");
+
+        let mac = next_steps(bin, None, Os::MacOs);
+        assert!(mac.contains("chsh -s /bin/zsh"), "{mac}");
+        assert!(
+            mac.contains("dscl . -create /Users/YOUR_USER UserShell /bin/zsh"),
+            "{mac}"
+        );
+        assert!(!mac.contains("usermod") && !mac.contains("su -s"), "{mac}");
+        // A sane $SHELL still wins on macOS; oxsh itself never does.
+        assert!(
+            next_steps(bin, Some("/opt/homebrew/bin/fish"), Os::MacOs)
+                .contains("chsh -s /opt/homebrew/bin/fish")
+        );
+        assert_eq!(
+            previous_shell(Some("/usr/local/bin/oxsh"), Os::MacOs),
+            "/bin/zsh"
+        );
+    }
+
+    #[test]
+    fn a_program_that_is_not_oxsh_is_refused_with_an_accurate_message() {
+        for p in [
+            "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/lib64/ld-linux-x86-64.so.2",
+            "/usr/lib/ld.so.1",
+            "/usr/bin/valgrind",
+            "/usr/bin/qemu-x86_64",
+            "/usr/local/bin/bash",
+            "/",
+        ] {
+            let r = check(p, &[]);
+            assert!(matches!(r, Err(Refusal::NotOxsh(_))), "{p}: {r:?}");
+        }
+        let msg = check("/lib64/ld-linux-x86-64.so.2", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("ld-linux-x86-64.so.2") && msg.contains("not oxsh"),
+            "{msg}"
+        );
+        // oxsh itself, versioned names and a .exe suffix are fine.
+        for p in [
+            "/usr/local/bin/oxsh",
+            "/opt/oxsh/oxsh-0.3.0",
+            "/opt/oxsh/oxsh.exe",
+        ] {
+            assert_eq!(check(p, &[]), Ok(()), "{p}");
+        }
+        // ... and it never reaches sudo.
+        let f = fixture(Some(b"/bin/sh\n"), TEE);
+        let r = f.run(Ok("/usr/lib/ld.so.1"));
+        assert!(
+            matches!(r, Err(SetupError::Refused(Refusal::NotOxsh(_)))),
+            "{r:?}"
+        );
+        assert_eq!(f.sudo_calls(), "");
+        assert_eq!(f.shells(), "/bin/sh\n");
+    }
+
+    // ── help text: every error kind has its own next step ──
+
+    fn help_for(
+        e: &SetupError,
+        f: &Fixture,
+        binary: &str,
+        os: Os,
+        path_env: Option<&str>,
+    ) -> String {
+        let st = tree(binary, &[]);
+        let temp: Vec<PathBuf> = vec!["/nonexistent-tmp".into()];
+        let cx = HelpCtx {
+            binary: Some(Path::new(binary)),
+            shells_file: &f.shells,
+            os,
+            home: Some(Path::new("/home/u")),
+            temp_dirs: &temp,
+            path_env,
+            stat: &st,
+        };
+        error_help(e, &cx)
+    }
+
+    fn manual_line(f: &Fixture, binary: &str) -> String {
+        format!(
+            "printf '%s\\n' '{binary}' | sudo tee -a {}",
+            f.shells.display()
+        )
+    }
+
+    #[test]
+    fn sudo_failures_on_a_safe_path_print_the_exact_manual_command() {
+        // missing sudo, denied sudo, sudo "succeeding" without a write
+        let cases: [(&str, bool); 3] = [
+            ("exit 1", false),                 // denied
+            ("cat >/dev/null; exit 0", false), // not verified
+            ("exit 0", true),                  // unavailable (sudo path replaced below)
+        ];
+        for (body, missing) in cases {
+            let mut f = fixture(Some(b"/bin/sh\n"), body);
+            if missing {
+                f.sudo = f.dir.path().join("no-such-sudo");
+            }
+            let e = f.run(Ok("/usr/local/bin/oxsh")).unwrap_err();
+            let h = help_for(&e, &f, "/usr/local/bin/oxsh", Os::Linux, None);
+            let line = manual_line(&f, "/usr/local/bin/oxsh");
+            if missing {
+                // no sudo: the same line without it, for a root shell
+                let root_line = line.replace("| sudo tee", "| tee");
+                assert!(h.contains(&root_line), "{e:?}\n{h}");
+            } else {
+                assert!(h.contains(&line), "{e:?}\n{h}");
+            }
+            // The wrong advice for this situation must not appear.
+            assert!(!h.contains("install -m"), "{h}");
+            assert!(!h.contains("/usr/local/bin/oxsh --setup &&"), "{h}");
+            assert!(h.contains("oxsh --setup"), "{h}");
+        }
+    }
+
+    #[test]
+    fn the_manual_command_is_shell_quoted_and_survives_a_missing_final_newline() {
+        let f = fixture(Some(b"/bin/sh\n/usr/bin/tmux"), "exit 1");
+        let weird = "/opt/it's$(x)/oxsh";
+        let c = manual_command(
+            weird,
+            &f.shells,
+            std::fs::read(&f.shells).ok().as_deref(),
+            true,
+        );
+        assert!(
+            c.starts_with("printf '\\n%s\\n' '/opt/it'\\''s$(x)/oxsh' | sudo tee -a "),
+            "{c}"
+        );
+        // Run it for real through /bin/sh against a private file: the file gets
+        // exactly one new line and nothing is executed.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shells");
+        std::fs::write(&file, "/bin/sh\n/usr/bin/tmux").unwrap();
+        let cmd = manual_command(weird, &file, std::fs::read(&file).ok().as_deref(), false);
+        let st = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "/bin/sh\n/usr/bin/tmux\n/opt/it's$(x)/oxsh\n"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // With a final newline the plain form is used.
+        let c = manual_command("/usr/local/bin/oxsh", &file, Some(b"x\n"), true);
+        assert!(
+            c.starts_with("printf '%s\\n' '/usr/local/bin/oxsh' | sudo tee -a "),
+            "{c}"
+        );
+    }
+
+    #[test]
+    fn every_error_kind_gets_its_own_next_step() {
+        let f = fixture(Some(b"/bin/sh\n"), TEE);
+        let bin = "/usr/local/bin/oxsh";
+        let mk = |e: SetupError| help_for(&e, &f, bin, Os::Linux, None);
+
+        let missing = mk(SetupError::ShellsMissing(f.shells.clone()));
+        assert!(
+            missing.contains("no ") && missing.contains("Do not create it with oxsh alone"),
+            "{missing}"
+        );
+        assert!(!missing.contains("tee -a"), "{missing}");
+        assert!(!missing.contains("install -m"), "{missing}");
+
+        let unreadable = mk(SetupError::ShellsUnreadable(
+            f.shells.clone(),
+            "denied".into(),
+        ));
+        assert!(unreadable.contains("ls -l"), "{unreadable}");
+        assert!(!unreadable.contains("install -m"), "{unreadable}");
+
+        let gone = mk(SetupError::BinaryGone("x".into()));
+        assert!(gone.contains("moved or deleted"), "{gone}");
+        assert!(!gone.contains("tee -a"), "{gone}");
+
+        let root = mk(SetupError::Root);
+        assert!(root.contains("normal user"), "{root}");
+
+        let denied = mk(SetupError::SudoDenied("exit status: 1".into()));
+        assert!(denied.contains("administrator"), "{denied}");
+        let unavailable = mk(SetupError::SudoUnavailable("not found".into()));
+        assert!(
+            unavailable.contains("Install sudo") && unavailable.contains("as root"),
+            "{unavailable}"
+        );
+        let nv = mk(SetupError::NotVerified(f.shells.clone()));
+        assert!(nv.contains("generated or read-only"), "{nv}");
+
+        let loader = mk(SetupError::Refused(Refusal::NotOxsh("ld.so".into())));
+        assert!(loader.contains("not through a loader"), "{loader}");
+        assert!(
+            !loader.contains("install -m"),
+            "a loader must never be installed as oxsh: {loader}"
+        );
+
+        // All of them are different texts.
+        let all = [
+            &missing,
+            &unreadable,
+            &gone,
+            &root,
+            &denied,
+            &unavailable,
+            &nv,
+            &loader,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_path_gets_an_install_command_for_a_directory_that_would_be_accepted() {
+        let f = fixture(Some(b"/bin/sh\n"), TEE);
+        let e = SetupError::Refused(Refusal::Home("/home/u".into()));
+        // Normal Linux: /usr/local/bin is root-owned and /opt/oxsh does not exist.
+        let user_bin = "/home/u/.cargo/bin/oxsh";
+        let root_dir = |p: &str| {
+            p == "/"
+                || p == "/usr"
+                || p == "/usr/local"
+                || p == "/usr/local/bin"
+                || p == "/opt"
+                || p == "/opt/oxsh"
+                || p == "/opt/oxsh/bin"
+        };
+        let stat_ok = move |p: &Path| -> std::io::Result<Meta> {
+            if root_dir(&p.to_string_lossy()) {
+                Ok(meta(0, 0o755, true))
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        };
+        let temp: Vec<PathBuf> = vec![];
+        let cx = HelpCtx {
+            binary: Some(Path::new(user_bin)),
+            shells_file: &f.shells,
+            os: Os::Linux,
+            home: Some(Path::new("/home/u")),
+            temp_dirs: &temp,
+            path_env: None,
+            stat: &stat_ok,
+        };
+        let h = error_help(&e, &cx);
+        assert!(
+            h.contains("sudo install -m 0755 /home/u/.cargo/bin/oxsh /usr/local/bin/oxsh && /usr/local/bin/oxsh --setup"),
+            "{h}"
+        );
+        assert!(!h.contains("mkdir"), "{h}");
+
+        // Intel Homebrew: /usr/local is owned by the user -> a copy to
+        // /usr/local/bin would be refused again, so say so and use /opt/oxsh/bin.
+        let stat_brew = move |p: &Path| -> std::io::Result<Meta> {
+            let s = p.to_string_lossy();
+            match s.as_ref() {
+                "/" | "/opt" => Ok(meta(0, 0o755, true)),
+                "/usr" => Ok(meta(0, 0o755, true)),
+                "/usr/local" | "/usr/local/bin" => {
+                    let mut m = meta(501, 0o755, true);
+                    m.writable_by_me = true;
+                    Ok(m)
+                }
+                _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            }
+        };
+        let cx = HelpCtx {
+            binary: Some(Path::new("/opt/homebrew/bin/oxsh")),
+            os: Os::MacOs,
+            stat: &stat_brew,
+            ..cx
+        };
+        let h = error_help(
+            &SetupError::Refused(Refusal::UserWritable("/opt/homebrew".into())),
+            &cx,
+        );
+        assert!(h.contains("/usr/local/bin cannot be used here"), "{h}");
+        assert!(
+            h.contains("sudo mkdir -p /opt/oxsh/bin && sudo install -m 0755 /opt/homebrew/bin/oxsh /opt/oxsh/bin/oxsh && /opt/oxsh/bin/oxsh --setup"),
+            "{h}"
+        );
+        assert!(
+            !h.contains("install -m 0755 /opt/homebrew/bin/oxsh /usr/local/bin"),
+            "{h}"
+        );
+
+        // Nothing usable at all: no command to loop on.
+        let stat_none = |p: &Path| -> std::io::Result<Meta> {
+            let mut m = meta(501, 0o755, true);
+            m.writable_by_me = true;
+            let _ = p;
+            Ok(m)
+        };
+        let cx = HelpCtx {
+            stat: &stat_none,
+            ..cx
+        };
+        let h = error_help(&e, &cx);
+        assert!(h.contains("ask whoever administers"), "{h}");
+        assert!(!h.contains("sudo install"), "{h}");
+    }
+
+    #[test]
+    fn a_refused_path_that_is_already_in_a_safe_directory_is_not_told_to_copy_onto_itself() {
+        let f = fixture(Some(b"/bin/sh\n"), TEE);
+        let stat_ok = |p: &Path| -> std::io::Result<Meta> {
+            match p.to_string_lossy().as_ref() {
+                "/" | "/usr" | "/usr/local" | "/usr/local/bin" => Ok(meta(0, 0o755, true)),
+                _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            }
+        };
+        let temp: Vec<PathBuf> = vec![];
+        let cx = HelpCtx {
+            binary: Some(Path::new("/usr/local/bin/oxsh")),
+            shells_file: &f.shells,
+            os: Os::Linux,
+            home: None,
+            temp_dirs: &temp,
+            path_env: None,
+            stat: &stat_ok,
+        };
+        let h = error_help(&SetupError::Refused(Refusal::NotExecutable), &cx);
+        assert!(h.contains("already in /usr/local/bin"), "{h}");
+        assert!(!h.contains("sudo install"), "{h}");
+    }
+
+    #[test]
+    fn an_oxsh_that_is_already_installed_safely_on_path_is_pointed_out() {
+        let f = fixture(Some(b"/bin/sh\n"), TEE);
+        let d = tempfile::tempdir().unwrap();
+        let bin_dir = d.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let installed = bin_dir.join("oxsh");
+        std::fs::write(&installed, "x").unwrap();
+        let real = installed.canonicalize().unwrap();
+        // Injected stat: the whole tree looks root-owned and read-only.
+        let st = |p: &Path| -> std::io::Result<Meta> {
+            let is_dir = std::fs::symlink_metadata(p)?.is_dir();
+            Ok(meta(0, 0o755, is_dir))
+        };
+        let temp: Vec<PathBuf> = vec!["/nonexistent-tmp".into()];
+        let path_env = format!("relative/dir:{}:/usr/bin", bin_dir.display());
+        let cx = HelpCtx {
+            binary: Some(Path::new("/home/u/.cargo/bin/oxsh")),
+            shells_file: &f.shells,
+            os: Os::Linux,
+            home: Some(Path::new("/home/u")),
+            temp_dirs: &temp,
+            path_env: Some(&path_env),
+            stat: &st,
+        };
+        let h = error_help(&SetupError::Refused(Refusal::Home("/home/u".into())), &cx);
+        assert!(
+            h.contains(&format!("{} --setup", sh_quote(&real.to_string_lossy()))),
+            "{h}"
+        );
+        assert!(!h.contains("sudo install"), "{h}");
     }
 }

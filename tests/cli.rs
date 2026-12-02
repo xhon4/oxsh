@@ -711,6 +711,34 @@ fn command_substitution_text_starting_with_dash_is_data() {
 
 // ── PR-I1: install safety (plan findings 1-9, spec pr-i1-spec.md) ──
 
+/// Effective uid is 0 (a `rust:*` Docker image, CI as root, `sudo cargo test`).
+/// `--setup` refuses to run as root and root ignores directory permissions, so
+/// a few tests assert the root behaviour instead of the unprivileged one.
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: no arguments, no side effects.
+    unsafe { geteuid() == 0 }
+}
+
+/// `--setup` run as root (uid 0): refused before anything is written, sudo is
+/// never reached, and there is no "Setup complete!".
+#[cfg(unix)]
+fn assert_setup_refused_as_root(p: &Probe, what: &str) {
+    let (out, err) = (p.stdout(), p.stderr());
+    assert_eq!(p.rc(), 1, "{what}\nstdout: {out}\nstderr: {err}");
+    assert!(err.contains("must run as your normal user"), "{what}: {err}");
+    assert!(err.contains("nothing was changed"), "{what}: {err}");
+    assert!(!out.contains("Setup complete!"), "{what}: {out}");
+    assert!(!p.sudo_called, "{what}: sudo was called");
+    assert!(
+        !p.home.path().join(".oxshrc").exists(),
+        "{what}: nothing may be written for root's account"
+    );
+}
+
 /// `--setup` from the test binary (in the user-owned `target/` directory): the
 /// config step works, registration is refused before any `sudo` call, the exit
 /// status is non-zero, and there is no false "Setup complete!" or `chsh` line.
@@ -718,6 +746,11 @@ fn command_substitution_text_starting_with_dash_is_data() {
 #[test]
 fn setup_refuses_a_user_owned_binary_without_calling_sudo() {
     let p = probe(&["--setup"]);
+    if running_as_root() {
+        // uid 0 (e.g. a rust:* Docker image): the root refusal comes first.
+        assert_setup_refused_as_root(&p, "--setup as root");
+        return;
+    }
     assert_eq!(p.rc(), 1, "stdout: {}\nstderr: {}", p.stdout(), p.stderr());
     assert!(
         !p.sudo_called,
@@ -732,8 +765,13 @@ fn setup_refuses_a_user_owned_binary_without_calling_sudo() {
         err.contains("[!!]") && err.contains("not registering"),
         "{err}"
     );
-    assert!(err.contains("Setup incomplete"), "{err}");
+    assert!(err.contains("Setup did not finish"), "{err}");
     assert!(err.contains("works without being a login shell"), "{err}");
+    // The help names a directory that would be accepted, or says there is none.
+    assert!(
+        err.contains("sudo install -m 0755") || err.contains("ask whoever administers"),
+        "{err}"
+    );
     assert!(!out.contains("Setup complete!"), "{out}");
     assert!(
         !out.contains("chsh -s"),
@@ -742,7 +780,23 @@ fn setup_refuses_a_user_owned_binary_without_calling_sudo() {
     assert!(!err.contains("chsh -s"), "{err}");
 }
 
-/// A read-only HOME: `--init` and `--setup` say so and fail (was: rc 0).
+/// Does a 0555 directory stop *this* process from creating files in it?
+/// Yes for a normal user. No for a real root (Docker, `sudo cargo test`). Also
+/// yes for "root" in a user namespace without capabilities (some sandboxes).
+#[cfg(unix)]
+fn read_only_directories_block_writes() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let blocked = std::fs::write(d.path().join("probe"), "").is_err();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    blocked
+}
+
+/// A HOME that cannot be written: `--init` and `--setup` say so and fail
+/// (was: rc 0). Where directory permissions do not stop the process (a real
+/// root), the same flags are checked against what is observable instead:
+/// `--setup` is refused for root, `--init` writes.
 #[cfg(unix)]
 #[test]
 fn init_and_setup_fail_loudly_in_a_read_only_home() {
@@ -750,21 +804,48 @@ fn init_and_setup_fail_loudly_in_a_read_only_home() {
     let ro = |home: &std::path::Path| {
         std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o555)).unwrap()
     };
+    let blocks = read_only_directories_block_writes();
     for flag in ["--init", "--init-force", "--setup"] {
         let p = probe_prepared(&[flag], &[], &ro);
-        let writable = std::fs::write(p.home.path().join("probe"), "").is_ok();
-        if writable {
-            return; // running as root: a read-only directory does not stop us
+        std::fs::set_permissions(p.home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if flag == "--setup" && running_as_root() {
+            assert_setup_refused_as_root(&p, flag);
+        } else if blocks {
+            assert_eq!(p.rc(), 1, "{flag}: {}", p.stderr());
+            assert!(
+                p.stderr().contains("cannot write"),
+                "{flag}: {}",
+                p.stderr()
+            );
+            assert!(!p.stdout().contains("Setup complete!"), "{flag}");
+            assert!(!p.sudo_called, "{flag}");
+        } else {
+            // A real root: a read-only directory is no obstacle.
+            assert_eq!(p.rc(), 0, "{flag} as root: {}", p.stderr());
+            assert!(p.home.path().join(".oxshrc").is_file(), "{flag} as root");
+        }
+    }
+}
+
+/// The same failure for every uid, root included: HOME is a regular file, so
+/// `~/.oxshrc` can never be created.
+#[cfg(unix)]
+#[test]
+fn init_and_setup_fail_loudly_when_home_is_not_a_directory() {
+    let holder = tempfile::tempdir().unwrap();
+    let not_a_dir = holder.path().join("home-is-a-file");
+    std::fs::write(&not_a_dir, "").unwrap();
+    for flag in ["--init", "--init-force", "--setup"] {
+        let p = probe_with(&[flag], &[("HOME", not_a_dir.as_os_str())]);
+        if flag == "--setup" && running_as_root() {
+            assert_eq!(p.rc(), 1);
+            assert!(p.stderr().contains("must run as your normal user"));
+            continue;
         }
         assert_eq!(p.rc(), 1, "{flag}: {}", p.stderr());
-        assert!(
-            p.stderr().contains("cannot write"),
-            "{flag}: {}",
-            p.stderr()
-        );
+        assert!(p.stderr().contains("cannot write"), "{flag}: {}", p.stderr());
         assert!(!p.stdout().contains("Setup complete!"), "{flag}");
         assert!(!p.sudo_called, "{flag}");
-        std::fs::set_permissions(p.home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
 
@@ -815,18 +896,6 @@ fn a_bad_history_file_is_a_warning_not_a_panic() {
     assert_ne!(p.out.status.code(), Some(101), "{err}");
     assert!(err.contains("cannot use history file"), "{err}");
     assert!(err.contains("history will not be saved"), "{err}");
-}
-
-/// Effective uid is 0 (a `rust:*` Docker image, CI as root, `sudo cargo test`).
-/// `--setup` refuses to run as root and root ignores directory permissions, so
-/// a few tests assert the root behaviour instead of the unprivileged one.
-#[cfg(unix)]
-fn running_as_root() -> bool {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: no arguments, no side effects.
-    unsafe { geteuid() == 0 }
 }
 
 /// `~/.oxshrc` is a directory, a FIFO, a symlink to a directory or a dangling
@@ -885,4 +954,59 @@ fn init_and_setup_fail_when_the_config_path_is_not_a_regular_file() {
             );
         }
     }
+}
+
+/// `ld.so ./oxsh --setup`: the running program is the loader, which is
+/// root-owned and passes every ownership check. It must be refused as "not
+/// oxsh", with no sudo and no advice to install the loader as oxsh.
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_refuses_a_dynamic_loader_as_the_running_program() {
+    let loaders = [
+        "/lib64/ld-linux-x86-64.so.2",
+        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-aarch64.so.1",
+        "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+    ];
+    let Some(loader) = loaders.iter().find(|l| std::path::Path::new(l).is_file()) else {
+        eprintln!("SKIPPED: no glibc dynamic loader at a known path on this machine");
+        return;
+    };
+    let oxsh_bin = assert_cmd::cargo::cargo_bin("oxsh");
+    let (home, stub) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let marker = stub.path().join("sudo-called");
+    let sudo = stub.path().join("sudo");
+    std::fs::write(&sudo, format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display())).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = std::process::Command::new(loader)
+        .arg(&oxsh_bin)
+        .arg("--setup")
+        .env_clear()
+        .env("PATH", stub.path())
+        .env("HOME", home.path())
+        .env("TERM", "dumb")
+        .output()
+        .unwrap();
+    let (so, se) = (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    );
+    if se.contains("cannot execute") || se.contains("error while loading") {
+        eprintln!("SKIPPED: the loader cannot run the test binary here: {se}");
+        return;
+    }
+    assert_eq!(out.status.code(), Some(1), "stdout: {so}\nstderr: {se}");
+    assert!(!marker.exists(), "sudo must not be reached");
+    assert!(!so.contains("Setup complete!"), "{so}");
+    if running_as_root() {
+        assert!(se.contains("must run as your normal user"), "{se}");
+        return;
+    }
+    assert!(se.contains("not oxsh"), "{se}");
+    assert!(se.contains("not through a loader"), "{se}");
+    assert!(!se.contains("install -m"), "the loader must never be offered as oxsh: {se}");
+    assert!(!so.contains("chsh -s") && !se.contains("chsh -s"));
 }
