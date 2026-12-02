@@ -301,16 +301,30 @@ fn contains_line(content: &[u8], line: &str) -> bool {
         .any(|l| l.trim() == line)
 }
 
-/// Register the binary in the shells file, through sudo, if (and only if) the
-/// path policy allows it. Idempotent.
+/// What registering the binary would do (decided without any side effect).
+#[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
 )]
-pub fn register_login_shell(env: &Env<'_>) -> Result<Registered, SetupError> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+pub enum RegPlan {
+    AlreadyThere,
+    /// Append `payload` (the line, with a leading newline when the file does
+    /// not end in one) to the shells file through `sudo tee -a`.
+    Append {
+        line: String,
+        payload: String,
+    },
+}
 
+/// Everything `--setup` checks before it would touch `/etc/shells`: the path
+/// policy and the shells file. Read-only; `--setup --dry-run` prints this and
+/// [`register_login_shell`] executes it, so the two cannot disagree.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub fn plan_registration(env: &Env<'_>) -> Result<RegPlan, SetupError> {
     let binary = env
         .binary
         .as_ref()
@@ -335,7 +349,7 @@ pub fn register_login_shell(env: &Env<'_>) -> Result<Registered, SetupError> {
         }
     };
     if contains_line(&content, line) {
-        return Ok(Registered::AlreadyThere);
+        return Ok(RegPlan::AlreadyThere);
     }
 
     // `tee -a` appends at the very end: without a final newline the path
@@ -346,6 +360,26 @@ pub fn register_login_shell(env: &Env<'_>) -> Result<Registered, SetupError> {
     }
     payload.push_str(line);
     payload.push('\n');
+    Ok(RegPlan::Append {
+        line: line.to_string(),
+        payload,
+    })
+}
+
+/// Register the binary in the shells file, through sudo, if (and only if) the
+/// path policy allows it. Idempotent.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub fn register_login_shell(env: &Env<'_>) -> Result<Registered, SetupError> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let (line, payload) = match plan_registration(env)? {
+        RegPlan::AlreadyThere => return Ok(Registered::AlreadyThere),
+        RegPlan::Append { line, payload } => (line, payload),
+    };
 
     let mut child = Command::new(env.sudo)
         .arg("tee")
@@ -369,7 +403,7 @@ pub fn register_login_shell(env: &Env<'_>) -> Result<Registered, SetupError> {
 
     // Trust, but verify: the line must really be there now.
     match std::fs::read(env.shells_file) {
-        Ok(after) if contains_line(&after, line) => Ok(Registered::Added),
+        Ok(after) if contains_line(&after, &line) => Ok(Registered::Added),
         _ => Err(SetupError::NotVerified(env.shells_file.to_path_buf())),
     }
 }
@@ -429,12 +463,14 @@ impl Os {
     not(any(target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
 )]
-fn previous_shell(shell_env: Option<&str>, os: Os) -> String {
+pub(crate) fn previous_shell(shell_env: Option<&str>, os: Os) -> String {
     match shell_env {
         Some(s)
             if s.starts_with('/')
                 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
-                && Path::new(s).file_name() != Some(OsStr::new("oxsh")) =>
+                && !Path::new(s)
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("oxsh")) =>
         {
             s.to_string()
         }
@@ -556,7 +592,7 @@ fn safe_install_on_path(cx: &HelpCtx<'_>) -> Option<PathBuf> {
 }
 
 /// Help for a binary the policy refused: where to put it so it is accepted.
-fn refusal_help(cx: &HelpCtx<'_>) -> String {
+pub(crate) fn refusal_help(cx: &HelpCtx<'_>) -> String {
     let mut out = String::from(
         "oxsh works without being a login shell: just run `oxsh` from your current shell.\n\
          To register it as a login shell, the binary must live where only root can write.\n",
@@ -659,7 +695,23 @@ pub fn error_help(e: &SetupError, cx: &HelpCtx<'_>) -> String {
     match e {
         SetupError::Root => "Run it again as your normal user: oxsh --setup\n".to_string(),
         SetupError::BinaryGone(_) => "Run oxsh from the file that is installed on disk (not from a moved or deleted copy), then run --setup again.\n".to_string(),
-        SetupError::Refused(Refusal::NotOxsh(_)) => "Run the oxsh binary itself, not through a loader or wrapper, for example:\n  /usr/local/bin/oxsh --setup\n(oxsh works without being a login shell: just run `oxsh` from your current shell.)\n".to_string(),
+        SetupError::Refused(Refusal::NotOxsh(_)) => {
+            // An installed oxsh if there is one, else a directory this machine
+            // would accept (not a hardcoded /usr/local/bin: on Intel Homebrew
+            // that directory is yours and would be refused too).
+            let example = safe_install_on_path(cx)
+                .map(|p| sh_quote(&p.to_string_lossy()))
+                .or_else(|| {
+                    INSTALL_DIRS
+                        .iter()
+                        .find(|d| dir_state(Path::new(d), cx.stat) != DirState::Unsafe)
+                        .map(|d| format!("{d}/oxsh"))
+                })
+                .unwrap_or_else(|| "/full/path/to/oxsh".to_string());
+            format!(
+                "Run the oxsh binary itself, not through a loader or wrapper, for example:\n  {example} --setup\n(oxsh works without being a login shell: just run `oxsh` from your current shell.)\n"
+            )
+        }
         SetupError::Refused(_) => refusal_help(cx),
         SetupError::ShellsMissing(_) => format!(
             "This system has no {shells}. Its `chsh` probably does not need one, so there may be nothing to register; oxsh works without being a login shell.\n\
@@ -687,12 +739,38 @@ pub fn error_help(e: &SetupError, cx: &HelpCtx<'_>) -> String {
     }
 }
 
+/// For [`crate::sysenv::RealSys`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn sys_stat(p: &Path) -> std::io::Result<Meta> {
+    sys::stat(p)
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn sys_writable(p: &Path) -> bool {
+    sys::writable(p)
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn sys_euid() -> u32 {
+    sys::euid()
+}
+
 /// Full first-time setup: config, then platform registration. Returns the
 /// process exit status (0 only if every step succeeded).
 pub fn run_setup() -> i32 {
     println!("oxsh {} — first-time setup", env!("CARGO_PKG_VERSION"));
     println!();
     platform_setup()
+}
+
+/// `oxsh --setup --dry-run`: what [`run_setup`] would do, printed; nothing is
+/// written and `sudo` is never called. The exit status is the one the real run
+/// would have (1 when a step would be refused or fail).
+pub fn run_setup_dry_run() -> i32 {
+    say!(
+        "oxsh {} — first-time setup (dry run: nothing will be changed)",
+        env!("CARGO_PKG_VERSION")
+    );
+    say!();
+    platform_setup_dry_run()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -714,12 +792,24 @@ mod sys {
         unsafe { geteuid() }
     }
 
+    /// `access(path, W_OK)` (symlinks followed; `false` on a NUL in the path).
+    pub fn writable(p: &Path) -> bool {
+        let Ok(c) = CString::new(p.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c` is a valid NUL-terminated string that outlives the call.
+        unsafe { access(c.as_ptr(), W_OK) == 0 }
+    }
+
     pub fn stat(p: &Path) -> std::io::Result<Meta> {
         let m = std::fs::symlink_metadata(p)?;
-        let c = CString::new(p.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-        // SAFETY: `c` is a valid NUL-terminated string that outlives the call.
-        let writable = unsafe { access(c.as_ptr(), W_OK) } == 0;
+        if p.as_os_str().as_bytes().contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "NUL in path",
+            ));
+        }
+        let writable = writable(p);
         let ft = m.file_type();
         Ok(Meta {
             uid: m.uid(),
@@ -811,6 +901,116 @@ fn platform_setup() -> i32 {
         println!("Edit {} to customize your shell.", p.display());
     }
     0
+}
+
+/// The read-only twin of [`platform_setup`]: the same checks in the same
+/// order (shared plan functions), printed instead of executed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn platform_setup_dry_run() -> i32 {
+    use crate::config::InitPlan;
+    if let Err(e) = refuse_root(sys::euid()) {
+        sayerr!("[!!] {e}");
+        sayerr!();
+        sayerr!("(dry run: nothing was changed)");
+        return 1;
+    }
+
+    // Step 1: config.
+    let mut ok = true;
+    match crate::config::plan_init_default() {
+        InitPlan::Write { path, create_dir } => {
+            if let Some(d) = create_dir {
+                say!("[dry-run] would create the directory {}", d.display());
+            }
+            say!(
+                "[dry-run] would write the default config to {}",
+                path.display()
+            );
+        }
+        InitPlan::KeepExisting(p) => {
+            say!("[ok] config already exists: {} (left alone)", p.display());
+        }
+        InitPlan::Legacy { legacy, migrate } => {
+            say!(
+                "[ok] config already exists (legacy location): {} (left alone)",
+                legacy.display()
+            );
+            say!(
+                "     no new ~/.oxshrc would be written: it would hide it. To switch to the new location, copy it:"
+            );
+            say!("       {migrate}");
+        }
+        InitPlan::Blocked(why) => {
+            ok = false;
+            sayerr!("[!!] {why}");
+        }
+    }
+    say!();
+
+    // Step 2: registration plan.
+    let binary = canonical_binary(std::env::current_exe());
+    let sysenv = crate::sysenv::RealSys;
+    let temp_dirs = crate::sysenv::Sys::temp_dirs(&sysenv);
+    let home = crate::sysenv::Sys::home(&sysenv);
+    let env = Env {
+        binary: binary.clone(),
+        shells_file: Path::new(SHELLS_FILE),
+        sudo: OsStr::new("sudo"),
+        home,
+        temp_dirs,
+        stat: &sys::stat,
+    };
+    if env.binary.is_ok() {
+        say!("[..] Checking where oxsh is installed and whether {SHELLS_FILE} lists it...");
+    }
+    match plan_registration(&env) {
+        Ok(RegPlan::AlreadyThere) => say!("[ok] oxsh already in {SHELLS_FILE} (nothing to do)"),
+        Ok(RegPlan::Append { line, payload }) => {
+            let content = std::fs::read(SHELLS_FILE).ok();
+            say!("[dry-run] would add {line} to {SHELLS_FILE} by running, with sudo:");
+            say!(
+                "  {}",
+                manual_command(&line, env.shells_file, content.as_deref(), true)
+            );
+            say!(
+                "  (that is: sudo tee -a {SHELLS_FILE}, appending {} byte(s))",
+                payload.len()
+            );
+        }
+        Err(e) => {
+            ok = false;
+            sayerr!("[!!] {e}");
+            sayerr!();
+            let path_env = std::env::var("PATH").ok();
+            let cx = HelpCtx {
+                binary: binary.as_deref().ok(),
+                shells_file: env.shells_file,
+                os: Os::current(),
+                home: env.home.as_deref(),
+                temp_dirs: &env.temp_dirs,
+                path_env: path_env.as_deref(),
+                stat: env.stat,
+            };
+            sayerr_raw!("{}", error_help(&e, &cx));
+        }
+    }
+    say!();
+    say!("oxsh never runs `chsh` for you.");
+    say!("(dry run: nothing was changed, sudo was not called)");
+    if ok {
+        0
+    } else {
+        sayerr!(
+            "A real `oxsh --setup` would stop at the [!!] message(s) above and exit with status 1."
+        );
+        1
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn platform_setup_dry_run() -> i32 {
+    eprintln!("[!!] --setup --dry-run is not supported on this platform.");
+    1
 }
 
 #[cfg(windows)]
@@ -1732,5 +1932,92 @@ mod tests {
             "{h}"
         );
         assert!(!h.contains("sudo install"), "{h}");
+    }
+
+    // ── plan == real (I3, S2/S3/S6) ──────────────────────────────────
+    fn plan_env<'a>(
+        shells: &'a Path,
+        stat: &'a dyn Fn(&Path) -> std::io::Result<Meta>,
+        bin: &str,
+    ) -> Env<'a> {
+        Env {
+            binary: Ok(PathBuf::from(bin)),
+            shells_file: shells,
+            sudo: OsStr::new("/nonexistent/sudo"),
+            home: Some("/home/u".into()),
+            temp_dirs: vec!["/tmp".into()],
+            stat,
+        }
+    }
+
+    #[test]
+    fn the_plan_names_the_exact_bytes_and_changes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let shells = d.path().join("shells");
+        let st = tree("/usr/local/bin/oxsh", &[]);
+        for (content, payload) in [
+            ("/bin/sh\n", "/usr/local/bin/oxsh\n"),
+            ("/bin/sh", "\n/usr/local/bin/oxsh\n"),
+            ("", "/usr/local/bin/oxsh\n"),
+        ] {
+            std::fs::write(&shells, content).unwrap();
+            let env = plan_env(&shells, &st, "/usr/local/bin/oxsh");
+            match plan_registration(&env) {
+                Ok(RegPlan::Append { line, payload: got }) => {
+                    assert_eq!(
+                        (line.as_str(), got.as_str()),
+                        ("/usr/local/bin/oxsh", payload)
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&shells).unwrap(), content);
+        }
+        // already there (also with trailing blanks and CRLF): nothing to do
+        std::fs::write(&shells, "/bin/sh\r\n/usr/local/bin/oxsh  \r\n").unwrap();
+        assert!(matches!(
+            plan_registration(&plan_env(&shells, &st, "/usr/local/bin/oxsh")),
+            Ok(RegPlan::AlreadyThere)
+        ));
+    }
+
+    #[test]
+    fn the_plan_refuses_exactly_what_the_real_run_refuses() {
+        let d = tempfile::tempdir().unwrap();
+        let shells = d.path().join("shells");
+        let st = tree("/usr/local/bin/oxsh", &[]);
+        let overrides = [("/home/u/bin", meta(1000, 0o755, true))];
+        let user_owned = tree("/home/u/bin/oxsh", &overrides);
+        // missing shells file, a directory as shells file, a user-owned binary
+        type StatFn<'a> = &'a dyn Fn(&Path) -> std::io::Result<Meta>;
+        let cases: Vec<(StatFn<'_>, &str, bool)> = vec![
+            (&st, "/usr/local/bin/oxsh", false),
+            (&user_owned, "/home/u/bin/oxsh", true),
+        ];
+        for (stat, bin, shells_exist) in cases {
+            if shells_exist {
+                std::fs::write(&shells, "/bin/sh\n").unwrap();
+            } else {
+                let _ = std::fs::remove_file(&shells);
+            }
+            let env = plan_env(&shells, stat, bin);
+            let planned = plan_registration(&env).map(|_| ());
+            let real = register_login_shell(&env).map(|_| ());
+            assert!(planned.is_err(), "{bin}");
+            // the real run never got as far as sudo: same error, no SudoUnavailable
+            assert_eq!(format!("{planned:?}"), format!("{real:?}"), "{bin}");
+        }
+        let _ = std::fs::remove_file(&shells);
+        std::fs::create_dir(&shells).unwrap();
+        let env = plan_env(&shells, &st, "/usr/local/bin/oxsh");
+        let planned = plan_registration(&env).map(|_| ());
+        assert!(
+            matches!(planned, Err(SetupError::ShellsUnreadable(..))),
+            "{planned:?}"
+        );
+        assert_eq!(
+            format!("{planned:?}"),
+            format!("{:?}", register_login_shell(&env).map(|_| ()))
+        );
     }
 }

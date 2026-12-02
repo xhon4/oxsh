@@ -11,9 +11,13 @@
 //! - `--` ends the options.
 //! - `-c`, `-i` and `-l` may be clustered (`-lc`, `-cl`, `-ic`, `-lic`, ...)
 //!   with the meaning of the separate letters; any other letter is an error.
-//! - `--init`, `--init-force` and `--setup` write files (`~/.oxshrc`, and
-//!   `/etc/shells` through `sudo`), so they are accepted only as the sole
-//!   argument. Combined with anything else they are an error and run nothing.
+//! - `--init`, `--init-force`, `--setup` and `--uninstall` write files
+//!   (`~/.oxshrc`, `/etc/shells` and the binary through `sudo`), so they are
+//!   accepted only as the whole command line. Combined with anything else they
+//!   are an error and run nothing. The only additions allowed are the
+//!   modifiers `--dry-run` (with `--setup` or `--uninstall`) and `--purge` /
+//!   `--yes` (with `--uninstall`), each at most once, in any order.
+//! - `--doctor` only reads, but follows the same rule: it is the sole argument.
 //! - An unknown option, a missing `-c` script, or an operand is a usage error
 //!   (exit status 2).
 
@@ -35,6 +39,16 @@ pub enum Action {
     InitForce,
     /// `--setup`: config plus `/etc/shells` registration.
     Setup,
+    /// `--setup --dry-run`: print what `--setup` would do; change nothing.
+    SetupDryRun,
+    /// `--doctor`: read-only health check.
+    Doctor,
+    /// `--uninstall [--dry-run] [--purge] [--yes]`.
+    Uninstall {
+        dry_run: bool,
+        purge: bool,
+        yes: bool,
+    },
 }
 
 /// A usage error: the message for stderr (without the `oxsh: ` prefix).
@@ -46,6 +60,85 @@ pub struct UsageError(pub String);
 fn is_short_cluster(a: &str) -> bool {
     a.strip_prefix('-')
         .is_some_and(|l| !l.is_empty() && l.chars().all(|c| matches!(c, 'c' | 'i' | 'l')))
+}
+
+/// The flags that stand for an action by themselves.
+const PRIMARY: [&str; 5] = [
+    "--init",
+    "--init-force",
+    "--setup",
+    "--doctor",
+    "--uninstall",
+];
+/// Flags that only modify a primary action.
+const MODIFIERS: [&str; 3] = ["--dry-run", "--purge", "--yes"];
+
+/// Which modifiers `primary` accepts.
+fn allowed_modifiers(primary: &str) -> &'static [&'static str] {
+    match primary {
+        "--setup" => &["--dry-run"],
+        "--uninstall" => &["--dry-run", "--purge", "--yes"],
+        _ => &[],
+    }
+}
+
+/// The command line contains one of the action flags as an option: the whole
+/// line must be that action, optionally with its modifiers (each once, any
+/// order). Anything else is a usage error and nothing runs.
+fn flag_action(args: &[String]) -> Result<Action, UsageError> {
+    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    let nothing = "(nothing was changed)";
+    let Some(primary) = rest.iter().copied().find(|a| PRIMARY.contains(a)) else {
+        // Only modifiers (and whatever else): there is nothing to modify.
+        let m = rest
+            .iter()
+            .copied()
+            .find(|a| MODIFIERS.contains(a))
+            .unwrap_or("--dry-run");
+        let needs = if m == "--dry-run" {
+            "--setup or --uninstall"
+        } else {
+            "--uninstall"
+        };
+        return Err(UsageError(format!("{m} needs {needs} {nothing}")));
+    };
+    let allowed = allowed_modifiers(primary);
+    let mut seen: Vec<&str> = Vec::new();
+    let mut primary_seen = false;
+    for a in rest.iter().copied() {
+        if a == primary && !primary_seen {
+            primary_seen = true;
+            continue;
+        }
+        if MODIFIERS.contains(&a) && allowed.contains(&a) {
+            if seen.contains(&a) {
+                return Err(UsageError(format!("{a} given twice {nothing}")));
+            }
+            seen.push(a);
+            continue;
+        }
+        if MODIFIERS.contains(&a) {
+            return Err(UsageError(format!(
+                "{a} cannot be used with {primary} {nothing}"
+            )));
+        }
+        return Err(UsageError(format!(
+            "{primary} must be the only argument {nothing}"
+        )));
+    }
+    let has = |m: &str| seen.contains(&m);
+    Ok(match primary {
+        "--init" => Action::Init,
+        "--init-force" => Action::InitForce,
+        "--doctor" => Action::Doctor,
+        "--setup" if has("--dry-run") => Action::SetupDryRun,
+        "--setup" => Action::Setup,
+        _ => Action::Uninstall {
+            dry_run: has("--dry-run"),
+            purge: has("--purge"),
+            yes: has("--yes"),
+        },
+    })
 }
 
 /// Parse `args` (`args[0]` is the program name).
@@ -67,19 +160,8 @@ pub fn parse(args: &[String]) -> Result<Action, UsageError> {
             "--login" => {}
             "--version" | "-v" => return Ok(Action::Version),
             "--help" | "-h" => return Ok(Action::Help),
-            "--init" | "--init-force" | "--setup" => {
-                // These write files: only ever the whole command line.
-                if args.len() != 2 {
-                    return Err(UsageError(format!(
-                        "{a} must be the only argument (nothing was changed)"
-                    )));
-                }
-                return Ok(match a {
-                    "--init" => Action::Init,
-                    "--init-force" => Action::InitForce,
-                    _ => Action::Setup,
-                });
-            }
+            "--init" | "--init-force" | "--setup" | "--doctor" | "--uninstall" | "--dry-run"
+            | "--purge" | "--yes" => return flag_action(args),
             _ if a.starts_with('-') && a != "-" => {
                 return Err(UsageError(format!("unknown option: {a}")));
             }
@@ -146,6 +228,11 @@ mod tests {
             "--init",
             "--init-force",
             "--setup",
+            "--doctor",
+            "--uninstall",
+            "--dry-run",
+            "--purge",
+            "--yes",
             "--version",
             "-v",
             "--help",
@@ -317,6 +404,11 @@ mod tests {
             "--init",
             "--init-force",
             "--setup",
+            "--doctor",
+            "--uninstall",
+            "--dry-run",
+            "--purge",
+            "--yes",
             "--version",
             "-h",
             "-l",
@@ -343,13 +435,35 @@ mod tests {
         }
         assert_eq!(
             lists.len(),
-            1 + 14 + 14usize.pow(2) + 14usize.pow(3) + 14usize.pow(4)
+            1 + 19 + 19usize.pow(2) + 19usize.pow(3) + 19usize.pow(4)
         );
         for l in &lists {
             let r = parse(&argv(l));
-            if matches!(r, Ok(Action::Init | Action::InitForce | Action::Setup)) {
+            if matches!(
+                r,
+                Ok(Action::Init | Action::InitForce | Action::Setup | Action::Doctor)
+            ) {
                 assert_eq!(l.len(), 1, "{l:?}");
                 assert!(l[0].starts_with("--"), "{l:?}");
+            }
+            // An action with modifiers is exactly its flag plus allowed,
+            // distinct modifiers: nothing else rides along.
+            if matches!(r, Ok(Action::SetupDryRun | Action::Uninstall { .. })) {
+                let mut sorted = l.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(sorted.len(), l.len(), "duplicates in {l:?}");
+                let primary = if matches!(r, Ok(Action::SetupDryRun)) {
+                    "--setup"
+                } else {
+                    "--uninstall"
+                };
+                assert_eq!(l.iter().filter(|a| **a == primary).count(), 1, "{l:?}");
+                assert!(
+                    l.iter()
+                        .all(|a| *a == primary || allowed_modifiers(primary).contains(a)),
+                    "{l:?}"
+                );
             }
             if let Ok(Action::Command { script, args }) = &r {
                 // The script is followed by exactly the rest of the list.
@@ -374,6 +488,189 @@ mod tests {
                     "{l:?}"
                 );
             }
+        }
+    }
+
+    // ── PR-I3: --doctor, --dry-run, --uninstall (spec P1..P10) ──────────
+
+    fn uninstall(dry_run: bool, purge: bool, yes: bool) -> Result<Action, UsageError> {
+        Ok(Action::Uninstall {
+            dry_run,
+            purge,
+            yes,
+        })
+    }
+
+    /// P1/P2: `--doctor` is the whole command line.
+    #[test]
+    fn doctor_is_the_sole_argument() {
+        assert_eq!(parse(&argv(&["--doctor"])), Ok(Action::Doctor));
+        let msg = "--doctor must be the only argument (nothing was changed)";
+        for other in [
+            vec!["--doctor", "x"],
+            vec!["-l", "--doctor"],
+            vec!["-c", "--doctor"],
+            vec!["--doctor", "-c", "echo"],
+            vec!["--doctor", "--doctor"],
+            vec!["--doctor", "--setup"],
+            vec!["--setup", "--doctor"],
+            vec!["--doctor", "--init"],
+        ] {
+            let got = parse(&argv(&other));
+            assert!(
+                matches!(&got, Err(UsageError(m)) if m.contains("must be the only argument")),
+                "{other:?}: {got:?}"
+            );
+        }
+        assert_eq!(parse(&argv(&["--doctor", "x"])), err(msg));
+        // --dry-run is not for --doctor
+        assert_eq!(
+            parse(&argv(&["--doctor", "--dry-run"])),
+            err("--dry-run cannot be used with --doctor (nothing was changed)")
+        );
+    }
+
+    /// P3/P10: after the script, or after `--`, the flags are data/operands.
+    #[test]
+    fn new_flags_are_data_after_the_script_and_unknown_when_misspelled() {
+        for f in ["--doctor", "--uninstall", "--dry-run", "--purge", "--yes"] {
+            assert_eq!(parse(&argv(&["-c", "echo", f])), cmd("echo", &[f]));
+            assert_eq!(parse(&argv(&["-c", "--", f])), cmd(f, &[]));
+            assert!(parse(&argv(&["--", f])).is_err());
+        }
+        assert_eq!(parse(&argv(&["--Doctor"])), err("unknown option: --Doctor"));
+        assert_eq!(
+            parse(&argv(&["--doctor=1"])),
+            err("unknown option: --doctor=1")
+        );
+        assert_eq!(
+            parse(&argv(&["--uninstall=1"])),
+            err("unknown option: --uninstall=1")
+        );
+        assert_eq!(
+            parse(&argv(&["--dry_run"])),
+            err("unknown option: --dry_run")
+        );
+    }
+
+    /// P4/P6/P7: `--setup --dry-run` in either order; nothing else.
+    #[test]
+    fn setup_accepts_only_dry_run() {
+        assert_eq!(
+            parse(&argv(&["--setup", "--dry-run"])),
+            Ok(Action::SetupDryRun)
+        );
+        assert_eq!(
+            parse(&argv(&["--dry-run", "--setup"])),
+            Ok(Action::SetupDryRun)
+        );
+        assert_eq!(parse(&argv(&["--setup"])), Ok(Action::Setup));
+        assert_eq!(
+            parse(&argv(&["--setup", "--yes"])),
+            err("--yes cannot be used with --setup (nothing was changed)")
+        );
+        assert_eq!(
+            parse(&argv(&["--purge", "--setup"])),
+            err("--purge cannot be used with --setup (nothing was changed)")
+        );
+        assert_eq!(
+            parse(&argv(&["--setup", "--dry-run", "--dry-run"])),
+            err("--dry-run given twice (nothing was changed)")
+        );
+        assert_eq!(
+            parse(&argv(&["--setup", "--setup", "--dry-run"])),
+            err("--setup must be the only argument (nothing was changed)")
+        );
+        for flag in ["--init", "--init-force"] {
+            let m = format!("--dry-run cannot be used with {flag} (nothing was changed)");
+            assert_eq!(parse(&argv(&[flag, "--dry-run"])), err(&m));
+            assert_eq!(parse(&argv(&["--dry-run", flag])), err(&m));
+        }
+        assert_eq!(
+            parse(&argv(&["--setup", "--dry-run", "x"])),
+            err("--setup must be the only argument (nothing was changed)")
+        );
+        assert_eq!(
+            parse(&argv(&["-l", "--setup", "--dry-run"])),
+            err("--setup must be the only argument (nothing was changed)")
+        );
+    }
+
+    /// P5: a modifier without its action is a usage error.
+    #[test]
+    fn modifiers_alone_are_usage_errors() {
+        assert_eq!(
+            parse(&argv(&["--dry-run"])),
+            err("--dry-run needs --setup or --uninstall (nothing was changed)")
+        );
+        for m in ["--purge", "--yes"] {
+            assert_eq!(
+                parse(&argv(&[m])),
+                err(&format!("{m} needs --uninstall (nothing was changed)"))
+            );
+        }
+        assert!(parse(&argv(&["--dry-run", "--purge"])).is_err());
+        assert!(parse(&argv(&["--yes", "--purge", "--dry-run"])).is_err());
+        assert!(parse(&argv(&["-c", "--dry-run"])).is_err());
+    }
+
+    /// P8/P9: every subset and order of the three modifiers.
+    #[test]
+    fn uninstall_modifiers_in_any_order() {
+        assert_eq!(
+            parse(&argv(&["--uninstall"])),
+            uninstall(false, false, false)
+        );
+        let mods = ["--dry-run", "--purge", "--yes"];
+        for mask in 0..8u8 {
+            let chosen: Vec<&str> = (0..3)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| mods[i])
+                .collect();
+            let want = uninstall(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            // all orders of `chosen`, with --uninstall in every position
+            let mut orders: Vec<Vec<&str>> = vec![vec![]];
+            for _ in 0..chosen.len() {
+                let mut next = vec![];
+                for o in &orders {
+                    for c in &chosen {
+                        if !o.contains(c) {
+                            let mut n = o.clone();
+                            n.push(c);
+                            next.push(n);
+                        }
+                    }
+                }
+                orders = next;
+            }
+            for o in orders {
+                for pos in 0..=o.len() {
+                    let mut l = o.clone();
+                    l.insert(pos, "--uninstall");
+                    assert_eq!(parse(&argv(&l)), want, "{l:?}");
+                }
+            }
+        }
+        assert_eq!(
+            parse(&argv(&["--uninstall", "--yes", "--yes"])),
+            err("--yes given twice (nothing was changed)")
+        );
+        for bad in [
+            vec!["--uninstall", "-l"],
+            vec!["-l", "--uninstall"],
+            vec!["--uninstall", "x"],
+            vec!["--uninstall", "--doctor"],
+            vec!["--uninstall", "--setup"],
+            vec!["--uninstall", "--init"],
+            vec!["--uninstall", "-c", "echo"],
+            vec!["--uninstall", "--yes", "--force"],
+            vec!["--uninstall", "--uninstall"],
+        ] {
+            let got = parse(&argv(&bad));
+            assert!(
+                matches!(&got, Err(UsageError(m)) if m.contains("must be the only argument")),
+                "{bad:?}: {got:?}"
+            );
         }
     }
 }
