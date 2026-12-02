@@ -729,7 +729,10 @@ fn running_as_root() -> bool {
 fn assert_setup_refused_as_root(p: &Probe, what: &str) {
     let (out, err) = (p.stdout(), p.stderr());
     assert_eq!(p.rc(), 1, "{what}\nstdout: {out}\nstderr: {err}");
-    assert!(err.contains("must run as your normal user"), "{what}: {err}");
+    assert!(
+        err.contains("must run as your normal user"),
+        "{what}: {err}"
+    );
     assert!(err.contains("nothing was changed"), "{what}: {err}");
     assert!(!out.contains("Setup complete!"), "{what}: {out}");
     assert!(!p.sudo_called, "{what}: sudo was called");
@@ -843,7 +846,11 @@ fn init_and_setup_fail_loudly_when_home_is_not_a_directory() {
             continue;
         }
         assert_eq!(p.rc(), 1, "{flag}: {}", p.stderr());
-        assert!(p.stderr().contains("cannot write"), "{flag}: {}", p.stderr());
+        assert!(
+            p.stderr().contains("cannot write"),
+            "{flag}: {}",
+            p.stderr()
+        );
         assert!(!p.stdout().contains("Setup complete!"), "{flag}");
         assert!(!p.sudo_called, "{flag}");
     }
@@ -976,7 +983,11 @@ fn setup_refuses_a_dynamic_loader_as_the_running_program() {
     let (home, stub) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let marker = stub.path().join("sudo-called");
     let sudo = stub.path().join("sudo");
-    std::fs::write(&sudo, format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display())).unwrap();
+    std::fs::write(
+        &sudo,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1007,6 +1018,9 @@ fn setup_refuses_a_dynamic_loader_as_the_running_program() {
     }
     assert!(se.contains("not oxsh"), "{se}");
     assert!(se.contains("not through a loader"), "{se}");
-    assert!(!se.contains("install -m"), "the loader must never be offered as oxsh: {se}");
+    assert!(
+        !se.contains("install -m"),
+        "the loader must never be offered as oxsh: {se}"
+    );
     assert!(!so.contains("chsh -s") && !se.contains("chsh -s"));
 }
