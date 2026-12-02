@@ -14,7 +14,10 @@ pub enum ChainOp {
     None,
 }
 
-/// Split a token list on `;`, `&&` and `||` tokens (D6).
+/// Split a token list on `;`, `&&` and `||` tokens (D6). Lines are now
+/// parsed by `cf::parse` (§12); this flat split is kept as the test oracle
+/// for lines without statements.
+#[cfg(test)]
 pub fn split_chain(tokens: Vec<Token>) -> Vec<(Vec<Token>, ChainOp)> {
     let mut out = Vec::new();
     let mut cur = Vec::new();

@@ -11,6 +11,7 @@
     )
 )]
 
+pub mod cf;
 pub mod lex;
 pub mod parse;
 #[cfg(test)]

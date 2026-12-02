@@ -102,15 +102,24 @@ fn semicolon_if_else_runs_else_branch() {
 }
 
 #[test]
-#[ignore = "Known limitation: a control-flow statement followed by a chain \
-            operator (e.g. `for ... done && echo ok`) is treated as a single statement, \
-            so the trailing chain is not honored. Needs control-flow-aware segmentation."]
+#[ignore = "Known limitation (spec §12.2): main's form without `;` is accepted only when \
+            `done`/`fi` is the last word of the line, so a chain after it needs `; done`."]
 fn control_flow_followed_by_chain_operator() {
     oxsh()
         .args(["-c", "for i in 1 do echo $i done && echo ok"])
         .assert()
         .success()
         .stdout(predicate::str::contains("ok"));
+}
+
+/// Spec v5 §12: a statement is a command of the line; the chain after it runs.
+#[test]
+fn control_flow_statement_followed_by_chain() {
+    oxsh()
+        .args(["-c", "for i in 1; do echo $i; done && echo ok; if false; then echo n; fi || echo no"])
+        .assert()
+        .success()
+        .stdout("1\nok\n");
 }
 
 // ── Wave 3 regressions ──

@@ -1,6 +1,6 @@
 use crate::expand::{self, BraceBudget, ExpandCtx, ExpandError, Field, Interrupted, RedirectTarget};
 use crate::syntax::parse::{self as sparse, Arg, ChainOp, Item, RedirKind, Stage, StageItem};
-use crate::syntax::{self, OpKind, Token};
+use crate::syntax::{self, OpKind, Token, cf};
 use crate::{builtins, config::Config, context, executor, parser, prompt::OxshPrompt, scripting, structured};
 use reedline::{Reedline, Signal};
 use std::collections::HashMap;
@@ -140,111 +140,61 @@ fn has_pipe_or_redirect(items: &[Item]) -> bool {
     })
 }
 
-/// The lines a control-flow statement runs, in the order `run_control_flow`
-/// tries the parsers: a `for` body; a `while` condition and body; an `if`
-/// condition, then-body and else-body. `None` if `src` is not a statement
-/// that `run_control_flow` would run.
-fn control_flow_lines(src: &str) -> Option<Vec<String>> {
-    if let Some(f) = scripting::parse_for_loop(src) {
-        return Some(vec![f.body]);
-    }
-    if let Some(w) = scripting::parse_while_loop(src) {
-        return Some(vec![w.condition, w.body]);
-    }
-    if let Some(i) = scripting::parse_if(src) {
-        let mut v = vec![i.condition, i.then_body];
-        v.extend(i.else_body);
-        return Some(v);
-    }
-    None
+/// D5 over the whole parsed line, before anything on it runs (§12.3): every
+/// simple command in every condition, branch (taken or not), `elif`, `else`
+/// and loop body, at every depth. Returns the refused builtin's name.
+fn d5_in_list(list: &cf::List, aliases: &HashMap<String, String>) -> Option<String> {
+    list.items.iter().find_map(|(c, _)| d5_in_command(c, aliases))
 }
 
-/// Nesting bound for the static D5 walk. Deeper statements are still
-/// covered at run time (a refusal aborts every enclosing statement).
-const D5_MAX_DEPTH: usize = 64;
+fn d5_in_command(cmd: &cf::Command, aliases: &HashMap<String, String>) -> Option<String> {
+    match cmd {
+        cf::Command::Simple(toks) => d5_in_simple(toks, aliases),
+        cf::Command::If { arms, else_body } => arms
+            .iter()
+            .find_map(|(c, b)| d5_in_list(c, aliases).or_else(|| d5_in_list(b, aliases)))
+            .or_else(|| else_body.as_ref().and_then(|e| d5_in_list(e, aliases))),
+        cf::Command::While { cond, body } => {
+            d5_in_list(cond, aliases).or_else(|| d5_in_list(body, aliases))
+        }
+        cf::Command::For { body, .. } => d5_in_list(body, aliases),
+    }
+}
 
-/// D5 over one line as `run_line` would run it: a whole control-flow
-/// statement (condition, bodies, nested statements) or a chain.
-fn d5_in_line(src: &str, aliases: &HashMap<String, String>, depth: usize) -> Option<String> {
-    if depth > D5_MAX_DEPTH {
+/// D5 for one simple command: its literal command word (after one
+/// env-prefix assignment and alias resolution with the aliases defined now)
+/// is a builtin, and it has a pipe or redirect operator.
+fn d5_in_simple(toks: &[Token], aliases: &HashMap<String, String>) -> Option<String> {
+    let mut items: Vec<Item> = toks
+        .iter()
+        .cloned()
+        .map(|tok| Item {
+            tok,
+            from_alias: false,
+        })
+        .collect();
+    if let Some(Item {
+        tok: Token::Word(w),
+        ..
+    }) = items.first()
+        && w.assignment().is_some()
+        && items.len() > 1
+    {
+        items.remove(0);
+    }
+    // Alias errors are reported when the command runs.
+    let items = resolve_alias_items(items, aliases).ok()?;
+    if !has_pipe_or_redirect(&items) {
         return None;
     }
-    if is_control_flow_start(src) {
-        // An unparsable statement is a syntax error and runs nothing.
-        return control_flow_lines(src)?
-            .iter()
-            .find_map(|l| d5_in_line(l, aliases, depth + 1));
-    }
-    // A lex error is reported when that line runs, and nothing on it runs.
-    let tokens = syntax::lex(src).ok()?;
-    d5_violation(&tokens, src, aliases, depth)
-}
-
-/// D5, checked before anything on the line runs: the first chain segment
-/// whose literal command word (after one env-prefix assignment and alias
-/// resolution with the aliases defined now) is a builtin, and that has a
-/// pipe or redirect operator. Control-flow statements are checked whole:
-/// their condition and bodies (round-2 R2-B1). Returns the builtin's name.
-fn d5_violation(
-    tokens: &[Token],
-    src: &str,
-    aliases: &HashMap<String, String>,
-    depth: usize,
-) -> Option<String> {
-    let chars: Vec<char> = src.chars().collect();
-    for (seg, _) in sparse::split_chain(tokens.to_vec()) {
-        if let Some(Token::Word(w)) = seg.first()
-            && matches!(w.literal_text().as_deref(), Some("for" | "while" | "if"))
-        {
-            let a = seg.first().map_or(0, |t| t.span().0);
-            let b = seg.last().map_or(0, |t| t.span().1);
-            let raw: String = chars
-                .get(a..b)
-                .map(|c| c.iter().collect())
-                .unwrap_or_default();
-            if let Some(lines) = control_flow_lines(&raw) {
-                if let Some(name) = lines
-                    .iter()
-                    .find_map(|l| d5_in_line(l, aliases, depth + 1))
-                {
-                    return Some(name);
-                }
-                continue;
-            }
-            // Not a statement here: it runs as an ordinary command.
-        }
-        let mut items: Vec<Item> = seg
-            .into_iter()
-            .map(|tok| Item {
-                tok,
-                from_alias: false,
-            })
-            .collect();
-        if let Some(Item {
-            tok: Token::Word(w),
-            ..
-        }) = items.first()
-            && w.assignment().is_some()
-            && items.len() > 1
-        {
-            items.remove(0);
-        }
-        // Alias errors are reported when the segment runs.
-        let Ok(items) = resolve_alias_items(items, aliases) else {
-            continue;
-        };
-        if !has_pipe_or_redirect(&items) {
-            continue;
-        }
-        if let Some(Item {
-            tok: Token::Word(w),
-            ..
-        }) = items.first()
-            && let Some(name) = w.literal_text()
-            && builtins::BUILTIN_NAMES.contains(&name.as_str())
-        {
-            return Some(name);
-        }
+    if let Some(Item {
+        tok: Token::Word(w),
+        ..
+    }) = items.first()
+        && let Some(name) = w.literal_text()
+        && builtins::BUILTIN_NAMES.contains(&name.as_str())
+    {
+        return Some(name);
     }
     None
 }
@@ -494,12 +444,6 @@ pub struct Shell {
     known_commands: Vec<String>,
     /// Cached value of OXSH_MAX_ITERATIONS (P8: avoid env::var on every while-loop tick)
     max_iterations: usize,
-    /// A refusal (D5, D-BR) stopped the current top-level line: every
-    /// enclosing control-flow statement and the rest of the line end (rc 1).
-    /// Reset when a new top-level line starts.
-    stopped: bool,
-    /// How many `execute_line_inner` calls are active (control-flow bodies).
-    inner_depth: usize,
 }
 
 impl Shell {
@@ -532,8 +476,6 @@ impl Shell {
             last_command: String::new(),
             known_commands: Vec::new(),
             max_iterations,
-            stopped: false,
-            inner_depth: 0,
         }
     }
 
@@ -676,7 +618,6 @@ impl Shell {
         }
 
         let start = Instant::now();
-        self.stopped = false;
         let exit = self.run_line(input);
         if exit {
             let _ = self.line_editor.sync_history();
@@ -690,27 +631,6 @@ impl Shell {
     /// them. Returns true when the shell should exit (`last_exit_code` then
     /// holds the encoded exit signal).
     fn run_line(&mut self, input: &str) -> bool {
-        // Control-flow statements use ';' as syntax (`; do`/`; then`/`; done`);
-        // a line that starts with one keeps main's string parsers (debt).
-        if is_control_flow_start(input) {
-            // D5 (R2-B1): the whole statement is checked before any of it runs.
-            if let Some(name) = d5_in_line(input, &self.aliases, 0) {
-                self.refuse_d5(&name);
-                return false;
-            }
-            self.shell_vars.set("?", &self.last_exit_code.to_string());
-            if let Some(exit) = self.run_control_flow(input) {
-                return exit;
-            }
-            // Main ran an unparsable statement as one command and still
-            // expanded it; PR-A rejects it and runs nothing (I3, debt B12).
-            eprintln!(
-                "oxsh: syntax error: unsupported {} form (the statement must be the whole line)",
-                control_keyword(input)
-            );
-            self.last_exit_code = 2;
-            return false;
-        }
         let tokens = match syntax::lex(input) {
             Ok(t) => t,
             Err(e) => {
@@ -720,171 +640,173 @@ impl Shell {
                 return false;
             }
         };
+        // §12: the line is parsed whole; a control-flow syntax error (an
+        // unterminated or mis-nested statement, too deep nesting) runs nothing.
+        let list = match cf::parse(&tokens, input) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("oxsh: syntax error: {e}");
+                self.last_exit_code = 2;
+                return false;
+            }
+        };
         // D5 fails closed for the whole line, like a syntax error: a refused
-        // builtin must not let later commands run in the wrong state (`cd sub
-        // > /dev/null; rm …`).
-        if let Some(name) = d5_violation(&tokens, input, &self.aliases, 0) {
-            self.refuse_d5(&name);
+        // builtin must not let other commands run in the wrong state (`cd sub
+        // > /dev/null; rm …`), in any branch or body (§12.3).
+        if let Some(name) = d5_in_list(&list, &self.aliases) {
+            eprintln!(
+                "oxsh: {name}: redirections and pipes are not supported for builtins yet (#11); nothing on the line was run"
+            );
+            self.last_exit_code = 1;
             return false;
         }
-        let chars: Vec<char> = input.chars().collect();
-        for (seg, op) in sparse::split_chain(tokens) {
+        matches!(self.run_list(&list), Flow::Exit)
+    }
+
+    /// Run a list with main's chain rule (#12). `Flow::Stop` (a refusal),
+    /// `Exit` and `Abort` end the list and every enclosing statement.
+    fn run_list(&mut self, list: &cf::List) -> Flow {
+        for (cmd, op) in &list.items {
             // Ctrl-C abandons the rest of the command line, like other shells.
             if executor::was_interrupted() {
                 self.last_exit_code = 130;
-                break;
+                return Flow::Abort;
             }
-            if seg.is_empty() {
+            if matches!(cmd, cf::Command::Simple(t) if t.is_empty()) {
                 continue;
             }
             self.shell_vars.set("?", &self.last_exit_code.to_string());
-
-            // A segment that starts with a control-flow keyword goes to main's
-            // control-flow parsers with its source text, as on main.
-            if let Some(Token::Word(w)) = seg.first()
-                && matches!(w.literal_text().as_deref(), Some("for" | "while" | "if"))
-            {
-                let a = seg.first().map_or(0, |t| t.span().0);
-                let b = seg.last().map_or(0, |t| t.span().1);
-                let raw: String = chars
-                    .get(a..b)
-                    .map(|c| c.iter().collect())
-                    .unwrap_or_default();
-                if let Some(exit) = self.run_control_flow(&raw) {
-                    if exit {
-                        return true;
-                    }
-                    if self.stopped {
-                        break;
-                    }
-                    if should_skip(op, self.last_exit_code) {
-                        break;
-                    }
-                    continue;
-                }
-                // Not parsable mid-line: like main, it runs as an ordinary
-                // command (`for: not found`) and the chain continues.
-            }
-
-            let items = seg
-                .into_iter()
-                .map(|tok| Item {
-                    tok,
-                    from_alias: false,
-                })
-                .collect();
-            match self.run_segment(items) {
-                Flow::Exit => return true,
+            let flow = match cmd {
+                cf::Command::Simple(toks) => self.run_segment(
+                    toks.iter()
+                        .cloned()
+                        .map(|tok| Item {
+                            tok,
+                            from_alias: false,
+                        })
+                        .collect(),
+                ),
+                _ => self.run_statement(cmd),
+            };
+            match flow {
+                Flow::Next => {}
                 Flow::Abort => {
                     self.last_exit_code = 130;
-                    break;
+                    return Flow::Abort;
                 }
-                Flow::Stop => {
-                    self.stopped = true;
-                    break;
-                }
-                Flow::Next => {}
+                other => return other,
             }
-            if should_skip(op, self.last_exit_code) {
+            if should_skip(*op, self.last_exit_code) {
                 break;
             }
         }
-        false
+        Flow::Next
     }
 
-    /// Main's for/while/if handling. Returns `None` if `segment` is not a
-    /// control-flow statement, `Some(true)` when the shell should exit.
-    fn run_control_flow(&mut self, segment: &str) -> Option<bool> {
-        if let Some(for_loop) = scripting::parse_for_loop(segment) {
-            for item in &for_loop.items {
-                self.shell_vars.set(&for_loop.var, item);
-                self.last_exit_code = self.execute_line_inner(&for_loop.body);
-                if builtins::is_exit_signal(self.last_exit_code) {
-                    return Some(true);
-                }
-                if self.stopped {
-                    return Some(self.abort_statement());
-                }
-                if executor::was_interrupted() {
-                    self.last_exit_code = 130;
-                    break;
-                }
-            }
-            return Some(false);
-        }
+    /// Run a condition or body. Like main, the caller decides what to do
+    /// with the returned code; `last_exit_code` is left as it was (only `$?`
+    /// inside the list sees the inner codes).
+    fn run_inner(&mut self, list: &cf::List) -> (i32, Flow) {
+        let saved = self.last_exit_code;
+        let flow = self.run_list(list);
+        let code = self.last_exit_code;
+        self.last_exit_code = saved;
+        (code, flow)
+    }
 
-        if let Some(while_loop) = scripting::parse_while_loop(segment) {
-            // An empty condition would loop until the iteration cap; reject it.
-            if while_loop.condition.trim().is_empty() {
-                eprintln!("oxsh: while: empty condition");
-                self.last_exit_code = 2;
-                return Some(false);
+    /// After a condition ran: `Some(flow)` if the statement must end now.
+    /// `exit` in a condition exits as on main; a refusal ends the statement
+    /// with rc 1 and is never a false condition (R2-B1); Ctrl-C is 130.
+    fn cond_ended(&mut self, flow: Flow) -> Option<Flow> {
+        match flow {
+            Flow::Exit => Some(Flow::Exit),
+            Flow::Stop => {
+                self.last_exit_code = 1;
+                Some(Flow::Stop)
             }
-            let max_iter = self.max_iterations;
-            let mut iterations = 0usize;
-            loop {
-                let cond_code = self.execute_line_inner(&while_loop.condition);
-                if builtins::is_exit_signal(cond_code) {
-                    return Some(true);
-                }
-                // A refusal never feeds a condition (R2-B1).
-                if self.stopped {
-                    return Some(self.abort_statement());
-                }
-                if executor::was_interrupted() {
-                    self.last_exit_code = 130;
-                    break;
-                }
-                if cond_code != 0 {
-                    break;
-                }
-                self.last_exit_code = self.execute_line_inner(&while_loop.body);
-                if builtins::is_exit_signal(self.last_exit_code) {
-                    return Some(true);
-                }
-                if self.stopped {
-                    return Some(self.abort_statement());
-                }
-                if executor::was_interrupted() {
-                    self.last_exit_code = 130;
-                    break;
-                }
-                iterations += 1;
-                if iterations >= max_iter {
-                    eprintln!(
-                        "oxsh: while loop exceeded {max_iter} iterations (set OXSH_MAX_ITERATIONS to raise)"
-                    );
-                    self.last_exit_code = 1;
-                    break;
-                }
-            }
-            return Some(false);
-        }
-
-        if let Some(if_block) = scripting::parse_if(segment) {
-            let cond_code = self.execute_line_inner(&if_block.condition);
-            if builtins::is_exit_signal(cond_code) {
-                return Some(true);
-            }
-            // A refusal never feeds a condition (R2-B1).
-            if self.stopped {
-                return Some(self.abort_statement());
-            }
-            if executor::was_interrupted() {
+            Flow::Abort => {
                 self.last_exit_code = 130;
-                return Some(false);
+                Some(Flow::Abort)
             }
-            if cond_code == 0 {
-                self.last_exit_code = self.execute_line_inner(&if_block.then_body);
-            } else if let Some(ref else_body) = if_block.else_body {
-                self.last_exit_code = self.execute_line_inner(else_body);
+            Flow::Next if executor::was_interrupted() => {
+                self.last_exit_code = 130;
+                Some(Flow::Abort)
             }
-            if self.stopped {
-                return Some(self.abort_statement());
-            }
-            return Some(builtins::is_exit_signal(self.last_exit_code));
+            Flow::Next => None,
         }
-        None
+    }
+
+    /// Run a body; its code becomes the statement's code.
+    fn run_body(&mut self, body: &cf::List) -> Flow {
+        let (code, flow) = self.run_inner(body);
+        self.last_exit_code = code;
+        if builtins::is_exit_signal(code) {
+            return Flow::Exit;
+        }
+        match flow {
+            Flow::Next if executor::was_interrupted() => {
+                self.last_exit_code = 130;
+                Flow::Abort
+            }
+            other => other,
+        }
+    }
+
+    /// Run an `if`, `while` or `for` statement (§12.2).
+    fn run_statement(&mut self, cmd: &cf::Command) -> Flow {
+        match cmd {
+            cf::Command::Simple(_) => Flow::Next,
+            cf::Command::For { var, items, body } => {
+                for item in items {
+                    self.shell_vars.set(var, item);
+                    let flow = self.run_body(body);
+                    if !matches!(flow, Flow::Next) {
+                        return flow;
+                    }
+                }
+                Flow::Next
+            }
+            cf::Command::While { cond, body } => {
+                let max_iter = self.max_iterations;
+                let mut iterations = 0usize;
+                loop {
+                    let (cond_code, flow) = self.run_inner(cond);
+                    if let Some(f) = self.cond_ended(flow) {
+                        return f;
+                    }
+                    if cond_code != 0 {
+                        return Flow::Next;
+                    }
+                    let flow = self.run_body(body);
+                    if !matches!(flow, Flow::Next) {
+                        return flow;
+                    }
+                    iterations += 1;
+                    if iterations >= max_iter {
+                        eprintln!(
+                            "oxsh: while loop exceeded {max_iter} iterations (set OXSH_MAX_ITERATIONS to raise)"
+                        );
+                        self.last_exit_code = 1;
+                        return Flow::Next;
+                    }
+                }
+            }
+            cf::Command::If { arms, else_body } => {
+                for (cond, body) in arms {
+                    let (cond_code, flow) = self.run_inner(cond);
+                    if let Some(f) = self.cond_ended(flow) {
+                        return f;
+                    }
+                    if cond_code == 0 {
+                        return self.run_body(body);
+                    }
+                }
+                match else_body {
+                    Some(e) => self.run_body(e),
+                    None => Flow::Next,
+                }
+            }
+        }
     }
 
     /// Run one chain segment: assignments and env-prefix (D11), aliases
@@ -1194,43 +1116,6 @@ impl Shell {
         self.shell_vars.set(&n.to_string(), value);
     }
 
-    /// Execute a line from a for/while/if body or condition through the
-    /// same lexer, chain and expansion path as a top-level line (decision 8).
-    /// Like main, the caller decides what to do with the returned code;
-    /// `last_exit_code` is left as it was (only `$?` inside the line sees
-    /// the inner codes).
-    fn execute_line_inner(&mut self, input: &str) -> i32 {
-        let saved = self.last_exit_code;
-        self.inner_depth += 1;
-        self.run_line(input);
-        self.inner_depth -= 1;
-        let code = self.last_exit_code;
-        self.last_exit_code = saved;
-        code
-    }
-
-    /// Report a D5 refusal found before a line ran, and stop every enclosing
-    /// statement and the rest of the top-level line (rc 1).
-    fn refuse_d5(&mut self, name: &str) {
-        let what = if self.inner_depth == 0 {
-            "nothing on the line was run"
-        } else {
-            "the rest of the line was not run"
-        };
-        eprintln!(
-            "oxsh: {name}: redirections and pipes are not supported for builtins yet (#11); {what}"
-        );
-        self.last_exit_code = 1;
-        self.stopped = true;
-    }
-
-    /// A refusal (D5, D-BR) inside a control-flow statement: the statement
-    /// ends with rc 1 and the stop propagates to the rest of the line. The
-    /// refused line's code never feeds a condition (R2-B1).
-    fn abort_statement(&mut self) -> bool {
-        self.last_exit_code = 1;
-        false
-    }
 }
 
 // ── Utility functions ──
@@ -1260,25 +1145,12 @@ fn explain_command(cmd: &str) {
     }
 }
 
-/// The control-flow keyword a line starts with, for error messages.
-fn control_keyword(input: &str) -> &str {
-    input.split_whitespace().next().unwrap_or("")
-}
-
 fn should_skip(op: ChainOp, exit_code: i32) -> bool {
     match op {
         ChainOp::And => exit_code != 0,
         ChainOp::Or => exit_code == 0,
         ChainOp::Semicolon | ChainOp::None => false,
     }
-}
-
-/// True if the input begins a single-line control-flow statement, whose internal
-/// `;` separators are part of the statement (`; do`/`; then`/`; done`) and must
-/// not be split as chain operators.
-fn is_control_flow_start(input: &str) -> bool {
-    let t = input.trim_start();
-    t.starts_with("for ") || t.starts_with("while ") || t.starts_with("if ")
 }
 
 #[cfg(test)]
@@ -1305,15 +1177,6 @@ mod tests {
     fn no_suggestion_for_short_or_path_like() {
         assert_eq!(suggest_correction("a", &[]), None);
         assert_eq!(suggest_correction("./foo", &[]), None);
-    }
-
-    #[test]
-    fn detects_control_flow_starts() {
-        assert!(is_control_flow_start("for i in 1; do x; done"));
-        assert!(is_control_flow_start("  while true do x done"));
-        assert!(is_control_flow_start("if a; then b; fi"));
-        assert!(!is_control_flow_start("forge build"));
-        assert!(!is_control_flow_start("echo for"));
     }
 
     // Ported from scripting.rs (expand_shell_vars) tests: variable expansion
