@@ -438,8 +438,11 @@ fn partial_pipeline_consumer_does_not_hang() {
 // Every test below runs oxsh with an empty environment, HOME in a temporary
 // directory, a temporary working directory, and PATH pointing only at a stub
 // `sudo` that records that it was called and fails. First-time setup (the only
-// code that runs `sudo`) is never started for real: a sole `--setup` is not
-// run here at all, and every other `--setup` must be refused or be plain data.
+// code that runs `sudo`) is never given the real `sudo` or `/etc/shells`: the
+// only `sudo` on PATH is the stub. A sole `--setup` is run only in the
+// install-safety tests at the end of this file (PR-I1), where the binary under
+// test sits in a user-owned directory and is therefore refused before any
+// `sudo` call; every other `--setup` must be refused or be plain data.
 
 /// Result of one probe run.
 #[cfg(unix)]
@@ -483,12 +486,23 @@ fn probe(args: &[&str]) -> Probe {
 
 #[cfg(unix)]
 fn probe_with(args: &[&str], extra_env: &[(&str, &std::ffi::OsStr)]) -> Probe {
+    probe_prepared(args, extra_env, &|_home| {})
+}
+
+/// Like [`probe_with`], but `prepare` may populate the temporary HOME first.
+#[cfg(unix)]
+fn probe_prepared(
+    args: &[&str],
+    extra_env: &[(&str, &std::ffi::OsStr)],
+    prepare: &dyn Fn(&std::path::Path),
+) -> Probe {
     use std::os::unix::fs::PermissionsExt;
     let (home, work, stub) = (
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
     );
+    prepare(home.path());
     let marker = stub.path().join("sudo-called");
     let sudo = stub.path().join("sudo");
     std::fs::write(&sudo, format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display())).unwrap();
@@ -693,4 +707,112 @@ fn command_substitution_text_starting_with_dash_is_data() {
         assert_eq!(p.stdout(), "", "{text}");
         p.assert_wrote_nothing(text);
     }
+}
+
+// ── PR-I1: install safety (plan findings 1-9, spec pr-i1-spec.md) ──
+
+/// `--setup` from the test binary (in the user-owned `target/` directory): the
+/// config step works, registration is refused before any `sudo` call, the exit
+/// status is non-zero, and there is no false "Setup complete!" or `chsh` line.
+#[cfg(unix)]
+#[test]
+fn setup_refuses_a_user_owned_binary_without_calling_sudo() {
+    let p = probe(&["--setup"]);
+    assert_eq!(p.rc(), 1, "stdout: {}\nstderr: {}", p.stdout(), p.stderr());
+    assert!(
+        !p.sudo_called,
+        "sudo must not be reached for an unsafe path"
+    );
+    assert!(
+        p.home.path().join(".oxshrc").is_file(),
+        "the config step still ran"
+    );
+    let (out, err) = (p.stdout(), p.stderr());
+    assert!(
+        err.contains("[!!]") && err.contains("not registering"),
+        "{err}"
+    );
+    assert!(err.contains("Setup incomplete"), "{err}");
+    assert!(err.contains("works without being a login shell"), "{err}");
+    assert!(!out.contains("Setup complete!"), "{out}");
+    assert!(
+        !out.contains("chsh -s"),
+        "no chsh suggestion for a refused path: {out}"
+    );
+    assert!(!err.contains("chsh -s"), "{err}");
+}
+
+/// A read-only HOME: `--init` and `--setup` say so and fail (was: rc 0).
+#[cfg(unix)]
+#[test]
+fn init_and_setup_fail_loudly_in_a_read_only_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let ro = |home: &std::path::Path| {
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o555)).unwrap()
+    };
+    for flag in ["--init", "--init-force", "--setup"] {
+        let p = probe_prepared(&[flag], &[], &ro);
+        let writable = std::fs::write(p.home.path().join("probe"), "").is_ok();
+        if writable {
+            return; // running as root: a read-only directory does not stop us
+        }
+        assert_eq!(p.rc(), 1, "{flag}: {}", p.stderr());
+        assert!(
+            p.stderr().contains("cannot write"),
+            "{flag}: {}",
+            p.stderr()
+        );
+        assert!(!p.stdout().contains("Setup complete!"), "{flag}");
+        assert!(!p.sudo_called, "{flag}");
+        std::fs::set_permissions(p.home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// `--init` twice is fine and never overwrites; `~/.oxshrc` as a dangling
+/// symlink is refused and not written through.
+#[cfg(unix)]
+#[test]
+fn init_is_idempotent_and_never_writes_through_a_dangling_symlink() {
+    let p = probe_prepared(&["--init"], &[], &|home| {
+        std::fs::write(home.join(".oxshrc"), "# MINE\n").unwrap()
+    });
+    assert_eq!(p.rc(), 0, "{}", p.stderr());
+    assert_eq!(
+        std::fs::read_to_string(p.home.path().join(".oxshrc")).unwrap(),
+        "# MINE\n"
+    );
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("target-file");
+    let t2 = target.clone();
+    let p = probe_prepared(&["--init"], &[], &move |home| {
+        std::os::unix::fs::symlink(&t2, home.join(".oxshrc")).unwrap()
+    });
+    assert_eq!(p.rc(), 1, "{}", p.stderr());
+    assert!(
+        p.stderr().contains("symlink to a missing file"),
+        "{}",
+        p.stderr()
+    );
+    assert!(!target.exists(), "the link target must not be created");
+}
+
+/// A bad `history.file` must not panic the interactive shell (was: rc 101).
+#[cfg(unix)]
+#[test]
+fn a_bad_history_file_is_a_warning_not_a_panic() {
+    let p = probe_prepared(&[], &[], &|home| {
+        // The history file's parent is a regular file: it can never be created.
+        std::fs::write(home.join("blocker"), "").unwrap();
+        let rc = format!(
+            "on_startup = []\n[history]\nfile = \"{}/blocker/history\"\n",
+            home.display()
+        );
+        std::fs::write(home.join(".oxshrc"), rc).unwrap();
+    });
+    let err = p.stderr();
+    assert!(!err.contains("panicked"), "{err}");
+    assert_ne!(p.out.status.code(), Some(101), "{err}");
+    assert!(err.contains("cannot use history file"), "{err}");
+    assert!(err.contains("history will not be saved"), "{err}");
 }
