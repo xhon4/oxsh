@@ -519,12 +519,16 @@ fn flags_among_script_arguments_are_data_not_options() {
     ] {
         // `$1` is the first argument after the script (oxsh keeps its
         // documented numbering: there is no `$0` slot, unlike bash).
-        let p = probe(&["-c", "/usr/bin/printf '[%s]' \"$1\"", flag]);
+        // The oracle is `printf -- FORMAT DATA`: `--` before the format keeps
+        // the host printf from reading `--version`, `--help` or `--` in the
+        // data as its own options (GNU coreutils prints them as data; uutils
+        // 0.10.0, the GitHub runner's /usr/bin/printf, does not).
+        let p = probe(&["-c", "/usr/bin/printf -- '[%s]' \"$1\"", flag]);
         assert_eq!(p.stdout(), format!("[{flag}]"), "{flag}");
         assert_eq!(p.rc(), 0, "{flag}: {}", p.stderr());
         p.assert_wrote_nothing(flag);
         // Second position, after another argument.
-        let p = probe(&["-c", "/usr/bin/printf '[%s]' \"$2\"", "_", flag]);
+        let p = probe(&["-c", "/usr/bin/printf -- '[%s]' \"$2\"", "_", flag]);
         assert_eq!(p.stdout(), format!("[{flag}]"), "{flag} as $2");
         p.assert_wrote_nothing(flag);
     }
