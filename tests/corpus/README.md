@@ -38,7 +38,7 @@ honoured only as the sole argument, which the runner (always `-c SCRIPT ...`) ca
 produce, and after `-c SCRIPT` they are plain arguments. A `flag_probe` case runs with
 `PATH` set to a directory holding only a stub `sudo` that records the call and fails,
 so even a regression cannot reach the real `sudo`; it fails if the stub was called
-and must not set `PATH` itself. Never run a sole `--setup` from a test.
+and must not set any `env` (HOME, SHELL and PATH stay the runner's; enforced). Never run a sole `--setup` from a test.
 
 ## Case schema
 

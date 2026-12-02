@@ -244,11 +244,9 @@ fn run_case(bin: &str, c: &Value) -> Obs {
     };
     // A probe's PATH holds only a stub `sudo`; it must be the only way to it.
     let probe = c["flag_probe"].as_bool() == Some(true);
-    assert!(
-        !probe || c["env"].get("PATH").is_none(),
-        "{}: a flag_probe case must not set PATH",
-        c["id"]
-    );
+    if let Some(why) = probe_env_violation(c) {
+        panic!("{}: {why}", c["id"]);
+    }
     let stub = tmp.path().join("stub");
     let sudo_marker = tmp.path().join("sudo-called");
     if probe {
@@ -506,6 +504,50 @@ fn check(o: &Obs, e: &Map<String, Value>) -> Vec<String> {
         v.push(format!("slow {}ms > {ms}ms", o.ms));
     }
     v
+}
+
+/// A `flag_probe` case runs with the runner's own environment only: HOME is
+/// the temporary directory, SHELL is `/bin/sh`, PATH holds only the stub
+/// `sudo`. Any `env` entry could point HOME, SHELL, PATH, XDG_*, LD_* ... at
+/// the real user's files or tools, so a probe may not set any.
+fn probe_env_violation(c: &Value) -> Option<String> {
+    if c["flag_probe"].as_bool() != Some(true) {
+        return None;
+    }
+    let keys: Vec<&String> = match &c["env"] {
+        Value::Null => return None,
+        Value::Object(m) => m.keys().collect(),
+        _ => return Some("a flag_probe case must not have a non-object env".into()),
+    };
+    (!keys.is_empty()).then(|| format!("a flag_probe case must not set env ({keys:?})"))
+}
+
+#[test]
+fn flag_probe_cases_cannot_override_the_environment() {
+    let ok = |c: Value| probe_env_violation(&c).is_none();
+    assert!(ok(json!({"flag_probe": true})));
+    assert!(ok(json!({"flag_probe": true, "env": {}})));
+    for k in ["HOME", "SHELL", "PATH", "XDG_CONFIG_HOME", "LD_PRELOAD", "HOME_HEX", "X"] {
+        assert!(!ok(json!({"flag_probe": true, "env": {k: "/root"}})), "{k}");
+    }
+    assert!(!ok(json!({"flag_probe": true, "env": "HOME=/root"})));
+    // Ordinary cases are unaffected.
+    assert!(ok(json!({"env": {"HOME": "/x"}})));
+    // And every probe case in the corpus obeys it.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    let mut probes = 0;
+    for f in std::fs::read_dir(dir).unwrap().flatten() {
+        if f.path().extension().is_some_and(|x| x == "jsonl") {
+            for line in std::fs::read_to_string(f.path()).unwrap().lines() {
+                let c: Value = serde_json::from_str(line).unwrap();
+                if c["flag_probe"].as_bool() == Some(true) {
+                    probes += 1;
+                    assert_eq!(probe_env_violation(&c), None, "{}", c["id"]);
+                }
+            }
+        }
+    }
+    assert!(probes >= 5, "{probes} probe cases");
 }
 
 /// A refused flag among the case's script and arguments, if any.
