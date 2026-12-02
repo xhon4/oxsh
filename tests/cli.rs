@@ -478,6 +478,11 @@ impl Probe {
 
 #[cfg(unix)]
 fn probe(args: &[&str]) -> Probe {
+    probe_with(args, &[])
+}
+
+#[cfg(unix)]
+fn probe_with(args: &[&str], extra_env: &[(&str, &std::ffi::OsStr)]) -> Probe {
     use std::os::unix::fs::PermissionsExt;
     let (home, work, stub) = (
         tempfile::tempdir().unwrap(),
@@ -494,6 +499,7 @@ fn probe(args: &[&str]) -> Probe {
         .env("PATH", stub.path())
         .env("HOME", home.path())
         .env("TERM", "dumb")
+        .envs(extra_env.iter().copied())
         .args(args)
         .timeout(std::time::Duration::from_secs(10))
         .output()
@@ -660,4 +666,31 @@ fn clusters_of_c_i_l_run_the_script() {
     let p = probe(&["-lc"]);
     assert_eq!(p.rc(), 2);
     assert!(p.stderr().contains("-c: option requires an argument"), "{}", p.stderr());
+}
+
+/// Command substitution runs `$SHELL -c TEXT`. With `SHELL` = oxsh, text that
+/// starts with `-` must be a command that is not found, never an option of
+/// the inner oxsh (version, help, usage error, setup).
+#[cfg(unix)]
+#[test]
+fn command_substitution_text_starting_with_dash_is_data() {
+    let oxsh_bin = assert_cmd::cargo::cargo_bin("oxsh");
+    for text in ["--version", "-v", "--help", "-h", "-x", "-lc", "--init", "--setup", "-"] {
+        let script = format!("echo A$({text})B");
+        let p = probe_with(&["-c", &script], &[("SHELL", oxsh_bin.as_os_str())]);
+        assert_eq!(p.stdout(), "AB\n", "$({text})");
+        assert_eq!(p.rc(), 0, "$({text}): {}", p.stderr());
+        // A failed command, not oxsh's own version/help/usage-error text.
+        assert!(p.stderr().starts_with(&format!("oxsh: {text}:")), "$({text}): {}", p.stderr());
+        assert!(!p.stderr().contains("unknown option"), "$({text}): {}", p.stderr());
+        assert!(!p.stderr().contains("must be the only argument"), "$({text})");
+        p.assert_wrote_nothing(&format!("$({text})"));
+    }
+    // The same text through `-c -- TEXT` is command-not-found (127).
+    for text in ["--version", "-x", "--setup"] {
+        let p = probe(&["-c", "--", text]);
+        assert_eq!(p.rc(), 127, "{text}: {}", p.stderr());
+        assert_eq!(p.stdout(), "", "{text}");
+        p.assert_wrote_nothing(text);
+    }
 }
