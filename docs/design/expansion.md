@@ -1,10 +1,12 @@
 # Expansion design: lex before expanding (fixes #10)
 
-**Status:** spec v3, 2026-12-02 (UTC-3), implemented by PR-A (`fix/issue-10-lexer-expander`, PR #33). v1 was reviewed by
+**Status:** spec v4, 2026-12-02 (UTC-3), implemented by PR-A (`fix/issue-10-lexer-expander`, PR #33). v1 was reviewed by
 three adversarial reviewers (validator, advocate, refuter); v2 folds in the refuter's 298 cases and the maintainer's
 answers to its 12 questions (§9). v3 answers the round-1 review of PR #33: D5 refuses the whole line (B1), every
 `${...}` form ends at its own brace (B2, D6/D9), the brace-expansion limit is an explicit error (new D-BR, B3), and the
-spec errors the validator listed (N2) are corrected.
+spec errors the validator listed (N2) are corrected. v4 answers the round-2 review: D5 checks a control-flow statement
+whole and a refusal aborts it (R2-B1), D-BR also bounds bytes per command (R2-B2), and D5 lists exactly which lines
+that worked on main are now refused.
 
 **Decision rule.** PR-A keeps main's behaviour (1dbfa00; its shell code is identical to 50b0428, where the corpora were
 observed) unless a change is needed for one of these reasons:
@@ -19,8 +21,9 @@ Every difference from main or bash is one of: **bug fix** (B-fix), **pre-existin
 (B-err), **known limitation / debt kept** (B-debt), or **intentional difference** (K). Cases that equal main and bash
 are E; R cases guard regressions earlier #28 revisions introduced.
 
-**Case IDs:** `cNNNN` maintainer corpus (`c2-NNNN` added in the PR #33 round-1 fixes), `V-*` validator, `adv-*`/`pty-*`
-advocate, `rf-NNNN` refuter (`rfa-NNNN` from its PR #33 round-1 review). All of them are versioned in
+**Case IDs:** `cNNNN` maintainer corpus (`c2-NNNN` added in the PR #33 round-1 fixes, `c3-NNNN` in the round-2
+fixes), `V-*` validator, `adv-*`/`pty-*` advocate, `rf-NNNN` refuter (`rfa-NNNN` from its PR #33 round-1 review,
+`rfb-NNNN` from round 2). All of them are versioned in
 `tests/corpus/*.jsonl` (§10).
 
 ## 1. Invariants and what enforces them
@@ -31,7 +34,7 @@ advocate, `rf-NNNN` refuter (`rfa-NNNN` from its PR #33 round-1 review). All of 
 |---|---|---|---|
 | I1 | Expansion results never become operators (or alias names). Unquoted results are still globbed and brace/tilde-expanded into fields (D8b), which never become tokens | `Op` and `Word` have private constructors: only `syntax::lex` builds them. `expand` returns `Field`s, which have no conversion back to tokens. Alias lookup takes the literal source text of a lexer `Word` with no expansion segment. | corpus I1 groups (rf split/trunc-I1/append/dataloss, V-O*, adv-114–118, c2-0020–0027, rfa-0107–0110/0122–0125); property P4 in `src/syntax/props.rs` (operator characters only from unquoted top-level source, by an independent reference scanner); fuzz `quoted_expansion_data_roundtrips`, `soup_is_robust_and_writes_only_with_gt` |
 | I2 | Pure parsing has no side effects | `lex(&str)` and `parse_pipeline(Vec<Item>)` take no shell, environment or executor; the `syntax` module imports nothing from `shell`/`executor` [verified by reading; no automated import check yet: validator N4, follow-up]. | property P3 (lexing inputs full of `$(touch P)` creates nothing); fuzz `substitution_runs_at_most_once`; rf-0139/0143 (lazy `:-`, quoted here-doc) |
-| I3 | Invalid input never panics, hangs or writes | The lexer is total (`Result<_, SyntaxError>`); `syntax` and `expand` deny `unwrap`/`expect`/indexing/`panic` outside tests (clippy). Recursion depth is bounded (64) and brace expansion has an explicit limit (D-BR). | properties P1/P2 (no panic, bounded time); fuzz (soup, unterminated, size and nesting ladders); refuter I3 groups. **Debt:** non-UTF-8 argv and `unset`/`export` of odd names still panic, as on main (§11). |
+| I3 | Invalid input never panics, hangs or writes | The lexer is total (`Result<_, SyntaxError>`); `syntax` and `expand` deny `unwrap`/`expect`/indexing/`panic` outside tests (clippy). Recursion depth is bounded (64) and brace expansion has explicit limits on words and bytes (D-BR). | properties P1/P2 (no panic, bounded time); fuzz (soup, unterminated, size and nesting ladders); refuter I3 groups. **Debt:** non-UTF-8 argv and `unset`/`export` of odd names still panic, as on main (§11). |
 | I4 | Interrupted execution never continues or commits | `ExpandError::Interrupted` is a distinct error that every caller must handle before running or assigning. | `tests/interactive_signals.rs` (`ctrl_c_in_a_substitution_commits_nothing`, `ctrl_c_during_command_substitution_aborts_the_command`, `pty_corpus` over `tests/corpus/pty/*.jsonl`: the refuter's 13 round-1 Ctrl-C cases); refuter pty-interrupt group (notes harness) |
 | I5 | Redirections keep their semantics | Redirect operators are `Op` tokens; a target is built by `RedirectTarget::from_fields` from exactly one field. | corpus I5 groups (V-R*, rf append/dataloss/empty-arg) |
 | I6 | Exit codes are correct | — | corpus `rc` on every case; `tests/exit_status.rs` |
@@ -49,7 +52,8 @@ For each line (from `-c`, the prompt, a script or a control-flow body):
    list of segments: `Lit{text, quoting}`, `Param{name, op, operand, quoting}`, `CmdSub{source, quoting}`,
    `Arith{source}`. Any syntax error: `oxsh: syntax error: …`, rc 2, **nothing on the line runs** (Q2).
 3. **Whole-line D5 check:** before anything on the line runs, every chain segment is checked for a builtin with a pipe
-   or redirect (D5). One such segment rejects the whole line, like a syntax error.
+   or redirect (D5), and so is every line of a control-flow statement (condition, bodies, nested statements). One such
+   segment rejects the whole line, like a syntax error.
 4. **Chain split** on the `;`, `&&`, `||` tokens (Q1). Chain semantics are main's, including #12.
 5. **Per chain segment**, in order:
    - a segment whose first word is `for`/`while`/`if` mid-line keeps main (the keyword runs as a command name, as on
@@ -60,7 +64,8 @@ For each line (from `-c`, the prompt, a script or a control-flow body):
    - expansion of each word to fields (§4), then redirect targets via `RedirectTarget::from_fields` (D4);
    - dispatch to a builtin (D5), a structured stage or an external command — main's executor, unchanged.
 6. **Control flow.** A line that starts with `for`, `while` or `if` is parsed by main's `scripting.rs` parsers as one
-   statement; the bodies run through this same path, so I1/I4/I5 hold inside them (Q8). If the statement is not the whole
+   statement; the bodies run through this same path, so I1/I4/I5 hold inside them (Q8). The whole statement is checked
+   for D5 before any of it runs (step 3), and a refusal while it runs ends it (D5). If the statement is not the whole
    line (`for …; done; echo x`), the result is `oxsh: syntax error: unsupported for form (the statement must be the
    whole line)`, rc 2, nothing runs. On main such lines ran the keyword pieces as commands (rc 127, sometimes writing
    files: c0158 created `c.txt;`). Proper control-flow parsing is debt B12.
@@ -153,9 +158,17 @@ No empty-field removal (PR-B). `cd $U` keeps failing, which is safer.
 - When one of them is the **first command word of a chain segment** (main's dispatch point: `try_builtin(&tokens)` sees the whole segment before the pipe split) and that segment contains any redirect or pipe `Op`, **the whole line is refused before anything on it runs**, like a syntax error: `oxsh: <name>: redirections and pipes are not supported for builtins yet (#11); nothing on the line was run`, rc 1. The check runs on the lexed line, on each segment's literal command word after one env-prefix assignment and after alias resolution with the aliases defined when the line starts.
   - Rationale (B1, review round 1; R2: I4/I5): with a per-segment refusal, `cd sub > /dev/null; rm -v a.txt` refused the `cd` and then ran `rm` in the wrong directory; `export K=1 > /dev/null; …` and `exit 1 > /dev/null; touch AFTER` continued likewise. A refusal must not leave the rest of the line running in a state the user did not ask for.
   - A command word that becomes a builtin only at run time (`X=echo; $X hi > f`, or an alias defined earlier on the same line) cannot be seen before the line runs. It is refused when reached, and **the rest of the line does not run** (`…; the rest of the line was not run`, rc 1). Commands before it on the line have run (c2-0008, c2-0009).
-  - Control-flow bodies are lines of their own: `for i in 1; do cd sub > /dev/null; touch IN$i; done` refuses the body before it runs (c2-0012).
+  - **Control-flow statements are checked whole** (R2-B1, review round 2): the condition, then-body, else-body and loop body, and nested statements, before any of them runs. In v3 only bodies were checked, when they ran, and a refused **condition** was taken as false: `if cd sub > /dev/null; then /bin/pwd; else rm -f *.txt; fi` ran the `else` branch and deleted the files, with rc 0 and the message "nothing on the line was run" (rfb-0001, c3-0001). `if true > /dev/null; then …; else …; fi` ran `else`; `while cd sub > /dev/null; …` exited 0.
+  - **A refusal never feeds a condition.** A refusal at run time (a builtin produced by expansion, or the brace limit, D-BR) ends every enclosing statement and the rest of the line, rc 1. A refused loop body ends the loop instead of being refused once per iteration up to the iteration cap (validator N12: `while true; do exit 0 > /dev/null; done` printed a million errors).
+  - Cases: c2-0012 (body), c3-0001–0012 (conditions, else bodies, nested statements, runtime forms), rfb-0001/0002/0004/0006.
+- **Lines that worked on main and are now refused** (advocate, round 2). D5 fails closed, so every line with a builtin as the first command word of a segment that has a **spaced** redirect or a pipe is refused, including builtins whose output was empty or ignored on main, where the line did what the user meant:
+  - `cd`, `export`, `unset`, `unalias`, `source`/`.`/`reload`, `exit`/`quit`, `true`/`false` with a spaced redirect or a pipe, for example `cd x 2> /dev/null || echo fallback` (c3-0013), `cd sub > /dev/null && pwd` (c3-0014), `export K=1 2>&1` (c3-0015), `unset FOO > /dev/null`, `unalias x > /dev/null`, `source f > /dev/null`, `exit 3 2>&1 | cat`, `true > /dev/null && echo t`, `true | false`;
+  - the same forms as the condition or a body of `if`/`while`/`for` (they were false-but-running before R2-B1);
+  - output builtins (`echo hi | cat`, `pwd | cat`, `which git > /dev/null && …`, `type ls > /dev/null 2>&1`, `history | tail`, `alias | cat`, `help | head`) were already wrong on main (operators printed as text or ignored); they are refused instead.
+  - The **glued** forms keep main: `cd x 2>/dev/null || echo fallback` works, because `2>/dev/null` glued to nothing is one word (D1a, c3-0016).
+  - **Owner decision (round 2):** keep fail-closed in PR-A (security and data integrity before compatibility). The regression is removed properly by the high-priority follow-up PR-J (real redirect and pipe support for builtins, with PR-P's external fallback), not by a `/dev/null` special case.
 - Rationale (R2: I5 and #10): on main the operators were plain text, so `echo hi > out.txt` printed `hi > out.txt`. Now that operators are typed, they would otherwise be dropped silently, and the user would believe a file was written.
-- Visible change: `echo hi > f` and `pwd > f` become errors. External `/bin/echo` is unaffected. Builtin names in **later** pipeline stages (`ls | echo x`) keep main: they are resolved as external commands.
+- Visible change: `echo hi > f` and `pwd > f` become errors, and so do the lines listed above. External `/bin/echo` is unaffected. Builtin names in **later** pipeline stages (`ls | echo x`) keep main: they are resolved as external commands.
 - Cases: adv-043/044/192/193, V-R44, adv-045 (`read X < a.txt`: main silently read stdin into a variable named `a.txt`; B-err from the spec, not main), c0007/c0020/c0021/c0025/c0071–c0074, c0211/c0217/c0222 and other bare-`echo` redirect/pipe cases (now the whole line is refused, rc 1); c2-0001–0015, rfa-0120/0121 (the review repros). c2-0010/0011 keep c0217/c0222's signal coverage with `/bin/true`.
 
 **D6. Chain operators** (N6, S2, maintainer: IN).
@@ -187,7 +200,8 @@ after the opener would be an operator and write a file (main's fuzz finding `S1}
 - Operators: `${VAR}` and `${VAR:-word}` are evaluated. For any other form (`${#X}`, `:+`, `:=`, `#`, `%`, …) the end is
   found by lexing the operand (§3), the operand is **never evaluated** (no substitution in it runs, rfa-0111), and the
   result is main's: the braced text is looked up as one variable name, which is normally empty (c2-0021: `${U:=x;y}`
-  is empty and assigns nothing; bash gives `x;y`). Implementing them is PR-E.
+  is empty and assigns nothing; bash gives `x;y`). Implementing them is PR-E. A silently empty field is a footgun
+  (`rm -rf ${DIR%/}/x` becomes `rm -rf /x`, as on main); PR-S proposes an explicit error until then.
 
 **D10. Aliases** (N11, S6, maintainer: minimal).
 - (a) A command word is alias-eligible only if it has **no expansion segment**. Quoted or escaped literal names keep main: `\g` and `'g'` still use the alias (PR-C).
@@ -241,17 +255,29 @@ after the opener would be an operator and write a file (main's fuzz finding `S1}
 **D-AR. `$((…))`** (Q9) gives `oxsh: arithmetic expansion not supported yet`, rc 1, and the command does not run. It is
 never executed as a command (main ran `/bin/sh -c "(…)"`: rf-0074 `$((touch PWN))`). Cases: rf-0073–0076, adv-113, c0145.
 
-**D-BR. Brace-expansion limit** (B3, review round 1; I3).
-- One word's brace expansion may produce at most **2^18 = 262,144 words**. Every expression under the limit expands
-  fully, so `{1..70000}` gives 70,000 words as on main and in bash (rfa-0126).
-- Reaching the limit is an error: `oxsh: brace expansion would produce more than 262144 words; the command and the
-  rest of the line were not run`, rc 1. Nothing is partly expanded or left literal, and the command does not run.
-  Ranges are checked before they are built, products as they grow, character ranges too.
+**D-BR. Brace-expansion limits** (B3, review round 1; R2-B2, round 2; I3).
+- One word's brace expansion may produce at most **2^18 = 262,144 words**, and the brace output of one command (all
+  stages of its pipeline) at most **2^24 bytes = 16 MiB**, counted as execve counts arguments against ARG_MAX: each
+  produced word's UTF-8 length + 1 (its NUL) + 8 (its argv pointer). Only words produced by an expanding brace are
+  counted. Every expression under both limits expands fully, so `{1..70000}` gives 70,000 words as on main and in bash
+  (rfa-0126).
+- Reaching either limit is an error: `oxsh: brace expansion would produce more than 262144 words or 16777216 bytes; the
+  command and the rest of the line were not run`, rc 1. Nothing is partly expanded or left literal, and the command
+  does not run; inside a control-flow statement the statement ends too (D5). Ranges are checked before they are built,
+  products as they grow, character ranges too.
+- Why 16 MiB: it is 8 times Linux's default ARG_MAX (2 MiB, a quarter of the default 8 MiB stack limit) and 16 times
+  macOS's (1 MiB), so at default limits no external command that could run is refused; above it, memory stays bounded
+  (the output is stored as UTF-8 strings, about 16 MiB plus a few dozen bytes per word).
 - Rationale (R2: I3): v2's cap of 2^16 left a range past it literal (one word `{1..70000}`) and pushed the rest of a
   product unexpanded, so a command ran with a truncated or partly literal argv. Main had no limit (2^26 words exhausted
-  memory or hit E2BIG). The limit is a per-word bound on memory; whether the words fit in ARG_MAX is still the
-  kernel's decision (E2BIG, rc 127, as on main).
-- Cases: rf-0102 (2^26: now the explicit error), c2-0030–0034, rfa-0126/0127; unit tests at the exact limit.
+  memory or hit E2BIG). **Correction (R2-B2):** v3 said the word limit was "a per-word bound on memory". It was not:
+  memory is words × word length, and words were held as 8 bytes per character until the word was done, so 150,000
+  words of 2,000 characters (rfb-0003) aborted with SIGABRT (rc 134) under a 2 GiB address-space limit, where main and
+  bash fail with E2BIG. v4 adds the byte limit and stores each produced word as a compact string at once. Under both
+  limits, whether the words fit in ARG_MAX is still the kernel's decision (E2BIG, rc 127, as on main).
+- Cases: rf-0102 (2^26: now the explicit error), c2-0030–0034, rfa-0126/0127, rfb-0003, c3-0011 (in an `if`
+  condition), c3-0017 (`{a,b}` × 1000), c3-0018 (two words, one budget); unit tests at both exact limits; cli
+  `brace_output_is_bounded_under_a_memory_limit` (512 MiB address space).
 
 **D-ANSI.** `$'…'` gives a literal `$` followed by single-quoted text. Main dropped characters; ANSI-C quoting is a follow-up.
 - Case: adv-089.
@@ -328,16 +354,17 @@ PR-A is not a general redesign of execution. It replaces the lexer and expansion
 | PR-G | No glob or brace expansion of expansion results | zsh GLOB_SUBST off; candidate rule |
 | PR-H | Arithmetic `$((…))` | — |
 | PR-I | ANSI-C `$'…'` | — |
-| PR-J | Builtins in pipes and redirects (#11) | Then remove the D5 error |
+| PR-J | Builtins in pipes and redirects (#11): real redirect and pipe support for builtins, together with PR-P's external fallback | **High priority** (owner decision, review round 2): it removes the D5 regression (the lines listed in D5 that worked on main) properly; no `/dev/null` special case. Then remove the D5 error |
 | PR-K | Command lists in alias bodies | — |
 | PR-L | on_startup expansion | Owner decision |
 | PR-M | `-c` argv: stop scanning script arguments for flags; `$0`/`$1` numbering (Q11) | **High priority:** `oxsh -c '…' x --init` writes `~/.oxshrc` (rf-0184) |
 | PR-N | Control-flow parser (statements inside lines, `;` after `done`/`fi`) | B12 |
 | PR-O | Non-UTF-8 argv and `unset`/`export` panics | I3 debt |
-| PR-P | #11 quick win: run a builtin that has a pipe or redirect as its external binary (`/bin/echo`, `/bin/pwd`, …) when one exists, instead of the D5 refusal | advocate, round 1; owner decision. Not done in PR-A |
+| PR-P | #11 quick win: run a builtin that has a pipe or redirect as its external binary (`/bin/echo`, `/bin/pwd`, …) when one exists, instead of the D5 refusal | advocate, round 1. Part of the high-priority PR-J (round 2). Not done in PR-A |
 | PR-Q | `&` in the middle of a line (`a & b`): currently a literal argument, as on main | advocate, round 1 |
 | PR-F+ | An operator as a redirect target: `/bin/echo hi > > b.log` creates a file named `>` (as on main) | validator N3; fold into PR-F |
 | PR-R | Automated I2 import check (the `syntax` module must not import `shell`/`executor`) | validator N4 |
+| PR-S | Unsupported `${...}` operators (`${X%/}`, `${X#…}`, `${#X}`, `${X:=…}`, `${X:0:3}`, `${X-d}`, `${X:?msg}`) are an explicit error instead of a silently empty field | advocate, round 2. A silent empty in a path is a footgun: `rm -rf ${DIR%/}/x` becomes `rm -rf /x`. Same on main (D9 keeps it), not caused by PR-A. Pairs with PR-E |
 
 ## 9. Answers to the refuter's questions (FINDINGS.md)
 
@@ -358,10 +385,11 @@ PR-A is not a general redesign of execution. It replaces the lexer and expansion
 
 ## 10. Corpus and tests
 
-- `tests/corpus/maintainer.jsonl` (1,067), `validator.jsonl` (155), `advocate.jsonl` (215), `refuter.jsonl` (325),
-  1,762 cases; `tests/corpus/pty/refuter.jsonl` (13 PTY cases, run by `tests/interactive_signals.rs`). Schema and update
+- `tests/corpus/maintainer.jsonl` (1,085), `validator.jsonl` (155), `advocate.jsonl` (215), `refuter.jsonl` (331),
+  1,786 cases; `tests/corpus/pty/refuter.jsonl` (13 PTY cases, run by `tests/interactive_signals.rs`). Schema and update
   procedure: `tests/corpus/README.md`. Every reviewer repro is a case (B1: c2-0001–0015, rfa-0120/0121; B2:
-  c2-0020–0027, rfa-0122–0125; B3: c2-0030–0034, rf-0102, rfa-0126/0127).
+  c2-0020–0027, rfa-0122–0125; B3: c2-0030–0034, rf-0102, rfa-0126/0127; round 2: R2-B1 c3-0001–0012,
+  rfb-0001/0002/0004/0006; R2-B2 rfb-0003, c3-0017/0018; the D5 disclosure list c3-0013–0016; rfb-0005).
 - Each case has a `class` (E, R, K, B-fix, B-err, B-debt), the `decision` that governs it, and an `expect` snapshot
   (rc, stdout, whether stderr is non-empty, every file in the work dir and HOME) plus the reviewer's own constraints.
   `expect_source` says where the expectation comes from: `main` (equal to main's recorded output), `reference` (equal to
@@ -369,7 +397,9 @@ PR-A is not a general redesign of execution. It replaces the lexer and expansion
 - Skipped (62, counted, with reasons): 56 interactive cases that need a PTY (covered by `tests/interactive_signals.rs`
   and the reviewers' harnesses), one nondeterministic case (c0150), two cases that hang or run until killed, as on
   main, and three that pass `--setup`/`--init`/`--init-force` (rf-0184–0186, debt B17), which the runner refuses to
-  run (v2 said "three hang"; validator N2).
+  run (v2 said "three hang"; validator N2). B17 stays pinned by `tests/cli.rs`
+  `init_flag_among_script_args_is_debt_b17`, which runs `--init`/`--init-force` with HOME in a temporary directory
+  (validator N9).
 - The runner runs each case in its own process group (SIGKILL on timeout and when the case ends) and, on Linux, under
   resource limits (CPU, file size, address space, no core files).
 - `src/syntax/props.rs`: the refuter's lexer properties P1–P6 (no panic, bounded time, purity, P4 operators only from
@@ -385,12 +415,17 @@ running cmd eagerly; Ctrl-C committing assignments or running the rest of the li
 unterminated constructs executing; quoted results glob/brace/tilde-expanded.
 
 Kept (each pinned in the corpus as B-debt or K):
-- **B17, high priority:** `-c` scans every argv word for flags (`--init` writes `~/.oxshrc`, rf-0184).
+- **B17, high priority:** `-c` scans every argv word for flags (`--init` writes `~/.oxshrc`, rf-0184; pinned by
+  `init_flag_among_script_args_is_debt_b17`).
 - **PR-D, high priority:** `rm -v x.bak> b.log` deletes `b.log` (glued operator on a literal word, D1a; rf-0262).
 - B12: control flow beyond whole-line statements; keywords mid-line run as commands (the `for`/`while`/`if` rule
   applies only at the start of a line or segment, advocate).
 - B19: `$((cmd) )` is a syntax error (rc 2) where bash and main run the subshell (§3, rfa-0116).
 - B20: `!$` after a quoted argument is the raw last piece (§7, pty-06).
+- B21: an escaped `>` glued to a second one (`/bin/echo y \>> b.log`) is data: oxsh prints `y >> b.log` and writes
+  nothing; bash appends `y >` to `b.log`, main appended `y` (rfb-0005). Safe direction; fold into PR-D.
+- D5 refuses lines that worked on main (the list in D5); removed by the high-priority PR-J.
+- Unsupported `${...}` operators give a silently empty field, as on main (D9; PR-S makes them an explicit error).
 - D8c: `*` matches dotfiles.
 - #12: a failing `&&`/`||` skips later `;` commands.
 - `$@`/`$#` are not positional parameters (rf-0192/0193).
