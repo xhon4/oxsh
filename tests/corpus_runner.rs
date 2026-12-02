@@ -7,9 +7,15 @@
 //!
 //! - A case with `skip` is not run; skips are counted and printed.
 //! - A case with neither `expect` nor `skip` is unresolved and fails.
+//! - Each case runs in its own process group, which is killed (SIGKILL) when
+//!   the case ends or times out, under resource limits (`limit_resources`).
+//! - A case whose argv contains `--setup`, `--init` or `--init-force` is
+//!   refused without running: those flags write the user's config or
+//!   `/etc/shells` (debt B17), so they must only ever appear in skipped cases.
 //! - Knobs: `OXSH_CORPUS_FILTER=<substring of id>`, `OXSH_CORPUS_JOBS=<n>`,
 //!   `OXSH_CORPUS_RECORD=<path>` (write observations as JSONL; used to
-//!   produce snapshots after review, never in CI).
+//!   produce snapshots after review, never in CI), `OXSH_CORPUS_BIN=<path>`
+//!   (run another build, e.g. main, to classify new cases; never in CI).
 #![cfg(unix)]
 
 use serde_json::{Map, Value, json};
@@ -17,7 +23,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -25,6 +31,59 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// oxsh flags that change the machine or the user's files; never run them.
+const REFUSED_FLAGS: &[&str] = &["--setup", "--init", "--init-force"];
+
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+    #[cfg(target_os = "linux")]
+    fn setrlimit(resource: i32, rlim: *const [u64; 2]) -> i32;
+}
+
+const SIGKILL: i32 = 9;
+
+/// Kill the case's whole process group (oxsh and anything it started).
+fn kill_group(pgid: u32) {
+    if let Ok(p) = i32::try_from(pgid)
+        && p > 1
+    {
+        // SAFETY: plain kill(2) on a process group this test created.
+        unsafe { kill(-p, SIGKILL) };
+    }
+}
+
+/// Resource limits for a case (applied in the child before exec): CPU time,
+/// file size, address space, no core files. Linux values; other platforms
+/// rely on the timeout and process-group kill only.
+fn limit_resources(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        const RLIMIT_CPU: i32 = 0;
+        const RLIMIT_FSIZE: i32 = 1;
+        const RLIMIT_CORE: i32 = 4;
+        const RLIMIT_AS: i32 = 9;
+        // SAFETY: setrlimit is async-signal-safe; the array matches
+        // `struct rlimit` (two rlim_t = u64) on Linux.
+        unsafe {
+            cmd.pre_exec(|| {
+                for (res, lim) in [
+                    (RLIMIT_CPU, 30u64),
+                    (RLIMIT_FSIZE, 256 << 20),
+                    (RLIMIT_CORE, 0),
+                    (RLIMIT_AS, 4 << 30),
+                ] {
+                    if setrlimit(res, &[lim, lim]) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
 const OUT_CAP: usize = 1 << 20;
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -177,6 +236,8 @@ fn run_case(bin: &str, c: &Value) -> Obs {
     };
     let mut cmd = Command::new(bin);
     cmd.arg("-c").args(script);
+    cmd.process_group(0);
+    limit_resources(&mut cmd);
     if let Some(h) = c["args_hex"].as_array() {
         cmd.args(
             h.iter()
@@ -231,6 +292,7 @@ fn run_case(bin: &str, c: &Value) -> Obs {
                     .unwrap_or_else(|| json!(-st.signal().unwrap_or(0)));
             }
             None if start.elapsed() > TIMEOUT => {
+                kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break json!("timeout");
@@ -252,6 +314,8 @@ fn run_case(bin: &str, c: &Value) -> Obs {
         }
     };
     let (out, err) = (join(ro), join(re));
+    // Nothing a case started may outlive it.
+    kill_group(child.id());
     Obs {
         rc,
         stdout: norm(&String::from_utf8_lossy(&out), &t),
@@ -355,6 +419,11 @@ fn check(o: &Obs, e: &Map<String, Value>) -> Vec<String> {
             v.push(format!("stdout has {s:?}"));
         }
     }
+    for s in strs(e.get("stderr_contains").unwrap_or(&Value::Null)) {
+        if !o.stderr.contains(&s) {
+            v.push(format!("stderr lacks {s:?}"));
+        }
+    }
     for s in strs(e.get("stderr_absent").unwrap_or(&Value::Null)) {
         if o.stderr.contains(&s) {
             v.push(format!("stderr has {s:?}"));
@@ -399,12 +468,35 @@ fn check(o: &Obs, e: &Map<String, Value>) -> Vec<String> {
     v
 }
 
+/// A refused flag among the case's script and arguments, if any.
+fn refused_flag(c: &Value) -> Option<String> {
+    let mut argv: Vec<String> = Vec::new();
+    if let Some(s) = c["script"].as_str() {
+        argv.push(s.into());
+    }
+    if let Some(h) = c["script_hex"].as_str() {
+        argv.push(String::from_utf8_lossy(&unhex(h)).into_owned());
+    }
+    argv.extend(strs(&c["args"]));
+    for h in strs(&c["args_hex"]) {
+        argv.push(String::from_utf8_lossy(&unhex(&h)).into_owned());
+    }
+    for a in c["args_runs"].as_array().into_iter().flatten() {
+        argv.push(expand_runs(a));
+    }
+    argv.into_iter()
+        .find(|a| REFUSED_FLAGS.contains(&a.as_str()))
+}
+
 /// (case index, status, problems, recorded observation)
 type CaseResult = (usize, &'static str, Vec<String>, Option<Value>);
 
 #[test]
 fn corpus() {
-    let bin = env!("CARGO_BIN_EXE_oxsh");
+    let bin_override = std::env::var("OXSH_CORPUS_BIN").ok();
+    let bin = bin_override
+        .as_deref()
+        .unwrap_or(env!("CARGO_BIN_EXE_oxsh"));
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let filter = std::env::var("OXSH_CORPUS_FILTER").ok();
     let mut files: Vec<_> = std::fs::read_dir(&dir)
@@ -451,6 +543,8 @@ fn corpus() {
                 let Some((_, c)) = cases.get(i) else { break };
                 let (status, problems, rec) = if let Some(reason) = c["skip"].as_str() {
                     ("skip", vec![reason.to_string()], None)
+                } else if let Some(flag) = refused_flag(c) {
+                    ("fail", vec![format!("refused: the case passes {flag} (N5)")], None)
                 } else {
                     let o = run_case(bin, c);
                     let rec = record.as_ref().map(|_| {
