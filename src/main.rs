@@ -16,7 +16,7 @@ mod syntax;
 mod value;
 
 use completer::OxshCompleter;
-use config::Config;
+use config::{Config, HistoryConfig};
 use highlight::OxshHighlighter;
 use reedline::{
     default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
@@ -93,7 +93,8 @@ fn main() {
     };
 
     // --init-force: overwrite existing config; --init: generate it if missing;
-    // --setup: full first-time setup (config + register shell on Linux).
+    // --setup: first-time setup (config + /etc/shells registration through sudo,
+    // only for a binary that only root can modify; see setup.rs).
     let command = match action {
         cli::Action::Version => {
             println!("oxsh {}", env!("CARGO_PKG_VERSION"));
@@ -103,18 +104,11 @@ fn main() {
             print_usage();
             return;
         }
-        cli::Action::Init => {
-            config::generate_default_config(false);
-            return;
-        }
-        cli::Action::InitForce => {
-            config::generate_default_config(true);
-            return;
-        }
-        cli::Action::Setup => {
-            setup::run_setup();
-            return;
-        }
+        // The exit status says whether the request really succeeded (I3,
+        // fail closed): a failed write or registration is never rc 0.
+        cli::Action::Init => std::process::exit(config::init_config(false).exit_code()),
+        cli::Action::InitForce => std::process::exit(config::init_config(true).exit_code()),
+        cli::Action::Setup => std::process::exit(setup::run_setup()),
         cli::Action::Command { script, args } => Some((script, args)),
         cli::Action::Interactive => None,
     };
@@ -158,12 +152,25 @@ fn main() {
 
     // Setup history
     let history_path = shellexpand::tilde(&config.history.file).to_string();
-    let history =
-        FileBackedHistory::with_file(config.history.max_size, history_path.clone().into())
-            .expect("Failed to create history file");
+    // A bad `history.file` (unwritable, parent is a file, ...) must not panic
+    // (I3), and must not stop a login shell from starting: warn and keep the
+    // history in memory only.
+    let (history, history_on_disk) =
+        match FileBackedHistory::with_file(config.history.max_size, history_path.clone().into()) {
+            Ok(h) => (h, true),
+            Err(e) => {
+                eprintln!(
+                    "oxsh: cannot use history file '{history_path}': {e}; history will not be saved"
+                );
+                let h = FileBackedHistory::new(config.history.max_size)
+                    .or_else(|_| FileBackedHistory::new(HistoryConfig::default().max_size))
+                    .expect("in-memory history with the default capacity");
+                (h, false)
+            }
+        };
     // History may contain secrets typed inline — restrict to owner-only.
     #[cfg(unix)]
-    {
+    if history_on_disk {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(
             &history_path,
@@ -316,12 +323,13 @@ fn print_usage() {
     println!("  oxsh -c \"command\" [args...]  Execute a command and exit (args: $1, $2, ...)");
     println!("  oxsh --init             Generate default config (~/.oxshrc)");
     println!("  oxsh --init-force       Overwrite existing config");
-    println!("  oxsh --setup            Full first-time setup");
+    println!("  oxsh --setup            First-time setup: config + /etc/shells (sudo; root-owned path only)");
     println!("  oxsh --version          Show version");
     println!("  oxsh --help             Show this help");
     println!();
     println!("Options are read only before the -c script; --init, --init-force and");
-    println!("--setup are accepted only as the sole argument.");
+    println!("--setup are accepted only as the sole argument. They exit non-zero when a");
+    println!("step fails; --setup refuses user-writable or temporary binary paths.");
     println!();
     println!("CONFIG:");
     println!("  Linux/macOS:  ~/.oxshrc");
