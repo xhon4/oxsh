@@ -3,7 +3,7 @@
 //!
 //! The output type is [`Field`]. A `Field` is data only: it has no
 //! conversion into a lexer token, so an expansion result can never become an
-//! operator or other syntax (invariant I1). Each character of a field keeps
+//! operator (invariant I1). Each character of a field keeps
 //! its provenance, so quoted characters are never globbed, brace-expanded or
 //! tilde-expanded (D8a). See `docs/design/expansion.md`.
 // Lexing and expansion must not panic on any input (I3); tests may.

@@ -5,7 +5,7 @@
 //! Operators exist only as [`Op`] tokens, and an [`Op`] can only be built in
 //! this module, from unquoted source characters. Expansion results are
 //! `expand::Field`s, which have no conversion back into tokens, so data can
-//! never become syntax (invariant I1). See `docs/design/expansion.md`.
+//! never become an operator (invariant I1). See `docs/design/expansion.md`.
 
 use std::fmt;
 

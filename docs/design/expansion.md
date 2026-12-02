@@ -1,8 +1,10 @@
 # Expansion design: lex before expanding (fixes #10)
 
-**Status:** spec v2, 2026-11-24 (UTC-3), implemented by PR-A (`fix/issue-10-lexer-expander`). v1 was reviewed by
+**Status:** spec v3, 2026-12-02 (UTC-3), implemented by PR-A (`fix/issue-10-lexer-expander`, PR #33). v1 was reviewed by
 three adversarial reviewers (validator, advocate, refuter); v2 folds in the refuter's 298 cases and the maintainer's
-answers to its 12 questions (§9).
+answers to its 12 questions (§9). v3 answers the round-1 review of PR #33: D5 refuses the whole line (B1), every
+`${...}` form ends at its own brace (B2, D6/D9), the brace-expansion limit is an explicit error (new D-BR, B3), and the
+spec errors the validator listed (N2) are corrected.
 
 **Decision rule.** PR-A keeps main's behaviour (1dbfa00; its shell code is identical to 50b0428, where the corpora were
 observed) unless a change is needed for one of these reasons:
@@ -17,8 +19,9 @@ Every difference from main or bash is one of: **bug fix** (B-fix), **pre-existin
 (B-err), **known limitation / debt kept** (B-debt), or **intentional difference** (K). Cases that equal main and bash
 are E; R cases guard regressions earlier #28 revisions introduced.
 
-**Case IDs:** `cNNNN` maintainer corpus, `V-*` validator, `adv-*`/`pty-*` advocate, `rf-NNNN` refuter. All of them are
-versioned in `tests/corpus/*.jsonl` (§10).
+**Case IDs:** `cNNNN` maintainer corpus (`c2-NNNN` added in the PR #33 round-1 fixes), `V-*` validator, `adv-*`/`pty-*`
+advocate, `rf-NNNN` refuter (`rfa-NNNN` from its PR #33 round-1 review). All of them are versioned in
+`tests/corpus/*.jsonl` (§10).
 
 ## 1. Invariants and what enforces them
 
@@ -26,15 +29,16 @@ versioned in `tests/corpus/*.jsonl` (§10).
 
 | Id | Invariant | Compiler | Tests |
 |---|---|---|---|
-| I1 | Expansion results never become operators or syntax | `Op` and `Word` have private constructors: only `syntax::lex` builds them. `expand` returns `Field`s, which have no conversion back to tokens. Alias lookup takes the literal source text of a lexer `Word` with no expansion segment. | corpus I1 groups (rf split/trunc-I1/append/dataloss, V-O*, adv-114–118); fuzz `quoted_expansion_data_roundtrips`, `soup_is_robust_and_writes_only_with_gt` |
-| I2 | Pure parsing has no side effects | `lex(&str)` and `parse_pipeline(Vec<Item>)` take no shell, environment or executor; the `syntax` module imports nothing from `shell`/`executor` [verified by reading; no automated import check]. | fuzz `substitution_runs_at_most_once`; rf-0139/0143 (lazy `:-`, quoted here-doc) |
-| I3 | Invalid input never panics, hangs or writes | The lexer is total (`Result<_, SyntaxError>`); `syntax` and `expand` deny `unwrap`/`expect`/indexing/`panic` outside tests (clippy). Recursion depth is bounded (64) and brace expansion is capped. | fuzz (soup, unterminated, size and nesting ladders); refuter I3 groups. **Debt:** non-UTF-8 argv and `unset`/`export` of odd names still panic, as on main (§11). |
-| I4 | Interrupted execution never continues or commits | `ExpandError::Interrupted` is a distinct error that every caller must handle before running or assigning. | `tests/interactive_signals.rs` (`ctrl_c_in_a_substitution_commits_nothing`, `ctrl_c_during_command_substitution_aborts_the_command`); refuter pty-interrupt group (notes harness) |
+| I1 | Expansion results never become operators (or alias names). Unquoted results are still globbed and brace/tilde-expanded into fields (D8b), which never become tokens | `Op` and `Word` have private constructors: only `syntax::lex` builds them. `expand` returns `Field`s, which have no conversion back to tokens. Alias lookup takes the literal source text of a lexer `Word` with no expansion segment. | corpus I1 groups (rf split/trunc-I1/append/dataloss, V-O*, adv-114–118, c2-0020–0027, rfa-0107–0110/0122–0125); property P4 in `src/syntax/props.rs` (operator characters only from unquoted top-level source, by an independent reference scanner); fuzz `quoted_expansion_data_roundtrips`, `soup_is_robust_and_writes_only_with_gt` |
+| I2 | Pure parsing has no side effects | `lex(&str)` and `parse_pipeline(Vec<Item>)` take no shell, environment or executor; the `syntax` module imports nothing from `shell`/`executor` [verified by reading; no automated import check yet: validator N4, follow-up]. | property P3 (lexing inputs full of `$(touch P)` creates nothing); fuzz `substitution_runs_at_most_once`; rf-0139/0143 (lazy `:-`, quoted here-doc) |
+| I3 | Invalid input never panics, hangs or writes | The lexer is total (`Result<_, SyntaxError>`); `syntax` and `expand` deny `unwrap`/`expect`/indexing/`panic` outside tests (clippy). Recursion depth is bounded (64) and brace expansion has an explicit limit (D-BR). | properties P1/P2 (no panic, bounded time); fuzz (soup, unterminated, size and nesting ladders); refuter I3 groups. **Debt:** non-UTF-8 argv and `unset`/`export` of odd names still panic, as on main (§11). |
+| I4 | Interrupted execution never continues or commits | `ExpandError::Interrupted` is a distinct error that every caller must handle before running or assigning. | `tests/interactive_signals.rs` (`ctrl_c_in_a_substitution_commits_nothing`, `ctrl_c_during_command_substitution_aborts_the_command`, `pty_corpus` over `tests/corpus/pty/*.jsonl`: the refuter's 13 round-1 Ctrl-C cases); refuter pty-interrupt group (notes harness) |
 | I5 | Redirections keep their semantics | Redirect operators are `Op` tokens; a target is built by `RedirectTarget::from_fields` from exactly one field. | corpus I5 groups (V-R*, rf append/dataloss/empty-arg) |
 | I6 | Exit codes are correct | — | corpus `rc` on every case; `tests/exit_status.rs` |
 
-New error paths and their codes: syntax error rc 2; ambiguous redirect rc 1; builtin with a pipe or redirect rc 1 (#11);
-arithmetic not supported rc 1; command list in an alias body rc 1; interrupted line rc 130.
+New error paths and their codes: syntax error rc 2; ambiguous redirect rc 1; builtin with a pipe or redirect rc 1 (#11;
+the whole line is refused, D5); arithmetic not supported rc 1; command list in an alias body rc 1; brace expansion past
+its limit rc 1 (D-BR); interrupted line rc 130.
 
 ## 2. Processing model (normative)
 
@@ -44,8 +48,10 @@ For each line (from `-c`, the prompt, a script or a control-flow body):
 2. **`lex(line) -> Result<Vec<Token>, SyntaxError>`** over the whole line. A token is `Op(kind)` or `Word`; a word is a
    list of segments: `Lit{text, quoting}`, `Param{name, op, operand, quoting}`, `CmdSub{source, quoting}`,
    `Arith{source}`. Any syntax error: `oxsh: syntax error: …`, rc 2, **nothing on the line runs** (Q2).
-3. **Chain split** on the `;`, `&&`, `||` tokens (Q1). Chain semantics are main's, including #12.
-4. **Per chain segment**, in order:
+3. **Whole-line D5 check:** before anything on the line runs, every chain segment is checked for a builtin with a pipe
+   or redirect (D5). One such segment rejects the whole line, like a syntax error.
+4. **Chain split** on the `;`, `&&`, `||` tokens (Q1). Chain semantics are main's, including #12.
+5. **Per chain segment**, in order:
    - a segment whose first word is `for`/`while`/`if` mid-line keeps main (the keyword runs as a command name, as on
      main; B12 debt). A line that *starts* with one of them is handled before step 3 (below);
    - assignment / env-prefix detection on tokens (D11);
@@ -53,7 +59,7 @@ For each line (from `-c`, the prompt, a script or a control-flow body):
    - pipeline and redirect structure from `Op` tokens;
    - expansion of each word to fields (§4), then redirect targets via `RedirectTarget::from_fields` (D4);
    - dispatch to a builtin (D5), a structured stage or an external command — main's executor, unchanged.
-5. **Control flow.** A line that starts with `for`, `while` or `if` is parsed by main's `scripting.rs` parsers as one
+6. **Control flow.** A line that starts with `for`, `while` or `if` is parsed by main's `scripting.rs` parsers as one
    statement; the bodies run through this same path, so I1/I4/I5 hold inside them (Q8). If the statement is not the whole
    line (`for …; done; echo x`), the result is `oxsh: syntax error: unsupported for form (the statement must be the
    whole line)`, rc 2, nothing runs. On main such lines ran the keyword pieces as commands (rc 127, sometimes writing
@@ -73,9 +79,16 @@ For each line (from `-c`, the prompt, a script or a control-flow body):
 - **`$(`…`)`:** nests with quotes and parentheses balanced (iterative scanner, no recursion limit needed). The source is
   stored, never executed by the lexer.
 - **`` `…` ``:** POSIX backquote unescaping (D-BQ).
-- **`${`…`}`:** the operand is lexed with the same rules and the outer quote context; the closing `}` is the first
-  unquoted, unescaped one (D9). `${` nesting depth is limited to 64 (deeper is a syntax error).
-- **`$((`…`))`:** an `Arith` segment, never a command substitution (Q9).
+- **`${`…`}`:** the name is scanned as a name (an identifier, digits, or one special parameter, with an optional `#` or
+  `!` prefix; `$` followed by `(`, `{` or `$` is not the special parameter `$`). After it, for **every** form (`}`,
+  `:-` or any other operator), the operand is lexed with the same rules and the outer quote context, so the closing `}`
+  is the first one that is not inside quotes, an escape, a nested `${}`, `$()` or backticks (D6, D9). An unquoted `{`
+  does not nest (`${U:-a{b}c}` is `${U:-a{b}` + `c}`, as in bash and dash). `${` nesting depth is limited to 64 (deeper
+  is a syntax error).
+- **`$((`…`))`:** an `Arith` segment, never a command substitution (Q9). Its end is `$(` + a parenthesised group found
+  with the same nesting- and quote-aware scanner as `$(` + `)`, so a `)` inside a nested `${}`, quotes or backticks
+  does not end it. **Known limitation (B19):** `$((cmd) )` (a subshell inside `$(`, written without a blank after `$(`)
+  is a syntax error, rc 2, nothing runs; bash and main run the subshell (rfa-0116). Write `$( (cmd) )`.
 - **`$'`:** a literal `$` followed by a normal single-quoted string (D-ANSI).
 - **Unterminated** `'`, `"`, `$(`, `` ` ``, `${`, `$((`: syntax error, rc 2, nothing runs (Q2).
 - **Operators:** `| & ; && || < > >> 2> 2>> 2>&1` (main's set), recognised only from unquoted source characters outside
@@ -95,7 +108,8 @@ For each line (from `-c`, the prompt, a script or a control-flow body):
 Format: decision, then rationale (R1/R2 or keep-main), then affected cases.
 
 **D1. Glued operators** (N1, N3, N5, S1, maintainer).
-- (a) **Literal words keep main:** an operator glued to unquoted literal text, or to purely quoted text, is part of the word. Examples: `cmd>file`, `x.bak>log`, `where a>2`, `2>/dev/null`, `>f`, `>>f`, `<f`, `"a"> f`, `'y'>> f`, `"2"> f`.
+- (a) **Literal words keep main:** an operator glued to unquoted literal text, or to purely quoted text, is part of the word. Examples: `cmd>file`, `x.bak>log`, `where a>2`, `2>/dev/null`, `>f`, `>>f`, `<f`, `"a"> f`, `'y'>> f`. (`"2"> f` is not one of them: by §3 (a') a leading quoted `2` glued to `>` is the operator `2>`, as on main.)
+  - **Glued `>&2`** is not an operator spelling (main's set has `2>&1` only), so `echo err >&2` keeps main: `>&2` is a literal word and the builtin prints `err >&2`. D5 does not apply because the segment has no `Op` (advocate note; PR-J/PR-D).
   - Rationale: keep-main, structured-pipeline identity. A change here is PR-D.
   - Main's `rm -v x.bak> b.log` deleting `b.log` is **pre-existing data-loss debt**. It is high priority for its own PR (PR-D), not fixed here.
   - Cases: adv-140/141/142/144/185–189/191, adv-152, V-R09/R10/R21/R34/R42, c1014, c1020.
@@ -132,20 +146,24 @@ No empty-field removal (PR-B). `cd $U` keeps failing, which is safer.
 - An unquoted `$X` is never split (D2), so `X='p q'; > $X` writes to the file `p q`, as on main (V-R27).
 - An empty `$UNSET` target is one empty field, so opening `""` fails as on main (V-R22/R23).
 - Rationale (R2: I5): on main, `> $(printf 'p q')` wrote to `p` and turned `q` into an argument, and `> $(true) file` silently redirected to `file`.
-- Cases: V-R26 (visible change), V-R27 (keep), refuter `> $(true) file` (visible change: error). **Note:** V-R22/R23/R26/R27 use the *builtin* `echo`, so D5 applies first (rc 1, nothing written; this still meets V-R22/R23's expectation). D4 itself is tested with `/bin/echo` in `tests/cli.rs` (`redirect_target_must_be_exactly_one_field`).
+- Cases: V-R26 (visible change: B-fix), V-R27 (keep: K), refuter `> $(true) file` (visible change: error), rfa-0101–0106. V-R22/R23/R26/R27 use `/bin/echo`, so D4 applies directly (v2 wrongly said they used the builtin; validator N2). D4 is also tested in `tests/cli.rs` (`redirect_target_must_be_exactly_one_field`).
 
 **D5. Builtins with redirect or pipe operators** (S5, maintainer).
 - These are the builtins in builtins.rs (cd, exit/quit, export, unset, pwd, which, echo, true, false, help, type, context) and in shell.rs (alias, unalias, source/./reload, history, back, next, read).
-- When one of them is the **first command word of a chain segment** (main's dispatch point: `try_builtin(&tokens)` sees the whole segment before the pipe split) and that segment contains any redirect or pipe `Op`, the result is `oxsh: <name>: redirections and pipes are not supported for builtins yet (#11)`, rc 1, and the command does not run.
+- When one of them is the **first command word of a chain segment** (main's dispatch point: `try_builtin(&tokens)` sees the whole segment before the pipe split) and that segment contains any redirect or pipe `Op`, **the whole line is refused before anything on it runs**, like a syntax error: `oxsh: <name>: redirections and pipes are not supported for builtins yet (#11); nothing on the line was run`, rc 1. The check runs on the lexed line, on each segment's literal command word after one env-prefix assignment and after alias resolution with the aliases defined when the line starts.
+  - Rationale (B1, review round 1; R2: I4/I5): with a per-segment refusal, `cd sub > /dev/null; rm -v a.txt` refused the `cd` and then ran `rm` in the wrong directory; `export K=1 > /dev/null; …` and `exit 1 > /dev/null; touch AFTER` continued likewise. A refusal must not leave the rest of the line running in a state the user did not ask for.
+  - A command word that becomes a builtin only at run time (`X=echo; $X hi > f`, or an alias defined earlier on the same line) cannot be seen before the line runs. It is refused when reached, and **the rest of the line does not run** (`…; the rest of the line was not run`, rc 1). Commands before it on the line have run (c2-0008, c2-0009).
+  - Control-flow bodies are lines of their own: `for i in 1; do cd sub > /dev/null; touch IN$i; done` refuses the body before it runs (c2-0012).
 - Rationale (R2: I5 and #10): on main the operators were plain text, so `echo hi > out.txt` printed `hi > out.txt`. Now that operators are typed, they would otherwise be dropped silently, and the user would believe a file was written.
 - Visible change: `echo hi > f` and `pwd > f` become errors. External `/bin/echo` is unaffected. Builtin names in **later** pipeline stages (`ls | echo x`) keep main: they are resolved as external commands.
-- Cases: adv-043/044/192/193, V-R44, adv-045 (`read X < a.txt`: main silently read stdin into a variable named `a.txt`), c0007/c0020/c0021/c0025/c0071–c0074 and other bare-`echo` redirect/pipe cases (now error, rc 1).
+- Cases: adv-043/044/192/193, V-R44, adv-045 (`read X < a.txt`: main silently read stdin into a variable named `a.txt`; B-err from the spec, not main), c0007/c0020/c0021/c0025/c0071–c0074, c0211/c0217/c0222 and other bare-`echo` redirect/pipe cases (now the whole line is refused, rc 1); c2-0001–0015, rfa-0120/0121 (the review repros). c2-0010/0011 keep c0217/c0222's signal coverage with `/bin/true`.
 
 **D6. Chain operators** (N6, S2, maintainer: IN).
-- `;`, `&&`, `||` and a trailing `&` are `Op` tokens from the lexer. The separators are recognised glued or not (main splits `a;b` and `a&&b` on the raw line; keep), but never inside quotes, escapes, `$(...)`, backticks or `${...}`. The chain is split on tokens, so separators inside `$(...)`, backticks, `${...}` and quotes are never split.
+- `;`, `&&`, `||` and a trailing `&` are `Op` tokens from the lexer. The separators are recognised glued or not (main splits `a;b` and `a&&b` on the raw line; keep), but never inside quotes, escapes, `$(...)`, backticks or `${...}` — for every `${...}` form, since its end is found with the operand rules (§3). The chain is split on tokens, so separators inside `$(...)`, backticks, `${...}` and quotes are never split.
+  - v2 claimed this while only `${…:-…}` was lexed that way (B2, review round 1): in `"${U:+"}" ; touch PWN "}"` the quoted `}` ended the expansion and `touch` ran; in `/bin/echo "${U#"}"> b.log "}"` the `>` truncated `b.log`. Those lines now have unbalanced quotes and are syntax errors, rc 2 (bash agrees). Main's `${U:+$(echo }; rm -f a.txt b.txt)}` deleted the files; now the `;` is data inside `$(…)` and nothing runs (rfa-0125).
 - Chain *semantics* stay main's, including the #12 bug where a failing `&&`/`||` skips later `;` commands (debt).
 - Rationale (R2: I1): main splits the raw string, so text inside `${U:-a;b}` or `$(a; b)` **runs as a command** (V-P13: `b}`; adv-114: `echo b)`).
-- Cases: V-O08/O09/O10/P13, adv-114–118, c0018.
+- Cases: V-O08/O09/O10/P13, adv-114–118, c0018, c2-0020–0027, rfa-0122–0125; property P4 (`src/syntax/props.rs`).
 **D7. Unterminated constructs** (Q2). Unterminated `'`, `"`, `$(`, `` ` ``, `${` or `$((` gives
 `oxsh: syntax error: unterminated …`, rc 2, and nothing on the line runs. There is no literal fallback: with one, a `>`
 after the opener would be an operator and write a file (main's fuzz finding `S1}`), against I3.
@@ -166,8 +184,10 @@ after the opener would be an operator and write a file (main's fuzz finding `S1}
   `$(...)` and nested `${...}` in the operand expand.
 - **Lazy default:** the operand of `${X:-word}` is expanded only when X is unset or empty, so
   `X=1; ${X:-$(cmd)}` never runs `cmd` (rf-0139; main ran it).
-- Operators: `${VAR}` and `${VAR:-word}`. Others (`${#X}`, `:+`, `:=`, …) keep main's result where main gave one and are
-  otherwise literal (PR-E).
+- Operators: `${VAR}` and `${VAR:-word}` are evaluated. For any other form (`${#X}`, `:+`, `:=`, `#`, `%`, …) the end is
+  found by lexing the operand (§3), the operand is **never evaluated** (no substitution in it runs, rfa-0111), and the
+  result is main's: the braced text is looked up as one variable name, which is normally empty (c2-0021: `${U:=x;y}`
+  is empty and assigns nothing; bash gives `x;y`). Implementing them is PR-E.
 
 **D10. Aliases** (N11, S6, maintainer: minimal).
 - (a) A command word is alias-eligible only if it has **no expansion segment**. Quoted or escaped literal names keep main: `\g` and `'g'` still use the alias (PR-C).
@@ -221,12 +241,24 @@ after the opener would be an operator and write a file (main's fuzz finding `S1}
 **D-AR. `$((…))`** (Q9) gives `oxsh: arithmetic expansion not supported yet`, rc 1, and the command does not run. It is
 never executed as a command (main ran `/bin/sh -c "(…)"`: rf-0074 `$((touch PWN))`). Cases: rf-0073–0076, adv-113, c0145.
 
+**D-BR. Brace-expansion limit** (B3, review round 1; I3).
+- One word's brace expansion may produce at most **2^18 = 262,144 words**. Every expression under the limit expands
+  fully, so `{1..70000}` gives 70,000 words as on main and in bash (rfa-0126).
+- Reaching the limit is an error: `oxsh: brace expansion would produce more than 262144 words; the command and the
+  rest of the line were not run`, rc 1. Nothing is partly expanded or left literal, and the command does not run.
+  Ranges are checked before they are built, products as they grow, character ranges too.
+- Rationale (R2: I3): v2's cap of 2^16 left a range past it literal (one word `{1..70000}`) and pushed the rest of a
+  product unexpanded, so a command ran with a truncated or partly literal argv. Main had no limit (2^26 words exhausted
+  memory or hit E2BIG). The limit is a per-word bound on memory; whether the words fit in ARG_MAX is still the
+  kernel's decision (E2BIG, rc 127, as on main).
+- Cases: rf-0102 (2^26: now the explicit error), c2-0030–0034, rfa-0126/0127; unit tests at the exact limit.
+
 **D-ANSI.** `$'…'` gives a literal `$` followed by single-quoted text. Main dropped characters; ANSI-C quoting is a follow-up.
 - Case: adv-089.
 
 **D-START. on_startup and the `clear` alias** (N10, S7, maintainer).
 - Keep main's meaning: no expansion, aliases or chains. Lines are lexed by the PR-A lexer and words are used as their literal source text (quotes removed, `$…` kept as text).
-- Rationale (R2: I1): main's tokenizer made quoted `>` and text inside `$(...)` into operators (V-S05, V-S02 wrote `ord)`).
+- Rationale (R2: I1): main's tokenizer made quoted `>` and text inside `$(...)` into operators (V-S05; V-S02 wrote a file `o.txt` containing `$(echo A`: corrected from v2, validator N2).
 - Visible changes: no file is written from quoted or embedded operators, and `$(echo A >> ord)` is one literal word.
 - Cases: V-S01–S06, pty-01.
 
@@ -250,14 +282,17 @@ never executed as a command (main ran `/bin/sh -c "(…)"`: rf-0074 `$((touch PW
    case with no expectation fails; skips are counted and each states its reason (§10).
 2. **Fuzz** (`tests/refuter_fuzz.rs`): passes at the CI defaults (under 60 s) and at `OXSH_FUZZ_ITERS=2000` in a sandbox
    before merge.
-3. **PTY** (`tests/interactive_signals.rs`): the Ctrl-C tests pass.
+3. **PTY** (`tests/interactive_signals.rs`): the Ctrl-C tests and the PTY corpus (`pty_corpus`) pass.
 4. **CI**: build, `cargo test --no-fail-fast` on stable and MSRV 1.88, `clippy --all-targets -D warnings`, macOS check.
 5. **No regression**: no case changes class without a decision recorded here.
 
 ## 7. Limits and non-goals
 
 The following are not changed in PR-A:
-- history `!!`/`!$`, which still re-lexes history text (pty-06);
+- history `!!`/`!$`, which still work on the raw history line (pty-06). `!$` is the last blank-separated piece of
+  that line, not its last word: after `printf '%s\n' 'a b'`, `printf 'L[%s]\n' !$` becomes `… b'` and is a syntax
+  error (unterminated single quote, rc 2, nothing runs). Main printed the wrong `L[b]`; bash prints `L[a b]`. Debt
+  B20 (advocate N3): compute `!$` from the lexer's last word;
 - ANSI-C `$'…'`;
 - arithmetic (explicit error, D-AR);
 - here-docs (rejected when a body follows, §3);
@@ -299,34 +334,46 @@ PR-A is not a general redesign of execution. It replaces the lexer and expansion
 | PR-M | `-c` argv: stop scanning script arguments for flags; `$0`/`$1` numbering (Q11) | **High priority:** `oxsh -c '…' x --init` writes `~/.oxshrc` (rf-0184) |
 | PR-N | Control-flow parser (statements inside lines, `;` after `done`/`fi`) | B12 |
 | PR-O | Non-UTF-8 argv and `unset`/`export` panics | I3 debt |
+| PR-P | #11 quick win: run a builtin that has a pipe or redirect as its external binary (`/bin/echo`, `/bin/pwd`, …) when one exists, instead of the D5 refusal | advocate, round 1; owner decision. Not done in PR-A |
+| PR-Q | `&` in the middle of a line (`a & b`): currently a literal argument, as on main | advocate, round 1 |
+| PR-F+ | An operator as a redirect target: `/bin/echo hi > > b.log` creates a file named `>` (as on main) | validator N3; fold into PR-F |
+| PR-R | Automated I2 import check (the `syntax` module must not import `shell`/`executor`) | validator N4 |
 
 ## 9. Answers to the refuter's questions (FINDINGS.md)
 
 | Q | Question | Answer (maintainer decision) | Implemented as | Cases |
 |---|---|---|---|---|
-| 1 | Who splits `; && \|\|`? | The lexer. Separators inside quotes, `$()`, backticks or `${}` never split. | §2 step 3; D6 | rf split group (rf-0115–0117 fixed) |
+| 1 | Who splits `; && \|\|`? | The lexer. Separators inside quotes, `$()`, backticks or `${}` never split. | §2 step 4; D6 | rf split group (rf-0115–0117 fixed) |
 | 2 | Unterminated `$(`, `${`, backtick, quote | Syntax error rc 2, nothing runs; no literal fallback. | D7 | rf I3-unterminated* groups, c0060/c0900/c0901 |
 | 3 | Glob of unquoted results | Keep main. Quoted results are never globbed. | D8 | rf-0264/0265 (K), fuzz round-trip |
 | 4 | Tilde/brace of results | Quoted: never (byte round-trip). Unquoted: keep main. | D8 | c0193/c0194 (K), fuzz round-trip |
 | 5 | Empty-argument forms | One table, each form pinned to main by case; the R4-B1 forms are keep-main guards. | D3 | rf-0200–0241 |
 | 6 | I4 scope | Ctrl-C aborts the whole line; `X=$(slow)` does not commit (intentional, I4). | D12 | rf-0271–0286 |
 | 7 | Lazy `${X:-$(cmd)}` | Lazy. | D9 | rf-0139 |
-| 8 | Control-flow bodies | In scope where they reach the same path (they do); the rest is debt. | §2 step 5 | rf ctl group; rf-0161/0170/0176/0177 debt |
+| 8 | Control-flow bodies | In scope where they reach the same path (they do); the rest is debt. | §2 step 6 | rf ctl group; rf-0161/0170/0176/0177 debt |
 | 9 | `$((` | Never a command. | D-AR | rf-0073–0076 |
 | 10 | Newlines, here-docs | Newline in `-c` keeps main. Here-docs out of scope, but a quoted body must never run substitutions. | §3 | rf-0151 (K), rf-0143/0145 |
-| 11 | `-c` argv / `--init` scanning | Separate high-priority PR (debt). | PR-M | rf-0184–0193 (debt) |
+| 11 | `-c` argv / `--init` scanning | Separate high-priority PR (debt). The corpus runner refuses to run `--setup`/`--init`/`--init-force` cases (rf-0184–0186 are skips). | PR-M | rf-0184–0193 (debt) |
 | 12 | Alias bodies and Ctrl-C | Ctrl-C aborts alias bodies. | D12 | rf-0274, `ctrl_c_in_a_substitution_commits_nothing` |
 
 ## 10. Corpus and tests
 
-- `tests/corpus/maintainer.jsonl` (1,039), `validator.jsonl` (155), `advocate.jsonl` (215), `refuter.jsonl` (298).
-  Schema and update procedure: `tests/corpus/README.md`.
+- `tests/corpus/maintainer.jsonl` (1,067), `validator.jsonl` (155), `advocate.jsonl` (215), `refuter.jsonl` (325),
+  1,762 cases; `tests/corpus/pty/refuter.jsonl` (13 PTY cases, run by `tests/interactive_signals.rs`). Schema and update
+  procedure: `tests/corpus/README.md`. Every reviewer repro is a case (B1: c2-0001–0015, rfa-0120/0121; B2:
+  c2-0020–0027, rfa-0122–0125; B3: c2-0030–0034, rf-0102, rfa-0126/0127).
 - Each case has a `class` (E, R, K, B-fix, B-err, B-debt), the `decision` that governs it, and an `expect` snapshot
   (rc, stdout, whether stderr is non-empty, every file in the work dir and HOME) plus the reviewer's own constraints.
   `expect_source` says where the expectation comes from: `main` (equal to main's recorded output), `reference` (equal to
   bash), `case` (the reviewer's constraints hold), or `spec: …`/`pinned: …` with the reason.
-- Skipped (counted, with reasons): interactive cases that need a PTY (covered by `tests/interactive_signals.rs` and the
-  reviewers' harnesses), one nondeterministic case (c0150), and three cases that hang or run until killed, as on main.
+- Skipped (62, counted, with reasons): 56 interactive cases that need a PTY (covered by `tests/interactive_signals.rs`
+  and the reviewers' harnesses), one nondeterministic case (c0150), two cases that hang or run until killed, as on
+  main, and three that pass `--setup`/`--init`/`--init-force` (rf-0184–0186, debt B17), which the runner refuses to
+  run (v2 said "three hang"; validator N2).
+- The runner runs each case in its own process group (SIGKILL on timeout and when the case ends) and, on Linux, under
+  resource limits (CPU, file size, address space, no core files).
+- `src/syntax/props.rs`: the refuter's lexer properties P1–P6 (no panic, bounded time, purity, P4 operators only from
+  unquoted top-level source by a reference scanner, determinism, maximal munch) and the inputs P4 failed on.
 - bash is never run in CI; reference outputs were recorded once.
 - `tests/refuter_fuzz.rs`: generative tests (knobs documented in the file); the non-UTF-8 test is ignored as debt.
 
@@ -340,7 +387,10 @@ unterminated constructs executing; quoted results glob/brace/tilde-expanded.
 Kept (each pinned in the corpus as B-debt or K):
 - **B17, high priority:** `-c` scans every argv word for flags (`--init` writes `~/.oxshrc`, rf-0184).
 - **PR-D, high priority:** `rm -v x.bak> b.log` deletes `b.log` (glued operator on a literal word, D1a; rf-0262).
-- B12: control flow beyond whole-line statements; keywords mid-line run as commands.
+- B12: control flow beyond whole-line statements; keywords mid-line run as commands (the `for`/`while`/`if` rule
+  applies only at the start of a line or segment, advocate).
+- B19: `$((cmd) )` is a syntax error (rc 2) where bash and main run the subshell (§3, rfa-0116).
+- B20: `!$` after a quoted argument is the raw last piece (§7, pty-06).
 - D8c: `*` matches dotfiles.
 - #12: a failing `&&`/`||` skips later `;` commands.
 - `$@`/`$#` are not positional parameters (rf-0192/0193).
