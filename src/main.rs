@@ -322,7 +322,7 @@ fn print_usage() {
     println!("  oxsh                    Start interactive shell");
     println!("  oxsh -c \"command\" [args...]  Execute a command and exit (args: $1, $2, ...)");
     println!("  oxsh --init             Generate default config (~/.oxshrc)");
-    println!("  oxsh --init-force       Overwrite existing config");
+    println!("  oxsh --init-force       Overwrite existing config (the old one is saved as <config>.bak.<UTC time> first)");
     println!("  oxsh --setup            First-time setup: config + /etc/shells (sudo; root-owned path only)");
     println!("  oxsh --version          Show version");
     println!("  oxsh --help             Show this help");

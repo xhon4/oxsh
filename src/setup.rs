@@ -386,7 +386,7 @@ fn sh_quote(s: &str) -> String {
 }
 
 /// Single-quote `s` for a POSIX shell, always (copy-paste commands).
-fn sh_quote_always(s: &str) -> String {
+pub(crate) fn sh_quote_always(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

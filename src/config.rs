@@ -173,10 +173,11 @@ impl ConfigOutcome {
 
 /// Generate the default config file at `~/.oxshrc` (Windows:
 /// `%APPDATA%\oxsh\config.toml`). Never writes into the current directory:
-/// with no known home directory it fails instead.
+/// with no known home directory it fails instead. Never writes a default that
+/// would hide a legacy config (see [`init_config_with_legacy`]).
 pub fn init_config(force: bool) -> ConfigOutcome {
     match default_config_destination() {
-        Some(path) => init_config_at(&path, force),
+        Some(path) => init_config_with_legacy(&path, legacy_config_path().as_deref(), force),
         None => {
             eprintln!("oxsh: cannot determine your home directory; no config was written");
             ConfigOutcome::Failed
@@ -184,11 +185,73 @@ pub fn init_config(force: bool) -> ConfigOutcome {
     }
 }
 
+/// The pre-`~/.oxshrc` location the loader still reads when `~/.oxshrc` is
+/// missing. `None` where `~/.oxshrc` is not the destination (Windows).
+fn legacy_config_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    dirs::config_dir().map(|d| d.join("oxsh").join("config.toml"))
+}
+
+/// [`init_config`] with an explicit legacy path (testable).
+///
+/// The loader prefers `~/.oxshrc` over the legacy file, so writing a default
+/// `~/.oxshrc` next to a working legacy config would silently stop it from
+/// loading. When `path` does not exist and `legacy` is a regular file:
+/// `--init` / `--setup` write nothing and succeed (a config is there and keeps
+/// loading), `--init-force` fails (the requested new file cannot be created
+/// without hiding the old one). Both say how to migrate.
+pub fn init_config_with_legacy(
+    path: &std::path::Path,
+    legacy: Option<&std::path::Path>,
+    force: bool,
+) -> ConfigOutcome {
+    let missing = matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if missing
+        && let Some(legacy) = legacy
+        && std::fs::metadata(legacy).is_ok_and(|m| m.is_file())
+    {
+        let migrate = migrate_command(legacy, path);
+        if force {
+            eprintln!(
+                "oxsh: not writing {}: it would hide your existing config {}, which oxsh still loads",
+                path.display(),
+                legacy.display()
+            );
+            eprintln!("To move to the new location first, copy it:");
+            eprintln!("  {migrate}");
+            eprintln!("then run oxsh --init-force again if you still want the default file.");
+            return ConfigOutcome::Failed;
+        }
+        println!("Config already exists (legacy location): {}", legacy.display());
+        println!("Not writing {}, which would hide it.", path.display());
+        println!("To switch to the new location, copy it (then remove the old file when you are happy):");
+        println!("  {migrate}");
+        return ConfigOutcome::AlreadyExists(legacy.to_path_buf());
+    }
+    init_config_at(path, force)
+}
+
+/// The `cp` command (for a POSIX shell) that copies the legacy config to the
+/// new location; both paths are quoted so it can be pasted as it is.
+pub fn migrate_command(legacy: &std::path::Path, path: &std::path::Path) -> String {
+    format!(
+        "cp {} {}",
+        crate::setup::sh_quote_always(&legacy.to_string_lossy()),
+        crate::setup::sh_quote_always(&path.to_string_lossy()),
+    )
+}
+
 /// [`init_config`] for an explicit path (the testable core).
 ///
 /// Without `force` the file is created with `O_EXCL`: an existing path is
 /// never opened for writing, and a dangling symlink is not written through to
-/// its (missing) target.
+/// its (missing) target. With `force` an existing config is first copied to
+/// `<path>.bak.<UTC timestamp>` (see [`backup_existing`]).
 pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
     use std::io::Write;
 
@@ -217,6 +280,21 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
         return ConfigOutcome::Failed;
     }
 
+    // `--init-force` replaces a config the user may have spent time on: keep a
+    // verified copy first, and write nothing if that is not possible.
+    if force && std::fs::metadata(path).is_ok() {
+        match backup_existing(path, &utc_stamp(now_secs())) {
+            Ok(backup) => println!("Backed up the previous config to: {}", backup.display()),
+            Err(e) => {
+                eprintln!(
+                    "oxsh: not overwriting {}: cannot back it up first ({e}); nothing was changed",
+                    path.display()
+                );
+                return ConfigOutcome::Failed;
+            }
+        }
+    }
+
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
     if force {
@@ -241,7 +319,7 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
             }
             // A regular file (checked above): the user's config, left alone.
             println!("Config already exists: {}", path.display());
-            println!("Use --init-force to overwrite.");
+            println!("Use --init-force to replace it (the current file is saved as a .bak copy first).");
             return ConfigOutcome::AlreadyExists(path.to_path_buf());
         }
         Err(e) => {
@@ -261,6 +339,94 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
             ConfigOutcome::Failed
         }
     }
+}
+
+/// Copy the current config to a fresh `<path>.bak.<stamp>` next to `path`
+/// (not next to a symlink's target) and return the backup's path.
+///
+/// The backup is created with `O_EXCL`, so nothing that already exists there
+/// (a file, a directory, a symlink, even a dangling one) is overwritten or
+/// followed; the next free suffix `.1` .. `.99` is used instead. Mode `0600`
+/// (a config can hold tokens). The copy is flushed and its length checked
+/// against the source; on any error the partial backup (a file this call
+/// created) is removed and the caller must not overwrite anything.
+pub fn backup_existing(path: &std::path::Path, stamp: &str) -> Result<PathBuf, String> {
+    use std::io::ErrorKind;
+
+    let mut src = std::fs::File::open(path).map_err(|e| format!("cannot read it: {e}"))?;
+    let src_len = src
+        .metadata()
+        .map_err(|e| format!("cannot read it: {e}"))?
+        .len();
+    let name = path
+        .file_name()
+        .ok_or_else(|| "the config path has no file name".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    let dir = path.parent().unwrap_or(std::path::Path::new(""));
+
+    for n in 0..100u32 {
+        let candidate = if n == 0 {
+            format!("{name}.bak.{stamp}")
+        } else {
+            format!("{name}.bak.{stamp}.{n}")
+        };
+        let target = dir.join(candidate);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut dst = match opts.open(&target) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create {}: {e}", target.display())),
+        };
+        let copied = std::io::copy(&mut src, &mut dst).and_then(|n| dst.sync_all().map(|()| n));
+        let verified = match copied {
+            Ok(n) if n == src_len => dst.metadata().map(|m| m.len() == n).unwrap_or(false),
+            _ => false,
+        };
+        if !verified {
+            let why = match copied {
+                Err(e) => e.to_string(),
+                Ok(n) => format!("copied {n} of {src_len} bytes"),
+            };
+            drop(dst);
+            let _ = std::fs::remove_file(&target); // a file this call just created
+            return Err(format!("writing {} failed: {why}", target.display()));
+        }
+        return Ok(target);
+    }
+    Err(format!(
+        "{name}.bak.{stamp} and its 99 numbered variants already exist in {}",
+        dir.display()
+    ))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `YYYYMMDDTHHMMSS` in UTC for a Unix time (civil-from-days, no dependency).
+pub fn utc_stamp(secs: u64) -> String {
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let (h, m, s) = (rem / 3600, rem % 3600 / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    format!("{y:04}{mo:02}{d:02}T{h:02}{m:02}{s:02}")
 }
 
 /// "a directory", "a FIFO", ... for the error message.
@@ -441,5 +607,380 @@ mod init_tests {
             ConfigOutcome::AlreadyExists(p.clone())
         );
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "# MANAGED\n");
+    }
+
+    // ── PR-I2: backup, legacy config, default content (spec S1–S4) ───────
+
+    fn baks(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".oxshrc.bak.")
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn blocks_dir_writes_for_this_process() -> bool {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = std::fs::write(d.path().join("probe"), "").is_err();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        blocked
+    }
+
+    #[test]
+    fn utc_stamp_known_values() {
+        assert_eq!(utc_stamp(0), "19700101T000000");
+        assert_eq!(utc_stamp(951_782_400), "20000229T000000"); // leap day
+        assert_eq!(utc_stamp(1_700_000_000), "20231114T221320");
+        assert_eq!(utc_stamp(4_102_444_799), "20991231T235959");
+    }
+
+    /// A6: `--init-force` keeps the old content in a timestamped, private copy.
+    #[test]
+    fn force_backs_up_the_old_config_first() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        std::fs::write(&p, "# MINE\naliases = 1\n").unwrap();
+        assert_eq!(init_config_at(&p, true), ConfigOutcome::Written(p.clone()));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), default_config_content());
+        let b = baks(d.path());
+        assert_eq!(b.len(), 1, "{b:?}");
+        let name = b[0].file_name().unwrap().to_string_lossy().into_owned();
+        let stamp = name.strip_prefix(".oxshrc.bak.").unwrap();
+        assert_eq!(stamp.len(), 15, "{name}");
+        assert_eq!(&stamp[8..9], "T");
+        assert!(stamp.bytes().enumerate().all(|(i, c)| i == 8 || c.is_ascii_digit()));
+        assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), "# MINE\naliases = 1\n");
+        let mode = std::fs::metadata(&b[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// A7: two backups in the same second never collide or overwrite.
+    #[test]
+    fn same_stamp_gets_the_next_free_suffix() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        std::fs::write(&p, "one").unwrap();
+        let a = backup_existing(&p, "20300101T000000").unwrap();
+        std::fs::write(&p, "two").unwrap();
+        let b = backup_existing(&p, "20300101T000000").unwrap();
+        assert_eq!(a.file_name().unwrap(), ".oxshrc.bak.20300101T000000");
+        assert_eq!(b.file_name().unwrap(), ".oxshrc.bak.20300101T000000.1");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "two");
+    }
+
+    /// A8: whatever sits on the backup name (file, directory, symlink, dangling
+    /// symlink) is skipped, never overwritten or written through.
+    #[test]
+    fn planted_backup_names_are_never_overwritten_or_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        std::fs::write(&p, "CONFIG").unwrap();
+        let stamp = "20300101T000000";
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "PRECIOUS").unwrap();
+        let missing = d.path().join("not-there");
+        std::fs::write(d.path().join(format!(".oxshrc.bak.{stamp}")), "OLD BACKUP").unwrap();
+        std::fs::create_dir(d.path().join(format!(".oxshrc.bak.{stamp}.1"))).unwrap();
+        std::os::unix::fs::symlink(&victim, d.path().join(format!(".oxshrc.bak.{stamp}.2"))).unwrap();
+        std::os::unix::fs::symlink(&missing, d.path().join(format!(".oxshrc.bak.{stamp}.3"))).unwrap();
+        let b = backup_existing(&p, stamp).unwrap();
+        assert_eq!(b.file_name().unwrap().to_string_lossy(), format!(".oxshrc.bak.{stamp}.4"));
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "CONFIG");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(format!(".oxshrc.bak.{stamp}"))).unwrap(),
+            "OLD BACKUP"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "PRECIOUS");
+        assert!(!missing.exists(), "a dangling link must not be created through");
+    }
+
+    /// A9: every candidate taken -> an error, and `--init-force` writes nothing.
+    #[test]
+    fn exhausted_backup_names_fail_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        std::fs::write(&p, "CONFIG").unwrap();
+        let stamp = "20300101T000000";
+        std::fs::write(d.path().join(format!(".oxshrc.bak.{stamp}")), "x").unwrap();
+        for n in 1..100 {
+            std::fs::write(d.path().join(format!(".oxshrc.bak.{stamp}.{n}")), "x").unwrap();
+        }
+        let e = backup_existing(&p, stamp).unwrap_err();
+        assert!(e.contains("already exist"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "CONFIG");
+        assert_eq!(baks(d.path()).len(), 100);
+    }
+
+    /// A10: the backup cannot be created -> the old config is not touched.
+    #[test]
+    fn force_fails_closed_when_the_backup_cannot_be_created() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        std::fs::write(&p, "CONFIG").unwrap();
+        if !blocks_dir_writes_for_this_process() {
+            // Running as root: directory permissions do not stop us, so make
+            // creation fail in a way that does not depend on them. A file
+            // named like the directory component makes `create_new` fail with
+            // a non-AlreadyExists error.
+            let bogus = d.path().join("config-file").join(".oxshrc");
+            std::fs::write(d.path().join("config-file"), "x").unwrap();
+            assert!(backup_existing(&bogus, "20300101T000000").is_err());
+            return;
+        }
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = init_config_at(&p, true);
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r, ConfigOutcome::Failed);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "CONFIG");
+        assert!(baks(d.path()).is_empty());
+    }
+
+    /// A11: an unreadable config cannot be backed up, so it is not replaced.
+    #[test]
+    fn force_fails_closed_on_an_unreadable_config() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        std::fs::write(&p, "CONFIG").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&p).is_ok() {
+            return; // root reads everything: nothing to observe here
+        }
+        assert_eq!(init_config_at(&p, true), ConfigOutcome::Failed);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "CONFIG");
+        assert!(baks(d.path()).is_empty());
+    }
+
+    /// A12: `--init-force` through a symlinked (dotfiles) config backs up the
+    /// content next to the link and rewrites the target; the link stays.
+    #[test]
+    fn force_through_a_symlink_backs_up_next_to_the_link() {
+        let d = tempfile::tempdir().unwrap();
+        let dots = d.path().join("dotfiles");
+        std::fs::create_dir(&dots).unwrap();
+        let real = dots.join("oxshrc");
+        std::fs::write(&real, "# MANAGED\n").unwrap();
+        let p = d.path().join(".oxshrc");
+        std::os::unix::fs::symlink(&real, &p).unwrap();
+        assert_eq!(init_config_at(&p, true), ConfigOutcome::Written(p.clone()));
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), default_config_content());
+        let b = baks(d.path());
+        assert_eq!(b.len(), 1);
+        assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), "# MANAGED\n");
+        assert!(std::fs::read_dir(&dots).unwrap().count() == 1);
+    }
+
+    /// A13/A15: a missing config needs no backup; an empty one gets an empty one.
+    #[test]
+    fn force_without_an_existing_config_makes_no_backup_and_empty_is_backed_up() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        assert_eq!(init_config_at(&p, true), ConfigOutcome::Written(p.clone()));
+        assert!(baks(d.path()).is_empty());
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(init_config_at(&p, true), ConfigOutcome::Written(p.clone()));
+        let b = baks(d.path());
+        assert_eq!(b.len(), 1);
+        assert_eq!(std::fs::metadata(&b[0]).unwrap().len(), 0);
+    }
+
+    /// `--init` (no force) never makes a backup (A16 at unit level).
+    #[test]
+    fn plain_init_never_makes_a_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".oxshrc");
+        std::fs::write(&p, "# MINE\n").unwrap();
+        assert_eq!(init_config_at(&p, false), ConfigOutcome::AlreadyExists(p.clone()));
+        assert!(baks(d.path()).is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "# MINE\n");
+    }
+
+    fn legacy_pair(d: &std::path::Path) -> (PathBuf, PathBuf) {
+        let legacy = d.join(".config").join("oxsh").join("config.toml");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "[aliases]\nx = \"echo legacy\"\n").unwrap();
+        (d.join(".oxshrc"), legacy)
+    }
+
+    /// A17: `--init` next to a working legacy config writes nothing, exit 0.
+    #[test]
+    fn init_does_not_orphan_the_legacy_config() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, legacy) = legacy_pair(d.path());
+        let r = init_config_with_legacy(&p, Some(&legacy), false);
+        assert_eq!(r, ConfigOutcome::AlreadyExists(legacy.clone()));
+        assert_eq!(r.exit_code(), 0);
+        assert!(!p.exists());
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap(),
+            "[aliases]\nx = \"echo legacy\"\n"
+        );
+    }
+
+    /// A18: `--init-force` refuses too (exit 1) and writes nothing.
+    #[test]
+    fn init_force_does_not_orphan_the_legacy_config() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, legacy) = legacy_pair(d.path());
+        let r = init_config_with_legacy(&p, Some(&legacy), true);
+        assert_eq!(r, ConfigOutcome::Failed);
+        assert_eq!(r.exit_code(), 1);
+        assert!(!p.exists());
+        assert!(baks(d.path()).is_empty());
+    }
+
+    /// A19/A20: when `~/.oxshrc` exists the legacy file is irrelevant; with no
+    /// legacy file, or a legacy path that is not a regular file, `--init`
+    /// writes the default as before.
+    #[test]
+    fn legacy_only_matters_when_it_is_a_regular_file_and_oxshrc_is_absent() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, legacy) = legacy_pair(d.path());
+        std::fs::write(&p, "# MINE\n").unwrap();
+        assert_eq!(
+            init_config_with_legacy(&p, Some(&legacy), false),
+            ConfigOutcome::AlreadyExists(p.clone())
+        );
+        // force with ~/.oxshrc present: normal backup + overwrite
+        assert_eq!(
+            init_config_with_legacy(&p, Some(&legacy), true),
+            ConfigOutcome::Written(p.clone())
+        );
+        assert_eq!(baks(d.path()).len(), 1);
+
+        let e = tempfile::tempdir().unwrap();
+        let p2 = e.path().join(".oxshrc");
+        let no_legacy = e.path().join("nope.toml");
+        assert_eq!(
+            init_config_with_legacy(&p2, Some(&no_legacy), false),
+            ConfigOutcome::Written(p2.clone())
+        );
+        let f = tempfile::tempdir().unwrap();
+        let p3 = f.path().join(".oxshrc");
+        let dir_legacy = f.path().join("legacydir");
+        std::fs::create_dir(&dir_legacy).unwrap();
+        assert_eq!(
+            init_config_with_legacy(&p3, Some(&dir_legacy), false),
+            ConfigOutcome::Written(p3.clone())
+        );
+        let g = tempfile::tempdir().unwrap();
+        let p4 = g.path().join(".oxshrc");
+        assert_eq!(
+            init_config_with_legacy(&p4, None, false),
+            ConfigOutcome::Written(p4.clone())
+        );
+    }
+
+    /// A22: a legacy file reached through a symlink still counts.
+    #[test]
+    fn a_symlinked_legacy_config_counts() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real.toml");
+        std::fs::write(&real, "x = 1\n").unwrap();
+        let legacy = d.path().join("legacy.toml");
+        std::os::unix::fs::symlink(&real, &legacy).unwrap();
+        let p = d.path().join(".oxshrc");
+        assert_eq!(
+            init_config_with_legacy(&p, Some(&legacy), false),
+            ConfigOutcome::AlreadyExists(legacy.clone())
+        );
+        assert!(!p.exists());
+    }
+
+    /// A23: the printed `cp` survives spaces and quotes in both paths, and
+    /// actually copies when a POSIX shell runs it.
+    #[test]
+    fn the_migration_command_is_quoted_and_works() {
+        let d = tempfile::tempdir().unwrap();
+        let legacy = d.path().join("it's a dir").join("config.toml");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "x = 1\n").unwrap();
+        let dest = d.path().join("new dir; touch pwned").join(".oxshrc");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let cmd = migrate_command(&legacy, &dest);
+        let st = std::process::Command::new("sh").arg("-c").arg(&cmd).status().unwrap();
+        assert!(st.success(), "{cmd}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "x = 1\n");
+        assert!(!d.path().join("pwned").exists() && !d.path().join("new dir").join("pwned").exists());
+        assert!(!dest.parent().unwrap().join("pwned").exists());
+    }
+
+    // ── default content (spec S1) ─────────────────────────────────────
+
+    /// The aliases and variables a default config *activates* (comments do not).
+    fn active(content: &str) -> Config {
+        toml::from_str(content).expect("the shipped default parses")
+    }
+
+    /// A2/A4: nothing in the default replaces a standard tool, runs a tool that
+    /// may not exist, or forces an editor.
+    #[test]
+    fn the_default_config_is_conservative() {
+        for (name, content) in [
+            ("linux", include_str!("defaults/config_linux.toml")),
+            ("windows", include_str!("defaults/config_windows.toml")),
+        ] {
+            let c = active(content);
+            assert!(c.env.is_empty(), "{name}: no environment is forced: {:?}", c.env);
+            assert!(!c.aliases.contains_key("cat"), "{name}");
+            assert!(!c.aliases.contains_key("jq"), "{name}");
+            for (k, v) in &c.aliases {
+                for tool in ["eza", "bat", "from-json", "nvim", "fastfetch"] {
+                    assert!(!v.contains(tool), "{name}: alias {k} = {v}");
+                }
+            }
+            assert!(c.on_startup.is_empty(), "{name}");
+        }
+        let linux = active(include_str!("defaults/config_linux.toml"));
+        assert!(!linux.aliases.contains_key("ls"), "ls stays the system ls");
+        let keys: std::collections::BTreeSet<_> = linux.aliases.keys().cloned().collect();
+        let want: std::collections::BTreeSet<_> =
+            ["..", "...", "ll", "la", "grep"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(keys, want);
+        assert_eq!(linux.aliases["ll"], "ls -l");
+        assert_eq!(linux.aliases["la"], "ls -la");
+        // the same tools are offered as comments, not dropped
+        let raw = include_str!("defaults/config_linux.toml");
+        for example in ["# ls = \"eza", "# cat = \"bat", "# jq = \"from-json\"", "# EDITOR = \"nvim\""] {
+            assert!(raw.contains(example), "missing example {example}");
+        }
+    }
+
+    /// The copy of the default kept at the repository root cannot drift.
+    #[test]
+    fn the_root_default_file_matches_the_shipped_linux_default() {
+        assert_eq!(
+            include_str!("../config.default.toml"),
+            include_str!("defaults/config_linux.toml")
+        );
+    }
+
+    /// A24: the default printed in the README is the shipped default.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_readme_shows_the_shipped_default() {
+        let readme = include_str!("../README.md");
+        let start = readme
+            .find("<!-- default-config:start -->")
+            .expect("README marks the start of the default config");
+        let rest = &readme[start..];
+        let open = rest.find("```toml\n").expect("a toml block follows the marker") + "```toml\n".len();
+        let close = rest[open..].find("\n```").expect("the block is closed") + open;
+        let end = rest.find("<!-- default-config:end -->").expect("README marks the end");
+        assert!(close < end);
+        assert_eq!(
+            format!("{}\n", &rest[open..close]),
+            include_str!("defaults/config_linux.toml")
+        );
     }
 }

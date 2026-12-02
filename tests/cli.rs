@@ -1024,3 +1024,263 @@ fn setup_refuses_a_dynamic_loader_as_the_running_program() {
     );
     assert!(!so.contains("chsh -s") && !se.contains("chsh -s"));
 }
+
+// ───────────────────── PR-I2: first-run defaults and config safety ─────────────────────
+//
+// Like the probes above, but with a PATH that holds only the standard tools a
+// stock machine has (`ls`, `cat`, `grep`, symlinked from where the host keeps
+// them) and never `eza`, `bat`, `nvim` or the real `sudo`.
+
+#[cfg(unix)]
+struct StockPc {
+    home: tempfile::TempDir,
+    work: tempfile::TempDir,
+    bin: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl StockPc {
+    fn new() -> StockPc {
+        let pc = StockPc {
+            home: tempfile::tempdir().unwrap(),
+            work: tempfile::tempdir().unwrap(),
+            bin: tempfile::tempdir().unwrap(),
+        };
+        for tool in ["ls", "cat", "grep"] {
+            let found = ["/bin", "/usr/bin"]
+                .iter()
+                .map(|d| std::path::Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("the host has no {tool}"));
+            std::os::unix::fs::symlink(found, pc.bin.path().join(tool)).unwrap();
+        }
+        std::fs::write(pc.work.path().join("a.txt"), "hello\n").unwrap();
+        std::fs::write(pc.work.path().join("b.txt"), "").unwrap();
+        pc
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        oxsh()
+            .current_dir(self.work.path())
+            .env_clear()
+            .env("PATH", self.bin.path())
+            .env("HOME", self.home.path())
+            .env("TERM", "dumb")
+            .args(args)
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .unwrap()
+    }
+}
+
+#[cfg(unix)]
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// A1: the issue that started this PR: a fresh `--init` made `ls` and `cat`
+/// fail on a machine without eza/bat. Now the standard commands just work.
+#[cfg(unix)]
+#[test]
+fn a_fresh_init_leaves_ls_ll_la_cat_and_grep_working_without_eza_or_bat() {
+    let pc = StockPc::new();
+    let init = pc.run(&["--init"]);
+    assert_eq!(init.status.code(), Some(0), "{}", text(&init.stderr));
+    assert!(pc.home.path().join(".oxshrc").is_file());
+    for (script, expect) in [
+        ("ls", "a.txt\nb.txt\n"),
+        ("cat a.txt", "hello\n"),
+        ("grep hello a.txt", "hello\n"),
+    ] {
+        let o = pc.run(&["-c", script]);
+        assert_eq!(text(&o.stdout), expect, "{script}: {}", text(&o.stderr));
+        assert_eq!(o.status.code(), Some(0), "{script}: {}", text(&o.stderr));
+        assert_eq!(text(&o.stderr), "", "{script}");
+    }
+    for script in ["ll", "la"] {
+        let o = pc.run(&["-c", script]);
+        let (so, se) = (text(&o.stdout), text(&o.stderr));
+        assert_eq!(o.status.code(), Some(0), "{script}: {se}");
+        assert!(so.contains("a.txt") && so.contains("b.txt"), "{script}: {so}");
+        assert!(so.contains("-rw"), "{script} is a long listing: {so}");
+        assert!(!se.contains("eza") && !se.contains("bat"), "{script}: {se}");
+    }
+    let la = text(&pc.run(&["-c", "la"]).stdout);
+    assert!(la.lines().any(|l| l.ends_with(" .")), "la shows dotfiles: {la}");
+}
+
+/// A3: the default does not shadow a real `jq`.
+#[cfg(unix)]
+#[test]
+fn a_fresh_init_does_not_shadow_jq() {
+    use std::os::unix::fs::PermissionsExt;
+    let pc = StockPc::new();
+    let jq = pc.bin.path().join("jq");
+    std::fs::write(&jq, "#!/bin/sh\necho REAL-JQ\n").unwrap();
+    std::fs::set_permissions(&jq, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(pc.run(&["--init"]).status.code(), Some(0));
+    let o = pc.run(&["-c", "jq ."]);
+    assert_eq!(text(&o.stdout), "REAL-JQ\n", "{}", text(&o.stderr));
+}
+
+/// A5/A16: an existing `~/.oxshrc` is left byte-for-byte alone (content, mode,
+/// mtime) by `--init` and `--setup`, and neither flag makes a backup.
+#[cfg(unix)]
+#[test]
+fn an_existing_oxshrc_is_untouched_and_never_backed_up_by_init_or_setup() {
+    use std::os::unix::fs::PermissionsExt;
+    let mine = "# my own config\n[aliases]\nls = \"eza -l\"\n";
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    for flag in ["--init", "--setup"] {
+        if flag == "--setup" && running_as_root() {
+            continue; // refused before the config step as root
+        }
+        let p = probe_prepared(&[flag], &[], &|h| {
+            let f = h.join(".oxshrc");
+            std::fs::write(&f, mine).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::File::options().write(false).read(true).open(&f).unwrap();
+            // set_modified needs a writable handle on some platforms: use a
+            // temporary writable mode, then restore it.
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let w = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+            w.set_modified(when).unwrap();
+            drop(w);
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        });
+        let f = p.home.path().join(".oxshrc");
+        let meta = std::fs::metadata(&f).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), mine, "{flag}");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o444, "{flag}");
+        assert_eq!(meta.modified().unwrap(), when, "{flag}");
+        let names: Vec<_> = std::fs::read_dir(p.home.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![".oxshrc".to_string()], "{flag}: no backups, no extra files");
+        if flag == "--init" {
+            assert_eq!(p.rc(), 0, "{}", p.stderr());
+            assert!(p.stdout().contains("Config already exists"), "{}", p.stdout());
+            assert!(!p.stdout().contains("Backed up"), "{}", p.stdout());
+        }
+    }
+}
+
+/// A6: `--init-force` keeps the old config as a private, timestamped copy and
+/// says where.
+#[cfg(unix)]
+#[test]
+fn init_force_saves_the_old_config_and_says_where() {
+    use std::os::unix::fs::PermissionsExt;
+    let mine = "# precious\n";
+    let p = probe_prepared(&["--init-force"], &[], &|h| {
+        std::fs::write(h.join(".oxshrc"), mine).unwrap()
+    });
+    assert_eq!(p.rc(), 0, "{}", p.stderr());
+    let out = p.stdout();
+    let line = out
+        .lines()
+        .find_map(|l| l.strip_prefix("Backed up the previous config to: "))
+        .unwrap_or_else(|| panic!("no backup line in: {out}"));
+    let backup = std::path::PathBuf::from(line);
+    assert_eq!(backup.parent().unwrap(), p.home.path());
+    let name = backup.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with(".oxshrc.bak.") && name.len() == ".oxshrc.bak.".len() + 15, "{name}");
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), mine);
+    assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+    let new = std::fs::read_to_string(p.home.path().join(".oxshrc")).unwrap();
+    assert!(new.contains("[aliases]") && !new.contains("precious"));
+    assert!(out.contains("Config written to:"), "{out}");
+}
+
+/// A10: when the backup cannot be made, `--init-force` changes nothing, even
+/// though the config file itself would still be writable.
+#[cfg(unix)]
+#[test]
+fn init_force_changes_nothing_when_the_backup_cannot_be_made() {
+    use std::os::unix::fs::PermissionsExt;
+    if !read_only_directories_block_writes() {
+        eprintln!("SKIPPED: this process ignores directory permissions (root); covered by unit tests");
+        return;
+    }
+    let p = probe_prepared(&["--init-force"], &[], &|h| {
+        std::fs::write(h.join(".oxshrc"), "# keep me\n").unwrap();
+        std::fs::set_permissions(h, std::fs::Permissions::from_mode(0o555)).unwrap();
+    });
+    std::fs::set_permissions(p.home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(p.rc(), 1, "{}", p.stdout());
+    assert!(p.stderr().contains("cannot back it up"), "{}", p.stderr());
+    assert_eq!(std::fs::read_to_string(p.home.path().join(".oxshrc")).unwrap(), "# keep me\n");
+    assert!(!p.stdout().contains("Config written"), "{}", p.stdout());
+}
+
+/// A17/A18: a working legacy config is not hidden by a new `~/.oxshrc`.
+#[cfg(unix)]
+#[test]
+fn init_and_init_force_do_not_orphan_the_legacy_config() {
+    let legacy_text = "[aliases]\nlegacyhello = \"echo from-legacy\"\n";
+    let prepare = |h: &std::path::Path| {
+        let d = h.join(".config").join("oxsh");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.toml"), legacy_text).unwrap();
+    };
+    for flag in ["--init", "--init-force"] {
+        let p = probe_prepared(&[flag], &[], &prepare);
+        let legacy = p.home.path().join(".config/oxsh/config.toml");
+        assert!(!p.home.path().join(".oxshrc").exists(), "{flag}: ~/.oxshrc must not be created");
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_text, "{flag}");
+        let (out, err) = (p.stdout(), p.stderr());
+        if flag == "--init" {
+            assert_eq!(p.rc(), 0, "{err}");
+            assert!(out.contains("legacy"), "{out}");
+            assert!(out.contains(&format!("cp '{}' '{}'", legacy.display(), p.home.path().join(".oxshrc").display())), "{out}");
+        } else {
+            assert_eq!(p.rc(), 1, "{out}");
+            assert!(err.contains("would hide your existing config"), "{err}");
+            assert!(err.contains("cp '"), "{err}");
+        }
+        assert!(!out.contains("Config written"), "{flag}: {out}");
+    }
+    // and the legacy config is still the one in use afterwards
+    let pc = StockPc::new();
+    prepare(pc.home.path());
+    assert_eq!(pc.run(&["--init"]).status.code(), Some(0));
+    let o = pc.run(&["-c", "legacyhello"]);
+    assert_eq!(text(&o.stdout), "from-legacy\n", "{}", text(&o.stderr));
+}
+
+/// A19/A21: the legacy location is the one the loader reads (`XDG_CONFIG_HOME`
+/// moves it); a legacy file that is not at that location does not block `--init`.
+#[cfg(unix)]
+#[test]
+fn the_legacy_guard_follows_xdg_config_home() {
+    // legacy config at the XDG location: guarded
+    let xdg = tempfile::tempdir().unwrap();
+    let p = probe_prepared(&["--init"], &[("XDG_CONFIG_HOME", xdg.path().as_os_str())], &|_| {
+        let d = xdg.path().join("oxsh");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.toml"), "x = 1\n").unwrap();
+    });
+    assert_eq!(p.rc(), 0, "{}", p.stderr());
+    assert!(!p.home.path().join(".oxshrc").exists());
+    // legacy file under ~/.config, but XDG points elsewhere: the loader would
+    // not read it, so writing ~/.oxshrc hides nothing
+    let elsewhere = tempfile::tempdir().unwrap();
+    let p = probe_prepared(&["--init"], &[("XDG_CONFIG_HOME", elsewhere.path().as_os_str())], &|h| {
+        let d = h.join(".config").join("oxsh");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.toml"), "x = 1\n").unwrap();
+    });
+    assert_eq!(p.rc(), 0, "{}", p.stderr());
+    assert!(p.home.path().join(".oxshrc").is_file());
+}
+
+/// `--help` tells the user about the backup before they run `--init-force`.
+#[cfg(unix)]
+#[test]
+fn help_mentions_the_backup_of_init_force() {
+    let o = oxsh().arg("--help").output().unwrap();
+    let so = text(&o.stdout);
+    let line = so.lines().find(|l| l.contains("--init-force")).expect("help lists --init-force");
+    assert!(line.contains(".bak"), "{line}");
+}
