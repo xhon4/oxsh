@@ -140,16 +140,78 @@ fn has_pipe_or_redirect(items: &[Item]) -> bool {
     })
 }
 
+/// The lines a control-flow statement runs, in the order `run_control_flow`
+/// tries the parsers: a `for` body; a `while` condition and body; an `if`
+/// condition, then-body and else-body. `None` if `src` is not a statement
+/// that `run_control_flow` would run.
+fn control_flow_lines(src: &str) -> Option<Vec<String>> {
+    if let Some(f) = scripting::parse_for_loop(src) {
+        return Some(vec![f.body]);
+    }
+    if let Some(w) = scripting::parse_while_loop(src) {
+        return Some(vec![w.condition, w.body]);
+    }
+    if let Some(i) = scripting::parse_if(src) {
+        let mut v = vec![i.condition, i.then_body];
+        v.extend(i.else_body);
+        return Some(v);
+    }
+    None
+}
+
+/// Nesting bound for the static D5 walk. Deeper statements are still
+/// covered at run time (a refusal aborts every enclosing statement).
+const D5_MAX_DEPTH: usize = 64;
+
+/// D5 over one line as `run_line` would run it: a whole control-flow
+/// statement (condition, bodies, nested statements) or a chain.
+fn d5_in_line(src: &str, aliases: &HashMap<String, String>, depth: usize) -> Option<String> {
+    if depth > D5_MAX_DEPTH {
+        return None;
+    }
+    if is_control_flow_start(src) {
+        // An unparsable statement is a syntax error and runs nothing.
+        return control_flow_lines(src)?
+            .iter()
+            .find_map(|l| d5_in_line(l, aliases, depth + 1));
+    }
+    // A lex error is reported when that line runs, and nothing on it runs.
+    let tokens = syntax::lex(src).ok()?;
+    d5_violation(&tokens, src, aliases, depth)
+}
+
 /// D5, checked before anything on the line runs: the first chain segment
 /// whose literal command word (after one env-prefix assignment and alias
 /// resolution with the aliases defined now) is a builtin, and that has a
-/// pipe or redirect operator. Returns the builtin's name.
-fn d5_violation(tokens: &[Token], aliases: &HashMap<String, String>) -> Option<String> {
+/// pipe or redirect operator. Control-flow statements are checked whole:
+/// their condition and bodies (round-2 R2-B1). Returns the builtin's name.
+fn d5_violation(
+    tokens: &[Token],
+    src: &str,
+    aliases: &HashMap<String, String>,
+    depth: usize,
+) -> Option<String> {
+    let chars: Vec<char> = src.chars().collect();
     for (seg, _) in sparse::split_chain(tokens.to_vec()) {
         if let Some(Token::Word(w)) = seg.first()
             && matches!(w.literal_text().as_deref(), Some("for" | "while" | "if"))
         {
-            continue;
+            let a = seg.first().map_or(0, |t| t.span().0);
+            let b = seg.last().map_or(0, |t| t.span().1);
+            let raw: String = chars
+                .get(a..b)
+                .map(|c| c.iter().collect())
+                .unwrap_or_default();
+            if let Some(lines) = control_flow_lines(&raw) {
+                if let Some(name) = lines
+                    .iter()
+                    .find_map(|l| d5_in_line(l, aliases, depth + 1))
+                {
+                    return Some(name);
+                }
+                continue;
+            }
+            // Not a statement here: it runs as an ordinary command.
         }
         let mut items: Vec<Item> = seg
             .into_iter()
@@ -424,6 +486,12 @@ pub struct Shell {
     known_commands: Vec<String>,
     /// Cached value of OXSH_MAX_ITERATIONS (P8: avoid env::var on every while-loop tick)
     max_iterations: usize,
+    /// A refusal (D5, D-BR) stopped the current top-level line: every
+    /// enclosing control-flow statement and the rest of the line end (rc 1).
+    /// Reset when a new top-level line starts.
+    stopped: bool,
+    /// How many `execute_line_inner` calls are active (control-flow bodies).
+    inner_depth: usize,
 }
 
 impl Shell {
@@ -456,6 +524,8 @@ impl Shell {
             last_command: String::new(),
             known_commands: Vec::new(),
             max_iterations,
+            stopped: false,
+            inner_depth: 0,
         }
     }
 
@@ -598,6 +668,7 @@ impl Shell {
         }
 
         let start = Instant::now();
+        self.stopped = false;
         let exit = self.run_line(input);
         if exit {
             let _ = self.line_editor.sync_history();
@@ -614,6 +685,11 @@ impl Shell {
         // Control-flow statements use ';' as syntax (`; do`/`; then`/`; done`);
         // a line that starts with one keeps main's string parsers (debt).
         if is_control_flow_start(input) {
+            // D5 (R2-B1): the whole statement is checked before any of it runs.
+            if let Some(name) = d5_in_line(input, &self.aliases, 0) {
+                self.refuse_d5(&name);
+                return false;
+            }
             self.shell_vars.set("?", &self.last_exit_code.to_string());
             if let Some(exit) = self.run_control_flow(input) {
                 return exit;
@@ -639,11 +715,8 @@ impl Shell {
         // D5 fails closed for the whole line, like a syntax error: a refused
         // builtin must not let later commands run in the wrong state (`cd sub
         // > /dev/null; rm …`).
-        if let Some(name) = d5_violation(&tokens, &self.aliases) {
-            eprintln!(
-                "oxsh: {name}: redirections and pipes are not supported for builtins yet (#11); nothing on the line was run"
-            );
-            self.last_exit_code = 1;
+        if let Some(name) = d5_violation(&tokens, input, &self.aliases, 0) {
+            self.refuse_d5(&name);
             return false;
         }
         let chars: Vec<char> = input.chars().collect();
@@ -673,6 +746,9 @@ impl Shell {
                     if exit {
                         return true;
                     }
+                    if self.stopped {
+                        break;
+                    }
                     if should_skip(op, self.last_exit_code) {
                         break;
                     }
@@ -695,7 +771,10 @@ impl Shell {
                     self.last_exit_code = 130;
                     break;
                 }
-                Flow::Stop => break,
+                Flow::Stop => {
+                    self.stopped = true;
+                    break;
+                }
                 Flow::Next => {}
             }
             if should_skip(op, self.last_exit_code) {
@@ -714,6 +793,9 @@ impl Shell {
                 self.last_exit_code = self.execute_line_inner(&for_loop.body);
                 if builtins::is_exit_signal(self.last_exit_code) {
                     return Some(true);
+                }
+                if self.stopped {
+                    return Some(self.abort_statement());
                 }
                 if executor::was_interrupted() {
                     self.last_exit_code = 130;
@@ -737,6 +819,10 @@ impl Shell {
                 if builtins::is_exit_signal(cond_code) {
                     return Some(true);
                 }
+                // A refusal never feeds a condition (R2-B1).
+                if self.stopped {
+                    return Some(self.abort_statement());
+                }
                 if executor::was_interrupted() {
                     self.last_exit_code = 130;
                     break;
@@ -747,6 +833,9 @@ impl Shell {
                 self.last_exit_code = self.execute_line_inner(&while_loop.body);
                 if builtins::is_exit_signal(self.last_exit_code) {
                     return Some(true);
+                }
+                if self.stopped {
+                    return Some(self.abort_statement());
                 }
                 if executor::was_interrupted() {
                     self.last_exit_code = 130;
@@ -769,6 +858,10 @@ impl Shell {
             if builtins::is_exit_signal(cond_code) {
                 return Some(true);
             }
+            // A refusal never feeds a condition (R2-B1).
+            if self.stopped {
+                return Some(self.abort_statement());
+            }
             if executor::was_interrupted() {
                 self.last_exit_code = 130;
                 return Some(false);
@@ -777,6 +870,9 @@ impl Shell {
                 self.last_exit_code = self.execute_line_inner(&if_block.then_body);
             } else if let Some(ref else_body) = if_block.else_body {
                 self.last_exit_code = self.execute_line_inner(else_body);
+            }
+            if self.stopped {
+                return Some(self.abort_statement());
             }
             return Some(builtins::is_exit_signal(self.last_exit_code));
         }
@@ -1094,10 +1190,35 @@ impl Shell {
     /// the inner codes).
     fn execute_line_inner(&mut self, input: &str) -> i32 {
         let saved = self.last_exit_code;
+        self.inner_depth += 1;
         self.run_line(input);
+        self.inner_depth -= 1;
         let code = self.last_exit_code;
         self.last_exit_code = saved;
         code
+    }
+
+    /// Report a D5 refusal found before a line ran, and stop every enclosing
+    /// statement and the rest of the top-level line (rc 1).
+    fn refuse_d5(&mut self, name: &str) {
+        let what = if self.inner_depth == 0 {
+            "nothing on the line was run"
+        } else {
+            "the rest of the line was not run"
+        };
+        eprintln!(
+            "oxsh: {name}: redirections and pipes are not supported for builtins yet (#11); {what}"
+        );
+        self.last_exit_code = 1;
+        self.stopped = true;
+    }
+
+    /// A refusal (D5, D-BR) inside a control-flow statement: the statement
+    /// ends with rc 1 and the stop propagates to the rest of the line. The
+    /// refused line's code never feeds a condition (R2-B1).
+    fn abort_statement(&mut self) -> bool {
+        self.last_exit_code = 1;
+        false
     }
 }
 

@@ -201,6 +201,64 @@ fn builtin_refusal_by_expansion_stops_the_line() {
     assert!(!dir.path().join("AFTER").exists());
 }
 
+/// R2-B1 (review round 2): a control-flow statement is checked whole before
+/// any of it runs. A refused condition is never taken as false, so `else`
+/// does not run; a refused loop body ends the loop instead of spinning.
+#[test]
+fn builtin_refusal_rejects_the_whole_statement() {
+    for script in [
+        "if cd sub > /dev/null; then /bin/pwd; else /bin/rm -f a.txt; fi",
+        "if cd sub 2> /dev/null; then /bin/pwd; else /bin/rm -f a.txt; fi",
+        "if true > /dev/null; then /bin/echo THEN; else /bin/rm -f a.txt; fi",
+        "if /bin/false; then /bin/true; else cd sub > /dev/null; /bin/rm -f a.txt; fi",
+        "while cd sub > /dev/null; do /bin/rm -f a.txt; break; done",
+        "while true; do exit 0 > /dev/null; done",
+        "for i in 1 2; do /bin/rm -f a.txt; export K=1 2>&1; done",
+        "if true; then if cd sub > /dev/null; then /bin/true; fi; fi",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "DATA\n").unwrap();
+        oxsh()
+            .current_dir(dir.path())
+            .args(["-c", script])
+            .timeout(std::time::Duration::from_secs(20))
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains("nothing on the line was run"));
+        assert!(dir.path().join("a.txt").exists(), "{script}");
+    }
+}
+
+/// R2-B1: a builtin produced by expansion inside a statement aborts the
+/// whole statement with rc 1; its code never feeds a condition.
+#[test]
+fn builtin_refusal_by_expansion_aborts_the_statement() {
+    for script in [
+        "if $(echo cd) sub > /dev/null; then /bin/true; else /bin/touch ELSE; fi",
+        "while $(echo true) > /dev/null; do /bin/touch ELSE; done",
+        "while true; do $(echo exit) 0 > /dev/null; done",
+        "for i in 1 2; do $(echo cd) sub 2> /dev/null; /bin/touch ELSE; done",
+        "if /bin/true; then $(echo cd) sub > /dev/null; /bin/touch ELSE; fi",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        oxsh()
+            .current_dir(dir.path())
+            .args(["-c", script])
+            .timeout(std::time::Duration::from_secs(20))
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(
+                predicate::str::contains("the rest of the line was not run")
+                    .and(predicate::str::contains("while loop exceeded").not()),
+            );
+        assert!(!dir.path().join("ELSE").exists(), "{script}");
+    }
+}
+
 /// B3: past the brace limit the command fails loudly and runs nothing.
 #[test]
 fn brace_limit_is_an_explicit_error() {
