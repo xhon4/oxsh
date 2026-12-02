@@ -256,6 +256,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>, SyntaxError> {
         i: 0,
         depth: 0,
         last_nl,
+        dropped_tail: false,
     };
     lx.line()
 }
@@ -266,6 +267,8 @@ struct Lexer<'a> {
     depth: usize,
     /// Index of the last newline in the line, if any.
     last_nl: Option<usize>,
+    /// A lone trailing backslash was dropped (it is not part of any token).
+    dropped_tail: bool,
 }
 
 fn is_op_char(c: char) -> bool {
@@ -320,7 +323,8 @@ impl Lexer<'_> {
         };
         loop {
             let Some(ch) = self.peek() else {
-                finish(&mut piece, self.i, &mut out);
+                let end = self.i - usize::from(self.dropped_tail);
+                finish(&mut piece, end, &mut out);
                 break;
             };
             match ch {
@@ -391,6 +395,8 @@ impl Lexer<'_> {
                 // A trailing lone backslash is dropped, as on main.
                 if let Some(n) = self.peek_at(1) {
                     piece.push_char(n, Quoting::Escaped);
+                } else {
+                    self.dropped_tail = true;
                 }
                 self.i += 2.min(self.c.len() - self.i);
             }
@@ -503,32 +509,100 @@ impl Lexer<'_> {
         Ok(())
     }
 
-    /// `${name}` / `${name:-word}`; at the `$`.
+    /// `${name}` / `${name:-word}` / `${name<op>word}`; at the `$`.
+    ///
+    /// The end of every form is found by lexing the operand with the normal
+    /// rules (quotes, escapes, nested `${}`, `$()`, backticks), so a `}` or a
+    /// separator inside them never ends the expansion (D6, D9). Only `:-` is
+    /// evaluated; other operators keep main's result (the braced text is looked
+    /// up as one name), and their operand is never run.
     fn brace_param(&mut self, piece: &mut Piece, q: Quoting) -> Result<(), SyntaxError> {
         let start = self.i;
         let name_start = self.i + 2;
         let mut j = name_start;
-        loop {
-            match self.c.get(j) {
-                None => return err("unterminated ${"),
-                Some('}') => {
-                    piece.segs.push(Segment::Param {
-                        name: self.slice(name_start, j),
-                        braced: true,
-                        op: ParamOp::Plain,
-                        operand: None,
-                        q,
-                        raw: self.slice(start, j + 1),
-                    });
-                    self.i = j + 1;
-                    return Ok(());
+        // `${#name}` / `${!name}`, but `${#}` and `${!}` are special parameters.
+        if matches!(self.c.get(j), Some('#' | '!')) && self.c.get(j + 1).is_some_and(|c| *c != '}')
+        {
+            j += 1;
+        }
+        match self.c.get(j) {
+            Some(&c) if is_name_start(c) => {
+                while self
+                    .c
+                    .get(j)
+                    .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+                {
+                    j += 1;
                 }
-                Some(':') if self.c.get(j + 1) == Some(&'-') => break,
-                Some(_) => j += 1,
+            }
+            Some(c) if c.is_ascii_digit() => {
+                while self.c.get(j).is_some_and(char::is_ascii_digit) {
+                    j += 1;
+                }
+            }
+            // `$` followed by `(`, `{` or `$` starts a nested substitution
+            // or `$$`, not the special parameter `$` (`${$(echo })}` must stay
+            // one unit).
+            Some('$') if matches!(self.c.get(j + 1), Some('(' | '{' | '$')) => {}
+            Some('?' | '$' | '!' | '#' | '@' | '*' | '-') => j += 1,
+            _ => {}
+        }
+        match self.c.get(j) {
+            None => err("unterminated ${"),
+            Some('}') => {
+                piece.segs.push(Segment::Param {
+                    name: self.slice(name_start, j),
+                    braced: true,
+                    op: ParamOp::Plain,
+                    operand: None,
+                    q,
+                    raw: self.slice(start, j + 1),
+                });
+                self.i = j + 1;
+                Ok(())
+            }
+            Some(':') if self.c.get(j + 1) == Some(&'-') => {
+                let name = self.slice(name_start, j);
+                self.i = j + 2;
+                let (segs, op_start, end) = self.brace_operand(q)?;
+                piece.segs.push(Segment::Param {
+                    name,
+                    braced: true,
+                    op: ParamOp::UseDefault,
+                    operand: Some(Word {
+                        segs,
+                        span: (op_start, end),
+                        cut: false,
+                    }),
+                    q,
+                    raw: self.slice(start, end + 1),
+                });
+                self.i = end + 1;
+                Ok(())
+            }
+            Some(_) => {
+                // Any other operator (or a malformed name): find the end with
+                // the operand rules, keep main's lookup of the whole text.
+                self.i = j;
+                let (_, _, end) = self.brace_operand(q)?;
+                piece.segs.push(Segment::Param {
+                    name: self.slice(name_start, end),
+                    braced: true,
+                    op: ParamOp::Plain,
+                    operand: None,
+                    q,
+                    raw: self.slice(start, end + 1),
+                });
+                self.i = end + 1;
+                Ok(())
             }
         }
-        let name = self.slice(name_start, j);
-        self.i = j + 2;
+    }
+
+    /// Lex a `${...}` operand from `self.i` up to the closing `}` with the
+    /// normal rules in quote context `q`. Returns the segments, the operand
+    /// start and the index of the closing `}` (`self.i` is left there).
+    fn brace_operand(&mut self, q: Quoting) -> Result<(Vec<Segment>, usize, usize), SyntaxError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return err("${...} nested too deeply");
@@ -575,21 +649,7 @@ impl Lexer<'_> {
             }
         }
         self.depth -= 1;
-        let end = self.i; // at '}'
-        piece.segs.push(Segment::Param {
-            name,
-            braced: true,
-            op: ParamOp::UseDefault,
-            operand: Some(Word {
-                segs: operand.segs,
-                span: (op_start, end),
-                cut: false,
-            }),
-            q,
-            raw: self.slice(start, end + 1),
-        });
-        self.i = end + 1;
-        Ok(())
+        Ok((operand.segs, op_start, self.i))
     }
 
     /// Backquoted command substitution; at the opening backquote.
@@ -720,24 +780,20 @@ impl Lexer<'_> {
     }
 
     /// Index of the first `)` of the `))` closing a `$((` whose body starts at `from`.
+    /// `$((e))` is `$(` + `(e)` + `)`: the inner group is found with the
+    /// nesting- and quote-aware `$(` scanner, so a `)`, `}` or separator inside
+    /// a nested `${}`, `$()`, quote or backtick never ends it (I1). A `$((`
+    /// whose group is not followed by `)` (`$((cmd) )`) is rejected (known
+    /// limitation, debt B19).
     fn arith_end(&self, from: usize) -> Result<usize, SyntaxError> {
-        let mut depth = 0usize;
-        let mut j = from;
-        while let Some(&c) = self.c.get(j) {
-            match c {
-                '(' => depth += 1,
-                ')' if depth == 0 => {
-                    if self.c.get(j + 1) == Some(&')') {
-                        return Ok(j);
-                    }
-                    return err("unterminated $((");
-                }
-                ')' => depth -= 1,
-                _ => {}
-            }
-            j += 1;
+        let inner = self.cmdsub_end(from).map_err(|_| SyntaxError {
+            msg: "unterminated $((",
+        })?;
+        if self.c.get(inner + 1) == Some(&')') {
+            Ok(inner)
+        } else {
+            err("unterminated $((")
         }
-        err("unterminated $((")
     }
 }
 
@@ -948,6 +1004,55 @@ mod tests {
             } => assert_eq!(op.literal_text().unwrap(), "a}b"),
             s => panic!("{s:?}"),
         }
+    }
+
+    fn ops(s: &str) -> Vec<&'static str> {
+        lex(s)
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.op_kind().map(OpKind::spelling))
+            .collect()
+    }
+
+    /// B2 (review round 1): the end of every `${...}` form is found with the
+    /// operand rules, so quotes, nested substitutions and backticks inside it
+    /// never let a `}` or separator end it early (D6, I1).
+    #[test]
+    fn every_brace_form_ends_at_its_own_brace() {
+        // The refuter's repros: unbalanced quotes once the brace is matched
+        // correctly, so the whole line is a syntax error (bash agrees).
+        for bad in [
+            "/bin/echo \"${U#\"}\"> b.log \"}\"",
+            "/bin/echo \"${U:+\"}\" ; touch PWN \"}\"",
+            "/bin/echo \"${U#\"}\"&& touch PWN \"}\"",
+            "/bin/echo \"${#\"}\"; touch PWN \"}\"",
+        ] {
+            assert!(lex(bad).is_err(), "{bad}");
+        }
+        // Separators inside an unevaluated operand are data.
+        assert_eq!(
+            ops("/bin/echo ${U:+$(echo }; rm -f a.txt b.txt)}"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(ops("/bin/echo ${$(echo }; rm x)}"), Vec::<&str>::new());
+        assert_eq!(ops("/bin/echo ${U#`echo };`} ; x"), [";"]);
+        assert_eq!(ops("/bin/echo ${U%'}; x'} | y"), ["|"]);
+        // Quoted braces in operands, in and out of double quotes.
+        assert_eq!(ops("/bin/echo \"${U#\"}\"}\" ; touch OK"), [";"]);
+        assert_eq!(ops("/bin/echo ${U:=\"}\"} && x"), ["&&"]);
+        // Unquoted `{` does not nest (bash: `${U:-a{b}c}` is `a{b` + `c}`).
+        assert_eq!(kinds("${U:-a{b}c}x"), ["${U:-a{b}c}x"]);
+        // The special parameters still work.
+        for w in ["${#}", "${$}", "${?}", "${#HOME}", "${!}", "${10}"] {
+            assert_eq!(kinds(w), [w]);
+        }
+    }
+
+    /// `$((...))` ends at the `))` of its own group, past nested `${}`.
+    #[test]
+    fn arithmetic_end_respects_nesting() {
+        assert_eq!(ops("/bin/echo $((${U:-))};x)) ; y"), [";"]);
+        assert!(lex("/bin/echo $((echo a) )").is_err());
     }
 
     #[test]

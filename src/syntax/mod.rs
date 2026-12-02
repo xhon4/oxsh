@@ -13,5 +13,7 @@
 
 pub mod lex;
 pub mod parse;
+#[cfg(test)]
+mod props;
 
 pub use lex::{OpKind, SyntaxError, Token, lex};
