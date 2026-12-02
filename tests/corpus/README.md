@@ -32,8 +32,13 @@ times out, so no background job outlives it) and, on Linux, under resource limit
 still run the corpus inside a sandbox.
 
 The runner refuses (fails without running) any case whose script or arguments
-contain `--setup`, `--init` or `--init-force`: those flags write the user's config
-or `/etc/shells` (debt B17). Cases that exercise them stay in the corpus as `skip`.
+contain `--setup`, `--init` or `--init-force` unless the case sets `"flag_probe": true`.
+Those flags write the user's config or `/etc/shells` (debt B17); since #38 they are
+honoured only as the sole argument, which the runner (always `-c SCRIPT ...`) cannot
+produce, and after `-c SCRIPT` they are plain arguments. A `flag_probe` case runs with
+`PATH` set to a directory holding only a stub `sudo` that records the call and fails,
+so even a regression cannot reach the real `sudo`; it fails if the stub was called
+and must not set `PATH` itself. Never run a sole `--setup` from a test.
 
 ## Case schema
 

@@ -138,7 +138,12 @@ oxsh --init   # generate default config
 
 ```bash
 oxsh -c 'ls | wc -l'
+oxsh -c 'echo "first: $1"' --init   # arguments after the script are $1, $2, ... (never options)
 ```
+
+Options are read only before the script. `--init`, `--init-force` and `--setup` write
+files, so they are accepted only as the sole argument (`oxsh --setup`); combined with
+anything else they are a usage error (exit status 2) and change nothing.
 
 ## ⚙️ Configuration
 
