@@ -201,6 +201,23 @@ fn builtin_refusal_by_expansion_stops_the_line() {
     assert!(!dir.path().join("AFTER").exists());
 }
 
+/// B3: past the brace limit the command fails loudly and runs nothing.
+#[test]
+fn brace_limit_is_an_explicit_error() {
+    let dir = tempfile::tempdir().unwrap();
+    oxsh()
+        .current_dir(dir.path())
+        .args(["-c", "/bin/echo {1..300000} > out.txt; /bin/touch AFTER"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "brace expansion would produce more than",
+        ));
+    assert!(!dir.path().join("out.txt").exists());
+    assert!(!dir.path().join("AFTER").exists());
+}
+
 #[test]
 fn redirect_target_must_be_exactly_one_field() {
     // D4: zero or several fields are an ambiguous redirect; nothing runs or is written (I5).

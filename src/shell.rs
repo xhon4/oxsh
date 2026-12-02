@@ -127,7 +127,7 @@ enum Flow {
     Exit,
     /// Ctrl-C during expansion: abandon the rest of the line with `$?=130`.
     Abort,
-    /// A refused command (D5): abandon the rest of the line, keeping `$?`.
+    /// A refused command (D5, D-BR): abandon the rest of the line, keeping `$?`.
     Stop,
 }
 
@@ -921,6 +921,14 @@ impl Shell {
                 eprintln!("oxsh: ambiguous redirect");
                 self.last_exit_code = 1;
                 Flow::Next
+            }
+            ExpandError::BraceLimit => {
+                eprintln!(
+                    "oxsh: brace expansion would produce more than {} words; the command and the rest of the line were not run",
+                    expand::MAX_BRACE_FIELDS
+                );
+                self.last_exit_code = 1;
+                Flow::Stop
             }
             ExpandError::ArithUnsupported => {
                 eprintln!("oxsh: arithmetic expansion not supported yet");

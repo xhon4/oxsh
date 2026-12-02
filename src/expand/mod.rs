@@ -75,6 +75,8 @@ pub enum ExpandError {
     Ambiguous,
     /// `$((...))` is not supported yet (D-AR).
     ArithUnsupported,
+    /// One word's brace expansion would exceed `MAX_BRACE_FIELDS` (D-BR).
+    BraceLimit,
 }
 
 impl From<Interrupted> for ExpandError {
@@ -244,7 +246,7 @@ pub fn expand_word(w: &Word, ctx: &mut dyn ExpandCtx) -> Result<Vec<Field>, Expa
     let mut fields = Vec::new();
     for raw in b.finish() {
         let raw = tilde(raw, home.as_deref());
-        for f in brace(&raw) {
+        for f in brace(&raw).map_err(|BraceLimit| ExpandError::BraceLimit)? {
             glob_field(&f, glob_on, &mut fields);
         }
     }
@@ -302,28 +304,36 @@ fn tilde(raw: Vec<Ch>, home: Option<&str>) -> Vec<Ch> {
     out
 }
 
-/// Upper bound on the fields one brace expression may produce (I3).
-const MAX_BRACE_FIELDS: usize = 1 << 16;
+/// Upper bound on the fields one word's brace expansion may produce (D-BR,
+/// I3). Reaching it is an explicit error: nothing is partially expanded or
+/// left unexpanded, and the command does not run.
+pub const MAX_BRACE_FIELDS: usize = 1 << 18;
+
+/// One word's brace expansion would exceed `MAX_BRACE_FIELDS`.
+#[derive(Debug, PartialEq)]
+struct BraceLimit;
 
 /// Brace expansion over active characters only (main's algorithm otherwise).
-fn brace(raw: &[Ch]) -> Vec<Vec<Ch>> {
+fn brace(raw: &[Ch]) -> Result<Vec<Vec<Ch>>, BraceLimit> {
     let mut out = Vec::new();
-    brace_into(raw.to_vec(), &mut out);
-    out
+    brace_into(raw.to_vec(), &mut out)?;
+    Ok(out)
 }
 
-fn brace_into(tok: Vec<Ch>, out: &mut Vec<Vec<Ch>>) {
+fn emit(tok: Vec<Ch>, out: &mut Vec<Vec<Ch>>) -> Result<(), BraceLimit> {
     if out.len() >= MAX_BRACE_FIELDS {
-        out.push(tok);
-        return;
+        return Err(BraceLimit);
     }
+    out.push(tok);
+    Ok(())
+}
+
+fn brace_into(tok: Vec<Ch>, out: &mut Vec<Vec<Ch>>) -> Result<(), BraceLimit> {
     let Some(open) = find_brace_open(&tok) else {
-        out.push(tok);
-        return;
+        return emit(tok, out);
     };
     let Some(close) = find_brace_close(&tok, open) else {
-        out.push(tok);
-        return;
+        return emit(tok, out);
     };
     let (prefix, rest) = tok.split_at(open);
     let inner = rest.get(1..close - open).unwrap_or(&[]);
@@ -337,7 +347,7 @@ fn brace_into(tok: Vec<Ch>, out: &mut Vec<Vec<Ch>>) {
     if inner.iter().all(|c| c.prov.active()) {
         let s: String = inner.iter().map(|c| c.c).collect();
         if let Some(items) = try_range_expand(&s) {
-            for it in items {
+            for it in items? {
                 let mid: Vec<Ch> = it
                     .chars()
                     .map(|c| Ch {
@@ -345,18 +355,18 @@ fn brace_into(tok: Vec<Ch>, out: &mut Vec<Vec<Ch>>) {
                         prov: Prov::Expanded,
                     })
                     .collect();
-                brace_into(join(&mid), out);
+                brace_into(join(&mid), out)?;
             }
-            return;
+            return Ok(());
         }
     }
     if inner.iter().any(|c| c.c == ',' && c.prov.active()) {
         for part in split_brace_inner(inner) {
-            brace_into(join(part), out);
+            brace_into(join(part), out)?;
         }
-        return;
+        return Ok(());
     }
-    out.push(tok);
+    emit(tok, out)
 }
 
 fn find_brace_open(s: &[Ch]) -> Option<usize> {
@@ -416,23 +426,26 @@ fn split_brace_inner(inner: &[Ch]) -> Vec<&[Ch]> {
     parts
 }
 
-fn try_range_expand(inner: &str) -> Option<Vec<String>> {
+fn try_range_expand(inner: &str) -> Option<Result<Vec<String>, BraceLimit>> {
     let (start_str, end_str) = inner.split_once("..")?;
     if let (Ok(s), Ok(e)) = (start_str.parse::<i64>(), end_str.parse::<i64>()) {
         if s.abs_diff(e) >= MAX_BRACE_FIELDS as u64 {
-            return None;
+            return Some(Err(BraceLimit));
         }
-        return Some(if s <= e {
+        return Some(Ok(if s <= e {
             (s..=e).map(|n| n.to_string()).collect()
         } else {
             (e..=s).rev().map(|n| n.to_string()).collect()
-        });
+        }));
     }
     let mut sc = start_str.chars();
     let mut ec = end_str.chars();
     if let (Some(s), None, Some(e), None) = (sc.next(), sc.next(), ec.next(), ec.next()) {
         let (s, e) = (s as u32, e as u32);
-        return Some(if s <= e {
+        if s.abs_diff(e) as usize >= MAX_BRACE_FIELDS {
+            return Some(Err(BraceLimit));
+        }
+        return Some(Ok(if s <= e {
             (s..=e)
                 .filter_map(char::from_u32)
                 .map(|c| c.to_string())
@@ -443,7 +456,7 @@ fn try_range_expand(inner: &str) -> Option<Vec<String>> {
                 .filter_map(char::from_u32)
                 .map(|c| c.to_string())
                 .collect()
-        });
+        }));
     }
     None
 }
@@ -642,6 +655,7 @@ mod tests {
             })
             .collect();
         brace(&raw)
+            .expect("within the brace limit")
             .into_iter()
             .map(|f| f.iter().map(|c| c.c).collect())
             .collect()
@@ -681,6 +695,33 @@ mod tests {
     #[ignore = "Known limitation (G4): zero-padded ranges {01..03} lose their padding."]
     fn brace_zero_padded_range() {
         assert_eq!(brace_s("{01..03}"), ["01", "02", "03"]);
+    }
+
+    fn lits(s: &str) -> Vec<Ch> {
+        s.chars()
+            .map(|c| Ch {
+                c,
+                prov: Prov::Literal,
+            })
+            .collect()
+    }
+
+    /// B3 (review round 1): up to `MAX_BRACE_FIELDS` words expand fully;
+    /// beyond it the word is an error, never partly expanded or left literal.
+    #[test]
+    fn brace_limit_is_exact_and_explicit() {
+        let n = MAX_BRACE_FIELDS;
+        assert_eq!(brace(&lits(&format!("{{1..{n}}}"))).unwrap().len(), n);
+        assert!(brace(&lits(&format!("{{1..{}}}", n + 1))).is_err());
+        assert_eq!(brace(&lits("{1..70000}")).unwrap().len(), 70000);
+        // 2^18 = n fields from a product is allowed, 2^19 is not.
+        assert_eq!(brace(&lits(&"{a,b}".repeat(18))).unwrap().len(), n);
+        assert!(brace(&lits(&"{a,b}".repeat(19))).is_err());
+        assert!(brace(&lits(&"{a,b}".repeat(26))).is_err());
+        // Products of ranges, and huge character ranges.
+        assert!(brace(&lits("{1..1000}{1..1000}")).is_err());
+        assert!(brace(&lits("{\u{1}..\u{10FFFF}}")).is_err());
+        assert_eq!(brace(&lits("{a..z}")).unwrap().len(), 26);
     }
 
     // Ported from parser.rs tokenize_with_quote_flags tests (now lex + expand).
