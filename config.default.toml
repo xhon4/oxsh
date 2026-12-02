@@ -28,15 +28,17 @@ prepend = [
 scan_dirs = []
 
 [aliases]
-ls = "eza --icons --group-directories-first"
-ll = "eza -l --icons --git"
-la = "eza -la --icons --git"
-cat = "bat --style=plain"
 ".." = "cd .."
 "..." = "cd ../.."
+ll = "ls -l"
+la = "ls -la"
 grep = "grep --color=auto"
-# Structured pipeline shortcuts
-jq = "from-json"
+# Optional examples (uncomment after installing the tools; they replace the
+# standard commands, so they are off by default):
+# ls = "eza --icons --group-directories-first"   # needs eza
+# cat = "bat --style=plain"                      # needs bat
+# jq = "from-json"                               # oxsh's built-in JSON parser instead of jq
 
+# Environment variables set at startup. Nothing is forced by default.
 [env]
-EDITOR = "nvim"
+# EDITOR = "nvim"

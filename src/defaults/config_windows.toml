@@ -27,8 +27,9 @@ ls = "dir"
 ll = "dir"
 ".." = "cd .."
 grep = "findstr"
-# Structured pipeline shortcuts
-jq = "from-json"
+# Optional examples:
+# jq = "from-json"   # oxsh's built-in JSON parser instead of jq
 
+# Environment variables set at startup. Nothing is forced by default.
 [env]
-EDITOR = "notepad"
+# EDITOR = "notepad"
