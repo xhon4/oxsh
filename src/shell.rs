@@ -952,9 +952,10 @@ impl Shell {
             }
             ExpandError::BraceLimit => {
                 eprintln!(
-                    "oxsh: brace expansion would produce more than {} words or {} bytes; the command and the rest of the line were not run",
+                    "oxsh: brace expansion would produce more than {} words or {} bytes, or nest deeper than {}; the command and the rest of the line were not run",
                     expand::MAX_BRACE_FIELDS,
-                    expand::MAX_BRACE_BYTES
+                    expand::MAX_BRACE_BYTES,
+                    expand::MAX_BRACE_DEPTH
                 );
                 self.last_exit_code = 1;
                 Flow::Stop

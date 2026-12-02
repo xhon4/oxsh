@@ -263,6 +263,8 @@ pub fn expand_word_in(
             words: 0,
             budget,
             glob_on,
+            depth: 0,
+            live: 0,
         };
         brace_into(raw, false, &mut out).map_err(|BraceLimit| ExpandError::BraceLimit)?;
     }
@@ -334,6 +336,17 @@ pub const MAX_BRACE_FIELDS: usize = 1 << 18;
 /// did not (round-2 R2-B2: 150,000 words of 2,000 characters). D-BR.
 pub const MAX_BRACE_BYTES: usize = 1 << 24;
 
+/// Upper bound on brace nesting along one expansion path (D-BR, I3): each
+/// level is a stack frame, so `{a,` repeated 10,000 times overflowed the
+/// stack on main and in v4 (refuter R3-N1). Reaching it is the D-BR error.
+pub const MAX_BRACE_DEPTH: usize = 1024;
+
+/// Upper bound on the characters held at once along one expansion path
+/// (every level keeps its own copy of the word, so a long word with many
+/// braces held depth × length characters: R3-N1, an OOM abort). At 8 bytes
+/// per character this bounds that memory to 128 MiB. D-BR.
+pub const MAX_BRACE_LIVE: usize = 1 << 24;
+
 /// Brace output so far for one command (D-BR).
 #[derive(Debug, Default)]
 pub struct BraceBudget {
@@ -352,6 +365,9 @@ struct BraceOut<'a> {
     words: usize,
     budget: &'a mut BraceBudget,
     glob_on: bool,
+    /// Current recursion depth and characters held along the path.
+    depth: usize,
+    live: usize,
 }
 
 /// One word of brace output. `expanded` is false for a word that had no
@@ -377,8 +393,26 @@ fn emit(tok: Vec<Ch>, expanded: bool, out: &mut BraceOut<'_>) -> Result<(), Brac
     Ok(())
 }
 
-/// Brace expansion over active characters only (main's algorithm otherwise).
+/// Brace expansion over active characters only (main's algorithm otherwise),
+/// with the depth and live-size bounds of D-BR.
 fn brace_into(tok: Vec<Ch>, expanded: bool, out: &mut BraceOut<'_>) -> Result<(), BraceLimit> {
+    // The source word itself is not charged (it is the input); every copy
+    // made for a brace alternative is.
+    let charge = if out.depth == 0 { 0 } else { tok.len() };
+    let live = out.live.saturating_add(charge);
+    if out.depth >= MAX_BRACE_DEPTH || live > MAX_BRACE_LIVE {
+        return Err(BraceLimit);
+    }
+    let (depth, held) = (out.depth, out.live);
+    out.depth += 1;
+    out.live = live;
+    let r = brace_level(tok, expanded, out);
+    out.depth = depth;
+    out.live = held;
+    r
+}
+
+fn brace_level(tok: Vec<Ch>, expanded: bool, out: &mut BraceOut<'_>) -> Result<(), BraceLimit> {
     let Some(open) = find_brace_open(&tok) else {
         return emit(tok, expanded, out);
     };
@@ -719,6 +753,8 @@ mod tests {
             words: 0,
             budget,
             glob_on: false,
+            depth: 0,
+            live: 0,
         };
         brace_into(raw.to_vec(), false, &mut out)?;
         Ok(fields.into_iter().map(Field::into_string).collect())
@@ -809,6 +845,18 @@ mod tests {
         let mut budget = BraceBudget::default();
         assert!(brace_with(&lits(&"y".repeat(MAX_BRACE_BYTES + 1)), &mut budget).is_ok());
         assert!(brace_with(&lits(&word(l)), &mut budget).is_ok());
+    }
+
+    /// R3-N1: deep nesting and long words with many braces are the D-BR
+    /// error, not a stack overflow or an OOM abort.
+    #[test]
+    fn brace_depth_and_live_size_are_bounded() {
+        let nest = |n: usize| format!("{}a{}", "{a,".repeat(n), "}".repeat(n));
+        assert_eq!(brace_s(&nest(3)), ["a", "a", "a", "a"]);
+        assert!(brace(&lits(&nest(MAX_BRACE_DEPTH / 2))).is_ok());
+        assert_eq!(brace(&lits(&nest(10_000))), Err(BraceLimit));
+        let long = format!("{}{}", "x".repeat(60_000), "{a,b}".repeat(8_000));
+        assert_eq!(brace(&lits(&long)), Err(BraceLimit));
     }
 
     // Ported from parser.rs tokenize_with_quote_flags tests (now lex + expand).
