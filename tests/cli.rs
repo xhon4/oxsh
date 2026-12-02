@@ -582,7 +582,9 @@ fn file_writing_flags_must_be_the_only_argument() {
 fn usage_errors_exit_2_without_side_effects() {
     for (argv, msg) in [
         (vec!["--bogus"], "unknown option: --bogus"),
-        (vec!["-lc", "echo x"], "unknown option: -lc"),
+        (vec!["-lx", "echo x"], "unknown option: -lx"),
+        (vec!["-ec", "echo x"], "unknown option: -ec"),
+        (vec!["-cs", "echo x"], "unknown option: -cs"),
         (vec!["-c", "-z", "echo x"], "unknown option: -z"),
         (vec!["-c"], "-c: option requires an argument"),
         (vec!["-l", "-c"], "-c: option requires an argument"),
@@ -626,4 +628,36 @@ fn sole_init_flags_still_write_the_config_in_home() {
         assert_eq!(std::fs::read_dir(p.work.path()).unwrap().count(), 0, "{flag}");
         assert!(!p.sudo_called, "{flag}");
     }
+}
+
+/// `$SHELL -lc '...'` (VS Code, ssh, su, wrappers): clusters of `c`, `i`, `l`
+/// mean the separate letters; nothing in or after a cluster reaches setup.
+#[cfg(unix)]
+#[test]
+fn clusters_of_c_i_l_run_the_script() {
+    for cluster in ["-lc", "-cl", "-ic", "-ci", "-lic", "-ilc", "-cil"] {
+        let p = probe(&[cluster, "echo hi"]);
+        assert_eq!((p.stdout().as_str(), p.rc()), ("hi\n", 0), "{cluster}: {}", p.stderr());
+        p.assert_wrote_nothing(cluster);
+        // Arguments after the script stay data, flags included.
+        for flag in ["--init", "--init-force", "--setup", "-lc", "--version"] {
+            let p = probe(&[cluster, "/usr/bin/printf -- '[%s]' \"$1\"", flag]);
+            assert_eq!(p.stdout(), format!("[{flag}]"), "{cluster} {flag}");
+            assert_eq!(p.rc(), 0, "{cluster} {flag}: {}", p.stderr());
+            p.assert_wrote_nothing(&format!("{cluster} {flag}"));
+        }
+        // A file-writing flag next to a cluster is a usage error: nothing runs.
+        for flag in ["--init", "--init-force", "--setup"] {
+            for argv in [vec![cluster, flag, "echo SCRIPT-RAN"], vec![flag, cluster, "echo SCRIPT-RAN"]] {
+                let p = probe(&argv);
+                assert_eq!(p.rc(), 2, "{argv:?}: {}", p.stderr());
+                assert!(!p.stdout().contains("SCRIPT-RAN"), "{argv:?}");
+                p.assert_wrote_nothing(&format!("{argv:?}"));
+            }
+        }
+    }
+    // `-c` inside a cluster still needs a script.
+    let p = probe(&["-lc"]);
+    assert_eq!(p.rc(), 2);
+    assert!(p.stderr().contains("-c: option requires an argument"), "{}", p.stderr());
 }
