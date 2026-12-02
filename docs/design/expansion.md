@@ -1,12 +1,13 @@
 # Expansion design: lex before expanding (fixes #10)
 
-**Status:** spec v4, 2026-12-02 (UTC-3), implemented by PR-A (`fix/issue-10-lexer-expander`, PR #33). v1 was reviewed by
+**Status:** spec v5, 2026-12-02 (UTC-3), implemented by PR-A (`fix/issue-10-lexer-expander`, PR #33). v1 was reviewed by
 three adversarial reviewers (validator, advocate, refuter); v2 folds in the refuter's 298 cases and the maintainer's
 answers to its 12 questions (§9). v3 answers the round-1 review of PR #33: D5 refuses the whole line (B1), every
 `${...}` form ends at its own brace (B2, D6/D9), the brace-expansion limit is an explicit error (new D-BR, B3), and the
 spec errors the validator listed (N2) are corrected. v4 answers the round-2 review: D5 checks a control-flow statement
 whole and a refusal aborts it (R2-B1), D-BR also bounds bytes per command (R2-B2), and D5 lists exactly which lines
-that worked on main are now refused.
+that worked on main are now refused. v5 answers round 3 (refuter R3-B1, nested `else` mis-paired): the string
+control-flow parsers are replaced by a parser over the lexer's tokens (§12, PR-N folded in).
 
 **Decision rule.** PR-A keeps main's behaviour (1dbfa00; its shell code is identical to 50b0428, where the corpora were
 observed) unless a change is needed for one of these reasons:
@@ -431,3 +432,113 @@ Kept (each pinned in the corpus as B-debt or K):
 - `$@`/`$#` are not positional parameters (rf-0192/0193).
 - Panics on non-UTF-8 argv and on `unset ''` / `export =x` (rf-0077–0086, rf-0228–0230, c0807/c0896–c0898).
 - A trailing `|` waits for input forever (c0927, #13).
+
+## 12. Control-flow parser (spec v5, PR-N folded into PR-A)
+
+**Why now.** Round 3 (refuter R3-B1) found a second control-flow interaction: main's string parsers in `scripting.rs`
+pair `else`/`fi` by searching for the first `; else ` and the last ` fi`, so in
+`if /bin/false; then if /bin/true; then /bin/echo A; else rm -f *.txt; fi; fi` the **inner** `else` went to the
+**outer** `if` and `rm` ran. Main hid this by accident: it passed `;` to the command as text (`rm -f '*.txt;' fi`).
+PR-A splits `;` correctly, so the mis-pairing now executes (a regression vs main, data loss). The D5 walk also skipped
+the fragments those parsers could not parse. Spec v4 recorded the rule "another control-flow interaction means stop
+patching and write PR-N first"; the owner invoked it. v5 replaces `parse_for_loop`, `parse_while_loop`, `parse_if`,
+`run_control_flow` and the string-fragment D5 walk with a parser over the lexer's tokens. They are removed, not
+wrapped.
+
+### 12.1 Grammar
+
+The parser (`src/syntax/cf.rs`) is recursive descent over the `Vec<Token>` that `lex` produced for the whole line, plus
+the line's source text (only for `for` items, below). It is pure (I2) and total: it returns `Result<List, ParseError>`.
+
+```
+list       := command (sep command)* [sep]          -- may be empty only at the top level
+sep        := ';' | '&&' | '||'
+command    := if | while | for | simple
+if         := 'if' list 'then' list ('elif' list 'then' list)* ['else' list] 'fi'
+while      := 'while' list 'do' list 'done'
+for        := 'for' NAME 'in' item* ';' 'do' list 'done'
+simple     := one chain segment: every token up to the next ';' '&&' '||' or the end (words, '|', redirects, '&')
+```
+
+- **AST:** `List { items: Vec<(Command, ChainOp)> }`; `Command = Simple(Vec<Token>) | If { arms: Vec<(List, List)>,
+  else_: Option<List> } | While { cond, body } | For { var, items: Vec<String>, body }`. An `if` with `elif`s has one
+  `(condition, body)` arm per `if`/`elif`.
+- **AndOr is the flat chain.** A `List` keeps each command with the operator that follows it, and runs them with main's
+  chain rule, including #12 (a failing `&&`/`||` skips the rest of that list). That is the same rule PR-A applies to
+  a line; it is only scoped to the innermost list now.
+- **Pipeline is built at run time.** A `Simple` holds its tokens. Aliases are spliced into tokens at run time (D10), and
+  `parse_pipeline` then builds the stages, as before. So the pipeline node is the existing `Stage` list, not part of
+  the parsed AST.
+- **Reserved words:** `if then elif else fi while do done for`, and `in` in a `for` head. A word is reserved only if it
+  is **one unquoted literal segment** equal to the keyword (so `'if'`, `\if`, `"fi"`, `$X` with `X=if` and alias
+  bodies are never keywords: I1) **and** it is in command position: the first word of a list or of a command after a
+  separator, after `if`/`then`/`elif`/`else`/`while`/`do`, or right after a compound command's closing word
+  (`fi fi`, as bash accepts). Anywhere else it is an ordinary argument (`/bin/echo fi done`).
+- **Nesting:** every `then`/`elif`/`else`/`fi` and `do`/`done` closes the innermost open statement, by construction of
+  the descent. There is no searching for the first or last keyword in a string.
+- **Depth limit:** at most 64 nested statements. Deeper input is `oxsh: syntax error: control-flow statements nested
+  deeper than 64`, rc 2, and nothing on the line runs. This replaces v4's depth-64 static walk whose deeper levels were
+  only checked at run time, after outer conditions had run (validator N13).
+- **Errors (rc 2, nothing on the line runs):** an unterminated statement (`if a; then b`), an unexpected keyword in
+  command position (`echo a; fi`, `then` without `if`), a missing `then`/`do`, an empty condition or body
+  (`while do …` keeps its message `while: empty condition`), `for` without a name or `in`, a non-word in a `for`
+  item list, and anything other than a separator, the end or a closing keyword after `fi`/`done` (redirects, `|`, `&`
+  or words after a statement: `done > f`, `fi | cat`). A statement keyword after `|` (`ls | while …`) is the error
+  `control-flow statements in a pipeline are not supported`.
+- **`elif`** is implemented: the first arm whose condition succeeds runs; else the `else` list (N16, rfc-0023: on main
+  and v4 the `else` branch ran when the first condition was false).
+- **Statements anywhere in a line** (debt B12 falls out): `echo a; for i in 1 2; do /bin/echo $i; done; echo b`,
+  `if …; fi && echo ok` and `true; if …; fi` parse and run as statements. On main and v4 a statement had to be the whole
+  line; mid-line keywords ran as commands (`for: not found`) and the rest of the line went on.
+
+### 12.2 Kept from main on purpose
+
+- **`for` items are main's:** the raw source text of the item words, split on blanks, assigned to the variable as
+  text. They are not expanded at the `for` (`$i` is expanded where it is used, D8b), quotes are kept, and
+  `for f in "a b" c` gives `"a`, `b"`, `c` (EC-Quote, unchanged). Making items real words is a separate semantic change.
+- **Legacy forms without `;`** (`for i in 1 2 3 do echo $i done`, cli `for_loop_without_semicolons_works`;
+  `while cond do body done`; `if c; then x fi`): the line is parsed strictly first. Only if the strict parse fails, it
+  is parsed once more in **legacy mode**, where an unquoted `do` also ends a `for` item list or a `while` condition,
+  and an unquoted `done`/`fi` that is the **last token of the line** also closes the innermost loop or `if`. If the
+  legacy parse fails too, the strict error is reported. Legacy mode accepts only forms main accepted; it never changes
+  how a strictly valid line parses.
+- Exit codes and `$?`: a statement's code is the code of the last body that ran; an `if` with no branch taken and a
+  `for` over no items leave `$?` as it was (main); a `while` that reaches `OXSH_MAX_ITERATIONS` is rc 1. `exit` in a
+  body exits with its code; `exit` in a condition exits as on main. Ctrl-C ends the line with rc 130.
+- `$?` is set before each command, as before.
+
+### 12.3 D5 and refusals over the AST
+
+- The D5 pre-check (§4 D5) is a walk over the whole AST before anything on the line runs: every `Simple`, in every
+  condition, branch (taken or not), `elif`, `else` and loop body, at every depth. It cannot skip a fragment: there are
+  no fragments, and an unparsable line never runs.
+- A refusal at run time (a builtin produced by expansion or an alias defined earlier on the line, or the D-BR limit)
+  returns `Flow::Stop`, which every enclosing `List`, statement and loop returns at once: the rest of the line does not
+  run and the code is 1. A refused condition is never a false condition. v4's `stopped` flag and the
+  `execute_line_inner` re-lexing of body strings are removed.
+
+### 12.4 Invariants and tests
+
+| Id | Property | Enforced by | Tests |
+|---|---|---|---|
+| CF1 | Parsing runs nothing (I2) | `cf::parse(&[Token], &str)` takes no shell; it lives in `syntax` | P3-style unit test; review |
+| CF2 | Total: no panic on any token list (I3) | `Result`; clippy denies unwrap/indexing/panic in `syntax` | fuzz/property over random keyword soups |
+| CF3 | Bounded recursion | depth limit 64, explicit error | rfc-0012–0016; unit test at 64/65 |
+| CF4 | Keywords only from unquoted literal words in command position (I1) | `reserved()` checks the segment list | unit tests (`'fi'`, `\if`, `$X`) |
+| CF5 | Each closer matches the innermost opener | recursive descent | rfc-0025–0029; property test against a reference model |
+| CF6 | Every command of the line is D5-checked before anything runs | AST walk | c3-*, rfb-*, rfc-*; property test |
+| CF7 | A parse error runs nothing (rc 2) | parse before run | corpus syntax-error cases |
+
+The **reference-model property test** (`tests/control_flow_model.rs`) ports the refuter's round-3 generator: random
+nested `if`/`elif`/`else`/`for`/`while` statements (depth ≤ 3) of markers (`touch Mn`), `/bin/true`, `/bin/false`,
+static refusals (`cd sub > /dev/null`), runtime refusals (`$X sub > /dev/null` with `X=cd`) and `rm -f *.txt`. A small
+evaluator computes the expected outcome (which markers exist, whether `a.txt` survives, rc 1 for a refusal), and the
+test runs oxsh on each statement in a temporary directory and compares. Bounded: 300 statements by default
+(`OXSH_CF_CASES`), seeded (`OXSH_CF_SEED`).
+
+### 12.5 Not done (documented)
+
+`break`/`continue` (still ordinary commands, `not found`), `until`, `case`, functions, `!`, `( )`/`{ }` groups,
+redirects or `&` on a statement, statements as pipeline stages, newline as a separator (a newline inside `-c` keeps
+main), `for` without `in`, and real word semantics for `for` items. Each is a syntax error or keeps main's behaviour,
+as listed above; none runs a different branch than written.
