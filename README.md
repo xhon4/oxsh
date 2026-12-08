@@ -153,23 +153,59 @@ Only do this once you have used oxsh for a while. Two things to know first:
 
 ```bash
 sudo install -m 0755 ~/.cargo/bin/oxsh /usr/local/bin/oxsh
-/usr/local/bin/oxsh --setup      # registers /usr/local/bin/oxsh in /etc/shells (asks for sudo)
+/usr/local/bin/oxsh --setup --dry-run   # prints exactly what --setup would do; changes nothing, no sudo
+/usr/local/bin/oxsh --setup             # registers /usr/local/bin/oxsh in /etc/shells (asks for sudo)
+/usr/local/bin/oxsh --doctor            # read-only check of the result (see below)
 ```
+
+On macOS with an Intel Homebrew, `/usr/local/bin` is owned by your user and is refused; use another root-owned directory such as `/opt/oxsh/bin` (`sudo mkdir -p /opt/oxsh/bin && sudo install -m 0755 ~/.cargo/bin/oxsh /opt/oxsh/bin/oxsh`). `--setup` and `--setup --dry-run` print the right command for your machine when they refuse a path.
 
 `--setup` prints the `chsh` command to run (it never runs it for you) and how to switch back. If a step is refused, it says why and prints the exact command to run by hand.
 
+### Check the install: `oxsh --doctor`
+
+`oxsh --doctor` is strictly read-only (it writes nothing, creates nothing and never runs `sudo`; the few helper programs it runs, such as `id`, `getent` and `rustc --version`, start in `/` with `RUSTUP_AUTO_INSTALL=0` and are looked up only in the absolute directories of `PATH`, as is `sudo` in `--setup` and `--uninstall`; a helper that hangs or leaves a process holding its output is an error, not a wait). It reports, each problem with a `fix:` line:
+
+- the binary's path and whether it would pass the login-shell safety rules above;
+- `/etc/shells`: whether this oxsh is listed, plus stale lines (a listed oxsh that no longer exists), unsafe lines (a listed oxsh your user can modify), and duplicates;
+- your login shell, read from the account database (`getent passwd` on Linux, `dscl` on macOS; never from `$SHELL`, which only describes the current session), and whether it is a registered oxsh;
+- the config: whether it is valid UTF-8 and parses (a file that is not UTF-8 is a problem: oxsh itself would not read it), whether `~/.oxshrc` is a link to nothing, whether `~/.oxshrc` hides the older `~/.config/oxsh/config.toml`, and whether the history file can be written;
+- aliases and `on_startup` commands whose program is not installed or not on `PATH` (the first word is checked; builtins, other aliases, absolute paths and the config's `path.prepend` directories count);
+- the Rust version, only when it is older than the minimum needed to rebuild oxsh.
+
+Each line starts with `[ok]`, `[..]` (a note: information that never changes the exit status; for example a `cargo install` binary that cannot be a login shell, which is normal) or `[!!]` (a problem). Exit status: **0** no problems, **1** at least one `[!!]`, **2** usage error. It is not an auditing tool for the rest of your system; it only looks at oxsh's own files and `/etc/shells`.
+
 ### Uninstall
 
-Undo in this order, so you can never be left with a login shell that no longer exists:
+The safe way is the built-in command, which does the steps below in order and stops at the first failure:
 
-1. If you changed your login shell, switch back first: `chsh -s /bin/bash` (macOS: `chsh -s /bin/zsh`), then log out and in.
+```bash
+oxsh --uninstall --dry-run     # prints the plan; changes nothing, no sudo
+oxsh --uninstall               # asks "Proceed? [y/N]" on a terminal; add --yes to skip it (needed without a terminal)
+./install.sh --uninstall       # same thing, for the binary at $INSTALL_DIR (default /usr/local/bin)
+```
+
+1. **Refuses while oxsh is any account's login shell**: yours, or another user's (it reads the account list that `getent passwd` or `dscl . -list /Users UserShell` prints, and names up to ten accounts). It also refuses when your login shell, or that list, cannot be read completely (an error, a timeout, an answer longer than 32 MiB, a line it does not understand): it never guesses and never decides on a partial list. It prints how to switch back (`chsh -s <your previous shell>`; usually `/bin/bash` on Linux and `/bin/zsh` on macOS) and changes nothing. Switch back from a session that stays open, log out and in, and run it again. Accounts that LDAP, NIS or another network directory does not list to `getent passwd` (for example sssd without `enumerate = true`) cannot be seen: on a shared machine, check them yourself first.
+2. Removes only the exact line for this binary from `/etc/shells` (with `sudo`: it writes the new file next to it, checks it, and renames it over `/etc/shells`). It will not touch `/etc/shells` if it is a symlink, or if the result would list no shell at all.
+3. Deletes this binary (with `sudo` only when its directory is not yours). A binary in the directory cargo installs into (`$CARGO_HOME/bin` if `CARGO_HOME` is set, otherwise `~/.cargo/bin`) is **not** deleted: it prints `cargo uninstall oxsh` and exits 1 (and `--purge` is skipped, as the plan says).
+4. Your config and history stay unless you add `--purge`: then `~/.oxshrc`, the older `~/.config/oxsh/config.toml` and `~/.oxsh_history` are each copied to `<file>.bak.<UTC time>` (private, never overwriting an earlier backup) and only then deleted. The backups are made first, before `/etc/shells` or the binary is touched, so if any backup fails nothing at all has changed. Each original is deleted only if it is still byte for byte equal to its backup at that moment: a file you or another oxsh session changed in the meantime (the `sudo` prompt can take a while) is kept, reported, and the exit status is 1. `--purge` needs `HOME` set to an absolute path. A history file you configured somewhere else is never deleted.
+
+Exit status: **0** done (or, with `--dry-run`, the plan can run; it asks no confirmation, so a real run you decline exits 1 even when the dry run said 0), **1** refused or failed (the output says what, if anything, already ran), **2** usage error. Run it as your normal user, not as root. It never runs `chsh`.
+
+The uninstall lives in the binary so there is one implementation of the path rules and of the `/etc/shells` edit; `install.sh --uninstall` just runs `$INSTALL_DIR/oxsh --uninstall` with the same flags (it needs no Rust toolchain).
+
+To do it by hand instead, in this order, so you can never be left with a login shell that no longer exists:
+
+1. If you changed your login shell, switch back first (`chsh -s /bin/bash` on Linux, `chsh -s /bin/zsh` on macOS, or whatever you used before), then log out and in.
 2. If you registered it, remove its line (for example `/usr/local/bin/oxsh`) from `/etc/shells` with `sudo` and your editor.
 3. Remove the binary: `cargo uninstall oxsh` for `cargo install`, `sudo rm /usr/local/bin/oxsh` for a copy made by `install.sh` or the recipe above.
-4. Your files are never removed automatically. Delete them yourself if you want to: `~/.oxshrc`, `~/.oxshrc.bak.*` (backups), `~/.oxsh_history`, and `~/.config/oxsh/` (legacy config location).
+4. Delete your files yourself if you want to: `~/.oxshrc`, `~/.oxshrc.bak.*` (backups), `~/.oxsh_history`, and `~/.config/oxsh/` (legacy config location).
 
 ### `install.sh`
 
-`install.sh` must be run with bash (`./install.sh` or `bash install.sh`, not `sh install.sh`) as your normal user (never with `sudo`). It checks that `rustc` meets the minimum version before building, builds with `cargo build --release --locked`, and copies the binary to `/usr/local/bin` (`INSTALL_DIR=...` to change it), using `sudo` only for that copy and only when you cannot write to the directory. A relative `INSTALL_DIR` is relative to the directory you run the script from (not the repository); a literal `~` that your shell did not expand is refused (use `$HOME`).
+`install.sh` must be run with bash (`./install.sh` or `bash install.sh`, not `sh install.sh`) as your normal user (never with `sudo`). It checks that `rustc` meets the minimum version before building, builds with `cargo build --release --locked`, and copies the binary to `/usr/local/bin` (`INSTALL_DIR=...` to change it), using `sudo` only for that copy and only when you cannot write to the directory. A relative `INSTALL_DIR` is relative to the directory you run the script from (not the repository); anything starting with `~` that your shell did not expand (`~`, `~/bin`, `~user/bin`) is refused (use `$HOME`).
+
+`./install.sh --dry-run` prints the steps (build, copy with or without `sudo`, `--setup` or `--init`) and does nothing: no build, no `sudo`, no files. `./install.sh --help` lists the options, and `./install.sh --uninstall [--dry-run] [--purge] [--yes]` is described under Uninstall. An unknown option is a usage error (exit 2) before anything runs. The check for a usable `sudo` now happens before the build, not after it.
 
 - A root-owned location (the default, `/usr/local/bin`): it then runs `oxsh --setup`, which writes `~/.oxshrc` if missing and adds oxsh to `/etc/shells` through `sudo`.
 - A directory you own (for example `INSTALL_DIR=$HOME/.local/bin ./install.sh`): no `sudo` at all; it only runs `oxsh --init`. A binary your user can modify is never offered as a login shell.
@@ -193,6 +229,9 @@ Neither the script nor `--setup` changes your login shell. They print the `chsh`
 - `oxsh --init`, `--init-force` and `--setup` now **exit 1** when they fail (they used to exit 0 even if nothing was written, or after `sudo` failed). Scripts that ignored the exit status may now see failures.
 - `oxsh --setup` no longer registers a binary in `~/.cargo/bin`, `~/.local/bin`, a temporary directory or anywhere your user can write; it still writes the config, then exits 1 with the next step. `cargo install --path . && oxsh --setup` therefore fails by design: copy the binary to a root-owned directory first (see step 3). oxsh works without being registered.
 - `./install.sh` can no longer be run with `sudo`, builds with `--locked`, and does not use `sudo` for a prefix you own.
+- New: `oxsh --doctor` (read-only health check, exit 0/1), `oxsh --setup --dry-run`, `oxsh --uninstall [--dry-run] [--purge] [--yes]`, and `install.sh --help`, `--dry-run`, `--uninstall`.
+- `oxsh --init` under a very restrictive `umask` (for example `0777`) used to leave a `~/.oxshrc` with mode `0000`; the owner now always gets read and write on a new config. A backup made by `--init-force` is always mode `0600`.
+- The hint printed when oxsh falls back to `~/.config/oxsh/config.toml` now says "copy" (it said "move" but the command is `cp`).
 
 ### Windows (PowerShell)
 
@@ -205,9 +244,12 @@ oxsh -c 'ls | wc -l'
 oxsh -c 'echo "first: $1"' --init   # arguments after the script are $1, $2, ... (never options)
 ```
 
-Options are read only before the script. `--init`, `--init-force` and `--setup` write
-files, so they are accepted only as the sole argument (`oxsh --setup`); combined with
-anything else they are a usage error (exit status 2) and change nothing.
+Options are read only before the script. `--init`, `--init-force`, `--setup` and `--uninstall` change
+things, so each must be the only action (`oxsh --setup`); combined with anything else they are a usage
+error (exit status 2) and change nothing. The only allowed companions are the modifiers
+`--dry-run` (with `--setup` or `--uninstall`), and `--purge` and `--yes` (with `--uninstall`), each at most once and in any order.
+`--doctor` only reads, but follows the same rule so that every action flag behaves alike: `oxsh --doctor x` is a usage error.
+A modifier on its own (`oxsh --dry-run`) is a usage error too.
 
 ## ⚙️ Configuration
 
@@ -218,7 +260,7 @@ oxsh --init        # generate the default config if there is none (never overwri
 oxsh --init-force  # replace it with the default; the old file is first saved as ~/.oxshrc.bak.<UTC time>
 ```
 
-`--init-force` refuses to write anything if it cannot make that backup. It never overwrites an earlier backup (a second one in the same second gets a `.1`, `.2`, ... suffix). If you have only the older `~/.config/oxsh/config.toml`, both flags leave it alone and print the `cp` command to move it to `~/.oxshrc`.
+`--init-force` refuses to write anything if it cannot make that backup. It never overwrites an earlier backup (a second one in the same second gets a `.1`, `.2`, ... suffix). If you have only the older `~/.config/oxsh/config.toml`, both flags leave it alone and print the `cp` command to copy it to `~/.oxshrc`.
 
 The default config (Linux/macOS) uses only standard commands, so it works on a machine with nothing extra installed:
 

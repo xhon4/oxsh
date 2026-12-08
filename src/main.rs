@@ -1,11 +1,38 @@
+/// `println!` that ignores write errors: `oxsh --doctor | head -1` (a closed
+/// pipe) must not panic with status 101 (I3).
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+/// `eprintln!` that ignores write errors.
+macro_rules! sayerr {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+/// `eprint!` (no newline) that ignores write errors.
+macro_rules! sayerr_raw {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod builtins;
 mod cli;
 mod completer;
 mod config;
 mod context;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod doctor;
 mod executor;
 mod expand;
 mod highlight;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod loginshell;
 mod parser;
 mod prompt;
 mod scripting;
@@ -13,6 +40,9 @@ mod setup;
 mod shell;
 mod structured;
 mod syntax;
+mod sysenv;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod uninstall;
 mod value;
 
 use completer::OxshCompleter;
@@ -109,6 +139,24 @@ fn main() {
         cli::Action::Init => std::process::exit(config::init_config(false).exit_code()),
         cli::Action::InitForce => std::process::exit(config::init_config(true).exit_code()),
         cli::Action::Setup => std::process::exit(setup::run_setup()),
+        cli::Action::SetupDryRun => std::process::exit(setup::run_setup_dry_run()),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        cli::Action::Doctor => std::process::exit(doctor::run_doctor()),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        cli::Action::Uninstall {
+            dry_run,
+            purge,
+            yes,
+        } => std::process::exit(uninstall::run_uninstall(uninstall::Opts {
+            dry_run,
+            purge,
+            yes,
+        })),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        cli::Action::Doctor | cli::Action::Uninstall { .. } => {
+            eprintln!("oxsh: --doctor and --uninstall are not supported on this platform");
+            std::process::exit(1);
+        }
         cli::Action::Command { script, args } => Some((script, args)),
         cli::Action::Interactive => None,
     };
@@ -324,12 +372,26 @@ fn print_usage() {
     println!("  oxsh --init             Generate default config (~/.oxshrc)");
     println!("  oxsh --init-force       Overwrite existing config (the old one is saved as <config>.bak.<UTC time> first)");
     println!("  oxsh --setup            First-time setup: config + /etc/shells (sudo; root-owned path only)");
+    println!("  oxsh --setup --dry-run  Print what --setup would do; change nothing, no sudo");
+    println!(
+        "  oxsh --doctor           Read-only health check of the install (exit 0 = healthy, 1 = problems)"
+    );
+    println!("  oxsh --uninstall [--dry-run] [--purge] [--yes]");
+    println!(
+        "                          Remove this binary and its /etc/shells line (sudo where needed);"
+    );
+    println!(
+        "                          refuses while oxsh is your login shell; --purge also removes the"
+    );
+    println!("                          config and history (each is backed up first)");
     println!("  oxsh --version          Show version");
     println!("  oxsh --help             Show this help");
     println!();
-    println!("Options are read only before the -c script; --init, --init-force and");
-    println!("--setup are accepted only as the sole argument. They exit non-zero when a");
-    println!("step fails; --setup refuses user-writable or temporary binary paths.");
+    println!("Options are read only before the -c script. --init, --init-force, --setup,");
+    println!("--doctor and --uninstall must be the only action (--dry-run goes with --setup or");
+    println!("--uninstall; --purge and --yes only with --uninstall). They exit 0 on success, 1");
+    println!("when a step fails or is refused, 2 for a usage error. --setup refuses user-writable");
+    println!("or temporary binary paths.");
     println!();
     println!("CONFIG:");
     println!("  Linux/macOS:  ~/.oxshrc");

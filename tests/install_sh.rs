@@ -26,6 +26,20 @@ fn host_tool(name: &str) -> PathBuf {
     panic!("host tool {name} not found");
 }
 
+/// Executing a file this process just wrote can fail with ETXTBSY when another
+/// test thread forked while it was still open for writing; a retry succeeds.
+fn output_retry(c: &mut Command) -> Output {
+    for _ in 0..200 {
+        match c.output() {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other.unwrap(),
+        }
+    }
+    c.output().unwrap()
+}
+
 fn write_exec(path: &Path, body: &str) {
     std::fs::write(path, body).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -131,6 +145,23 @@ impl Setup {
         extra: &[(&str, &str)],
         without_stub: &[&str],
     ) -> Output {
+        output_retry(&mut self.command(interpreter, cwd, rustc, extra, without_stub))
+    }
+    /// `install.sh ARGS...` with the default environment of [`Setup::run`].
+    fn run_args(&self, args: &[&str], extra: &[(&str, &str)], without_stub: &[&str]) -> Output {
+        output_retry(
+            self.command("/bin/bash", &self.repo, "1.100.1", extra, without_stub)
+                .args(args),
+        )
+    }
+    fn command(
+        &self,
+        interpreter: &str,
+        cwd: &Path,
+        rustc: &str,
+        extra: &[(&str, &str)],
+        without_stub: &[&str],
+    ) -> Command {
         // Per-run PATH: the stubs minus the ones the test removes, then the tools.
         let stubs = self.root.path().join("stubs-run");
         let _ = std::fs::remove_dir_all(&stubs);
@@ -142,8 +173,8 @@ impl Setup {
                 std::fs::copy(entry.path(), stubs.join(&name)).unwrap();
             }
         }
-        Command::new(interpreter)
-            .arg(self.repo.join("install.sh"))
+        let mut c = Command::new(interpreter);
+        c.arg(self.repo.join("install.sh"))
             .current_dir(cwd)
             .env_clear()
             .env(
@@ -153,9 +184,8 @@ impl Setup {
             .env("HOME", &self.home)
             .env("LOG", &self.log)
             .env("FAKE_RUSTC_VERSION", rustc)
-            .envs(extra.iter().copied())
-            .output()
-            .unwrap()
+            .envs(extra.iter().copied());
+        c
     }
     fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap()
@@ -504,4 +534,267 @@ fn rust_versions_with_leading_zeros_are_compared_as_decimals() {
     let o = s.run("1.088.0", &[("INSTALL_DIR", dest.to_str().unwrap())], &[]);
     assert_eq!(rc(&o), 0, "{}", text(&o));
     assert!(!text(&o).contains("value too great"), "{}", text(&o));
+}
+
+// ── PR-I3: --help, --dry-run, --uninstall ─────────────────────────────
+
+/// A fake installed `oxsh` that records how it was called.
+const FAKE_INSTALLED: &str =
+    "#!/bin/sh\necho \"installed-oxsh $*\" >> \"$LOG\"\nexit \"${FAKE_UNINSTALL_RC:-0}\"\n";
+
+fn install_fake(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join("oxsh");
+    write_exec(&p, FAKE_INSTALLED);
+    p
+}
+
+#[test]
+fn help_exits_zero_and_changes_nothing() {
+    for flag in ["--help", "-h"] {
+        let s = setup();
+        let o = s.run_args(&[flag], &[], &["cargo", "rustc", "sudo"]);
+        let t = text(&o);
+        assert_eq!(rc(&o), 0, "{t}");
+        assert!(
+            t.contains("--uninstall") && t.contains("--dry-run") && t.contains("INSTALL_DIR"),
+            "{t}"
+        );
+        assert_eq!(s.log(), "");
+    }
+}
+
+#[test]
+fn unknown_arguments_are_a_usage_error_before_anything_runs() {
+    for args in [
+        &["--bogus"][..],
+        &["uninstall"],
+        &["--dry-run", "extra"],
+        &["--purge"],
+        &["--yes"],
+        &["--dry-run", "--purge"],
+        &["--uninstall=1"],
+    ] {
+        let s = setup();
+        let dest = s.root.path().join("bin");
+        let o = s.run_args(args, &[("INSTALL_DIR", dest.to_str().unwrap())], &[]);
+        assert_eq!(rc(&o), 2, "{args:?}: {}", text(&o));
+        assert_eq!(s.log(), "", "{args:?}: nothing ran");
+        assert!(!dest.exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn dry_run_prints_the_steps_and_builds_installs_nothing() {
+    // a user-owned prefix: no sudo anywhere in the plan
+    let s = setup();
+    let dest = s.root.path().join("bin");
+    let o = s.run_args(
+        &["--dry-run"],
+        &[("INSTALL_DIR", dest.to_str().unwrap())],
+        &[],
+    );
+    let t = text(&o);
+    assert_eq!(rc(&o), 0, "{t}");
+    assert!(t.contains("cargo build --release --locked"), "{t}");
+    assert!(t.contains("--init") && !t.contains("sudo install"), "{t}");
+    assert_eq!(s.log(), "", "no cargo, no sudo, no oxsh was run");
+    assert!(!dest.exists());
+    assert!(!s.repo.join("target").exists());
+    // a protected prefix: the plan names sudo, and still does not call it
+    if let Some(dir) = read_only_dir(&s) {
+        let o = s.run_args(
+            &["--dry-run"],
+            &[("INSTALL_DIR", dir.to_str().unwrap())],
+            &[],
+        );
+        let t = text(&o);
+        assert_eq!(rc(&o), 0, "{t}");
+        assert!(
+            t.contains("sudo install -m 755") && t.contains("--setup"),
+            "{t}"
+        );
+        assert_eq!(s.log(), "");
+        assert!(!dir.join("oxsh").exists());
+    }
+}
+
+#[test]
+fn dry_run_still_refuses_an_old_rust_and_a_missing_sudo() {
+    let s = setup();
+    let dest = s.root.path().join("bin");
+    let o = s
+        .command(
+            "/bin/bash",
+            &s.repo,
+            "1.70.0",
+            &[("INSTALL_DIR", dest.to_str().unwrap())],
+            &[],
+        )
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert_eq!(rc(&o), 1, "{}", text(&o));
+    assert!(text(&o).contains("1.88"), "{}", text(&o));
+    if let Some(dir) = read_only_dir(&s) {
+        let o = s.run_args(
+            &["--dry-run"],
+            &[("INSTALL_DIR", dir.to_str().unwrap())],
+            &["sudo"],
+        );
+        assert_eq!(rc(&o), 1, "{}", text(&o));
+        assert!(text(&o).contains("sudo is not available"), "{}", text(&o));
+    }
+}
+
+#[test]
+fn a_missing_sudo_is_found_before_the_build_not_after() {
+    let s = setup();
+    let Some(dir) = read_only_dir(&s) else { return };
+    let o = s.run(
+        "1.100.1",
+        &[("INSTALL_DIR", dir.to_str().unwrap())],
+        &["sudo"],
+    );
+    assert_eq!(rc(&o), 1, "{}", text(&o));
+    assert!(
+        !s.log().contains("cargo build"),
+        "the build must not start: {}",
+        s.log()
+    );
+}
+
+/// U20: the wrapper runs the installed binary with the same flags.
+#[test]
+fn uninstall_runs_the_installed_binary_with_the_flags_given() {
+    for (args, want) in [
+        (&["--uninstall"][..], "--uninstall"),
+        (&["--uninstall", "--dry-run"], "--uninstall --dry-run"),
+        (
+            &["--uninstall", "--yes", "--purge"],
+            "--uninstall --purge --yes",
+        ),
+        (
+            &["--purge", "--uninstall", "--dry-run", "--yes"],
+            "--uninstall --dry-run --purge --yes",
+        ),
+    ] {
+        let s = setup();
+        let dir = s.root.path().join("with space").join("it's");
+        install_fake(&dir);
+        let o = s.run_args(
+            args,
+            &[("INSTALL_DIR", dir.to_str().unwrap())],
+            &["cargo", "rustc", "sudo"],
+        );
+        assert_eq!(rc(&o), 0, "{args:?}: {}", text(&o));
+        assert_eq!(s.log().trim(), format!("installed-oxsh {want}"), "{args:?}");
+    }
+}
+
+#[test]
+fn uninstall_passes_the_exit_status_of_the_binary_through() {
+    let s = setup();
+    let dir = s.root.path().join("bin");
+    install_fake(&dir);
+    let o = s.run_args(
+        &["--uninstall", "--yes"],
+        &[
+            ("INSTALL_DIR", dir.to_str().unwrap()),
+            ("FAKE_UNINSTALL_RC", "1"),
+        ],
+        &[],
+    );
+    assert_eq!(rc(&o), 1);
+}
+
+/// U22: no cargo, no rustc, no sudo are needed (or touched) to uninstall.
+#[test]
+fn uninstall_needs_no_toolchain() {
+    let s = setup();
+    let dir = s.root.path().join("bin");
+    install_fake(&dir);
+    let o = s.run_args(
+        &["--uninstall", "--yes"],
+        &[("INSTALL_DIR", dir.to_str().unwrap())],
+        &["cargo", "rustc", "sudo"],
+    );
+    assert_eq!(rc(&o), 0, "{}", text(&o));
+    assert!(
+        !s.log().contains("cargo") && !s.log().contains("sudo"),
+        "{}",
+        s.log()
+    );
+}
+
+#[test]
+fn uninstall_without_an_installed_binary_or_with_a_symlink_is_refused() {
+    let s = setup();
+    let dir = s.root.path().join("bin");
+    std::fs::create_dir(&dir).unwrap();
+    let o = s.run_args(
+        &["--uninstall", "--yes"],
+        &[("INSTALL_DIR", dir.to_str().unwrap())],
+        &[],
+    );
+    assert_eq!(rc(&o), 1, "{}", text(&o));
+    assert!(text(&o).contains("no oxsh found at"), "{}", text(&o));
+    assert_eq!(s.log(), "");
+    // a symlink is never followed by the wrapper
+    let real = install_fake(&s.root.path().join("elsewhere"));
+    std::os::unix::fs::symlink(&real, dir.join("oxsh")).unwrap();
+    let o = s.run_args(
+        &["--uninstall", "--yes"],
+        &[("INSTALL_DIR", dir.to_str().unwrap())],
+        &[],
+    );
+    assert_eq!(rc(&o), 1, "{}", text(&o));
+    assert!(text(&o).contains("is a symlink"), "{}", text(&o));
+    assert_eq!(s.log(), "");
+    assert!(real.exists());
+}
+
+#[test]
+fn uninstall_as_root_is_refused_like_install() {
+    let s = setup();
+    let dir = s.root.path().join("bin");
+    install_fake(&dir);
+    write_exec(&s.stubs.join("id"), "#!/bin/sh\necho 0\n");
+    let o = s.run_args(
+        &["--uninstall", "--yes"],
+        &[("INSTALL_DIR", dir.to_str().unwrap())],
+        &[],
+    );
+    assert_eq!(rc(&o), 1, "{}", text(&o));
+    assert_eq!(s.log(), "");
+}
+
+#[test]
+fn every_tilde_install_dir_is_refused_not_just_the_bare_one() {
+    for d in ["~", "~/bin", "~root/bin", "~nobody", "~+/x"] {
+        for args in [&[][..], &["--dry-run"], &["--uninstall"]] {
+            let s = setup();
+            let o = s.run_args(args, &[("INSTALL_DIR", d)], &[]);
+            assert_eq!(rc(&o), 1, "{d} {args:?}: {}", text(&o));
+            assert!(text(&o).contains('~'), "{d}: {}", text(&o));
+            assert_eq!(s.log(), "");
+            assert!(
+                !s.repo.join(d).exists() && !s.repo.join("~").exists(),
+                "{d}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_relative_install_dir_works_for_uninstall_too() {
+    let s = setup();
+    install_fake(&s.repo.join("rel"));
+    let o = s.run_args(&["--uninstall", "--yes"], &[("INSTALL_DIR", "rel")], &[]);
+    assert_eq!(rc(&o), 0, "{}", text(&o));
+    assert!(
+        s.log().contains("installed-oxsh --uninstall --yes"),
+        "{}",
+        s.log()
+    );
 }

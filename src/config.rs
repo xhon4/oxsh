@@ -222,7 +222,7 @@ pub fn init_config_with_legacy(
                 path.display(),
                 legacy.display()
             );
-            eprintln!("To move to the new location first, copy it:");
+            eprintln!("To switch to the new location first, copy it:");
             eprintln!("  {migrate}");
             eprintln!("then run oxsh --init-force again if you still want the default file.");
             return ConfigOutcome::Failed;
@@ -239,6 +239,107 @@ pub fn init_config_with_legacy(
         return ConfigOutcome::AlreadyExists(legacy.to_path_buf());
     }
     init_config_at(path, force)
+}
+
+/// `Some(why)` when something that is not a regular file (a directory, FIFO,
+/// socket, device, or a symlink to one) is at `path`; shared by `--init` and
+/// its dry run so both say the same thing.
+fn not_a_config_file(path: &std::path::Path) -> Option<String> {
+    let m = std::fs::metadata(path).ok()?;
+    if m.is_file() {
+        return None;
+    }
+    let link = std::fs::symlink_metadata(path).is_ok_and(|l| l.file_type().is_symlink());
+    Some(format!(
+        "{} is {}{}, not a config file; move or remove it, then run oxsh --init again",
+        path.display(),
+        if link { "a symlink to " } else { "" },
+        describe_file_type(&m.file_type()),
+    ))
+}
+
+fn dangling_link_message(path: &std::path::Path) -> String {
+    format!(
+        "{} is a symlink to a missing file; not writing through it (fix or remove the link)",
+        path.display()
+    )
+}
+
+/// What `--init` / `--setup` would do about the config, decided without
+/// writing anything (`--setup --dry-run`). Mirrors
+/// [`init_config_with_legacy`] with `force == false`; a test runs both on a
+/// matrix of states.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitPlan {
+    /// Would write the default config (creating `create_dir` first, if any).
+    Write {
+        path: PathBuf,
+        create_dir: Option<PathBuf>,
+    },
+    /// A config is there; it would be left alone.
+    KeepExisting(PathBuf),
+    /// A legacy config is in use; nothing would be written (`migrate` is the
+    /// `cp` that moves to the new location).
+    Legacy { legacy: PathBuf, migrate: String },
+    /// Would fail, for this reason.
+    Blocked(String),
+}
+
+pub fn plan_init(path: &std::path::Path, legacy: Option<&std::path::Path>) -> InitPlan {
+    let missing = matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if missing
+        && let Some(legacy) = legacy
+        && std::fs::metadata(legacy).is_ok_and(|m| m.is_file())
+    {
+        return InitPlan::Legacy {
+            legacy: legacy.to_path_buf(),
+            migrate: migrate_command(legacy, path),
+        };
+    }
+    if let Some(why) = not_a_config_file(path) {
+        return InitPlan::Blocked(why);
+    }
+    match std::fs::metadata(path) {
+        Ok(_) => return InitPlan::KeepExisting(path.to_path_buf()),
+        Err(_) if std::fs::symlink_metadata(path).is_ok() => {
+            return InitPlan::Blocked(dangling_link_message(path));
+        }
+        Err(_) => {}
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let create_dir = parent.filter(|p| !p.exists()).map(|p| p.to_path_buf());
+    // The directory that must be writable: the parent, or the nearest
+    // existing ancestor when it would be created.
+    let probe = parent.and_then(|p| p.ancestors().find(|a| a.exists()));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(dir) = probe
+        && !crate::setup::sys_writable(dir)
+    {
+        return InitPlan::Blocked(format!(
+            "cannot write {}: {} is not writable",
+            path.display(),
+            dir.display()
+        ));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = probe;
+    InitPlan::Write {
+        path: path.to_path_buf(),
+        create_dir,
+    }
+}
+
+/// [`plan_init`] for the real destination.
+pub fn plan_init_default() -> InitPlan {
+    match default_config_destination() {
+        Some(path) => plan_init(&path, legacy_config_path().as_deref()),
+        None => InitPlan::Blocked(
+            "cannot determine your home directory; no config would be written".to_string(),
+        ),
+    }
 }
 
 /// The `cp` command (for a POSIX shell) that copies the legacy config to the
@@ -272,16 +373,8 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
     // not exist. A directory, FIFO, socket or device is not a config: report it
     // instead of calling it "already exists", and never open it for writing
     // (opening a FIFO for writing would block forever).
-    if let Ok(m) = std::fs::metadata(path)
-        && !m.is_file()
-    {
-        let link = std::fs::symlink_metadata(path).is_ok_and(|l| l.file_type().is_symlink());
-        eprintln!(
-            "oxsh: {} is {}{}, not a config file; move or remove it, then run oxsh --init again",
-            path.display(),
-            if link { "a symlink to " } else { "" },
-            describe_file_type(&m.file_type()),
-        );
+    if let Some(why) = not_a_config_file(path) {
+        eprintln!("oxsh: {why}");
         return ConfigOutcome::Failed;
     }
 
@@ -316,10 +409,7 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
                 .is_ok_and(|m| m.file_type().is_symlink())
                 && !path.exists();
             if dangling {
-                eprintln!(
-                    "oxsh: {} is a symlink to a missing file; not writing through it (fix or remove the link)",
-                    path.display()
-                );
+                eprintln!("oxsh: {}", dangling_link_message(path));
                 return ConfigOutcome::Failed;
             }
             // A regular file (checked above): the user's config, left alone.
@@ -334,6 +424,20 @@ pub fn init_config_at(path: &std::path::Path, force: bool) -> ConfigOutcome {
             return ConfigOutcome::Failed;
         }
     };
+
+    // A hostile umask (0777) must not leave the owner without access to the
+    // file they just asked for: ask for at least rw for the owner (fchmod on
+    // the open file). A normal umask (022, 077) is respected as it is.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = file.metadata() {
+            let mode = m.permissions().mode();
+            if mode & 0o600 != 0o600 {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(mode | 0o600));
+            }
+        }
+    }
 
     match file.write_all(default_config_content().as_bytes()) {
         Ok(()) => {
@@ -391,6 +495,17 @@ pub fn backup_existing(path: &std::path::Path, stamp: &str) -> Result<PathBuf, S
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("cannot create {}: {e}", target.display())),
         };
+        // `mode(0o600)` is masked by the umask (`umask 0777` would leave 0000):
+        // fix the mode on the open file itself (fchmod), before any data.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = dst.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                drop(dst);
+                let _ = std::fs::remove_file(&target); // created just now by this call
+                return Err(format!("cannot set the mode of {}: {e}", target.display()));
+            }
+        }
         let copied = std::io::copy(&mut src, &mut dst).and_then(|n| dst.sync_all().map(|()| n));
         let verified = match copied {
             Ok(n) if n == src_len => dst.metadata().map(|m| m.len() == n).unwrap_or(false),
@@ -411,6 +526,11 @@ pub fn backup_existing(path: &std::path::Path, stamp: &str) -> Result<PathBuf, S
         "{name}.bak.{stamp} and its 99 numbered variants already exist in {}",
         dir.display()
     ))
+}
+
+/// `YYYYMMDDTHHMMSS` (UTC) for now.
+pub fn now_stamp() -> String {
+    utc_stamp(now_secs())
 }
 
 fn now_secs() -> u64 {
@@ -493,7 +613,10 @@ fn config_file_path() -> PathBuf {
     if let Some(config_dir) = dirs::config_dir() {
         let legacy = config_dir.join("oxsh").join("config.toml");
         if legacy.exists() {
-            eprintln!("oxsh: hint: move {} to ~/.oxshrc", legacy.display());
+            eprintln!(
+                "oxsh: hint: copy {} to ~/.oxshrc to switch to the new location",
+                legacy.display()
+            );
             return legacy;
         }
     }
@@ -1042,5 +1165,133 @@ mod init_tests {
             format!("{}\n", &rest[open..close]),
             include_str!("defaults/config_linux.toml")
         );
+    }
+}
+
+/// S7: `--setup --dry-run` must announce what the real `--init` / `--setup`
+/// config step then does. Both run on the same states.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod plan_cross_check {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    type Prep = fn(&std::path::Path, &std::path::Path);
+
+    fn write(p: &std::path::Path, s: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    }
+
+    #[test]
+    fn the_plan_matches_the_real_outcome_on_every_config_state() {
+        // (name, prepare(path, legacy))
+        let states: Vec<(&str, Prep)> = vec![
+            ("missing", |_p, _l| {}),
+            ("regular file", |p, _| write(p, "x = 1\n")),
+            ("empty file", |p, _| write(p, "")),
+            ("directory", |p, _| std::fs::create_dir_all(p).unwrap()),
+            ("fifo", |p, _| {
+                let st = std::process::Command::new("mkfifo")
+                    .arg(p)
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }),
+            ("dangling link", |p, _| {
+                std::os::unix::fs::symlink(p.with_file_name("nowhere"), p).unwrap();
+            }),
+            ("link to a file", |p, _| {
+                let t = p.with_file_name("target");
+                write(&t, "x = 1\n");
+                std::os::unix::fs::symlink(&t, p).unwrap();
+            }),
+            ("link to a directory", |p, _| {
+                let t = p.with_file_name("tdir");
+                std::fs::create_dir_all(&t).unwrap();
+                std::os::unix::fs::symlink(&t, p).unwrap();
+            }),
+            ("legacy only", |_p, l| write(l, "y = 2\n")),
+            ("legacy and new", |p, l| {
+                write(l, "y = 2\n");
+                write(p, "x = 1\n");
+            }),
+            ("legacy is a directory", |_p, l| {
+                std::fs::create_dir_all(l).unwrap()
+            }),
+        ];
+        for (name, prep) in states {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("home").join(".oxshrc");
+            let legacy = d.path().join("cfg").join("oxsh").join("config.toml");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            prep(&path, &legacy);
+            let before = |p: &std::path::Path| {
+                // never read a FIFO (it would block): a regular file's bytes, else its type
+                match std::fs::metadata(p) {
+                    Ok(m) if m.is_file() => Some(std::fs::read(p).unwrap()),
+                    Ok(m) => Some(format!("{:?}", m.file_type()).into_bytes()),
+                    Err(_) => None,
+                }
+            };
+            let (b_path, b_legacy) = (before(&path), before(&legacy));
+
+            let plan = plan_init(&path, Some(&legacy));
+            // the plan itself wrote nothing
+            assert_eq!(
+                (before(&path), before(&legacy)),
+                (b_path, b_legacy),
+                "{name}"
+            );
+
+            let real = init_config_with_legacy(&path, Some(&legacy), false);
+            match (&plan, &real) {
+                (InitPlan::Write { path: p, .. }, ConfigOutcome::Written(w)) => {
+                    assert_eq!(p, w, "{name}")
+                }
+                (InitPlan::KeepExisting(p), ConfigOutcome::AlreadyExists(w)) => {
+                    assert_eq!(p, w, "{name}")
+                }
+                (InitPlan::Legacy { legacy: l, .. }, ConfigOutcome::AlreadyExists(w)) => {
+                    assert_eq!(l, w, "{name}")
+                }
+                (InitPlan::Blocked(_), ConfigOutcome::Failed) => {}
+                _ => panic!("{name}: plan {plan:?} but the real run gave {real:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_parent_directory_is_planned_and_created() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a").join("b").join(".oxshrc");
+        match plan_init(&path, None) {
+            InitPlan::Write {
+                create_dir: Some(c),
+                ..
+            } => assert_eq!(c, d.path().join("a").join("b")),
+            other => panic!("{other:?}"),
+        }
+        assert!(!d.path().join("a").exists());
+        assert!(matches!(
+            init_config_with_legacy(&path, None, false),
+            ConfigOutcome::Written(_)
+        ));
+    }
+
+    #[test]
+    fn an_unwritable_directory_is_blocked_in_the_plan_and_fails_for_real() {
+        if crate::setup::sys_euid() == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("ro");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let path = dir.join(".oxshrc");
+        let plan = plan_init(&path, None);
+        let real = init_config_with_legacy(&path, None, false);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(plan, InitPlan::Blocked(_)), "{plan:?}");
+        assert_eq!(real, ConfigOutcome::Failed);
     }
 }
