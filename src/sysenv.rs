@@ -71,17 +71,63 @@ pub fn find_in_path(name: &str, path_env: &str) -> bool {
     })
 }
 
+/// Find `name` in the absolute, non-empty `PATH` entries only. An empty entry
+/// means "the current directory" to `execvp`, and a relative one depends on
+/// where oxsh was started: neither may decide which `id`/`getent`/`sudo` runs.
+/// A name with a `/` is taken as it is (it must be absolute).
+pub fn resolve_program(name: &str, path_env: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains('/') {
+        let p = Path::new(name);
+        return (p.is_absolute() && is_executable(p)).then(|| p.to_path_buf());
+    }
+    path_env
+        .split(':')
+        .filter(|d| d.starts_with('/'))
+        .map(|d| Path::new(d).join(name))
+        .find(|p| is_executable(p))
+}
+
 /// Run a read-only helper and return its stdout when it exits 0 in time.
+///
+/// The helper starts in `/` and with `RUSTUP_AUTO_INSTALL=0`: a rustup shim
+/// (`rustc --version`) otherwise reads `rust-toolchain.toml` from the current
+/// directory and may download and install a toolchain, which a read-only check
+/// must never cause. stdout is drained by a thread while we wait, so a helper
+/// that prints more than a pipe buffer neither stalls nor gets killed.
 pub fn capture_program(cmd: &str, args: &[&str]) -> Result<String, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(cmd)
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let program =
+        resolve_program(cmd, &path_env).ok_or_else(|| format!("cannot run {cmd}: not found"))?;
+    let mut child = Command::new(&program)
         .args(args)
+        .current_dir("/")
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+    let mut so = child.stdout.take().expect("stdout is piped");
+    let reader = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match so.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    // keep at most 1 MiB; keep draining so the helper never blocks
+                    let room = (1usize << 20).saturating_sub(kept.len());
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+        }
+        kept
+    });
     let deadline = std::time::Instant::now() + CAPTURE_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -92,6 +138,7 @@ pub fn capture_program(cmd: &str, args: &[&str]) -> Result<String, String> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                // a grandchild may still hold the pipe: do not wait for the reader
                 return Err(format!("{cmd} did not answer within {CAPTURE_TIMEOUT:?}"));
             }
             Err(e) => return Err(format!("{cmd}: {e}")),
@@ -100,11 +147,61 @@ pub fn capture_program(cmd: &str, args: &[&str]) -> Result<String, String> {
     if !status.success() {
         return Err(format!("{cmd} failed ({status})"));
     }
-    let mut out = Vec::new();
-    if let Some(mut so) = child.stdout.take() {
-        let _ = so.by_ref().take(1 << 20).read_to_end(&mut out);
-    }
+    let out = reader.join().unwrap_or_default();
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn helpers_start_in_the_root_directory_with_no_rustup_auto_install() {
+        let out =
+            capture_program("/bin/sh", &["-c", "pwd; echo \"$RUSTUP_AUTO_INSTALL\""]).unwrap();
+        assert_eq!(out, "/\n0\n");
+    }
+
+    #[test]
+    fn a_helper_with_a_lot_of_output_is_neither_stalled_nor_killed() {
+        let t = std::time::Instant::now();
+        let out =
+            capture_program("/bin/sh", &["-c", "head -c 3000000 /dev/zero | tr '\\0' x"]).unwrap();
+        assert_eq!(out.len(), 1 << 20, "capped at 1 MiB");
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn failing_and_missing_helpers_are_errors() {
+        assert!(capture_program("/bin/sh", &["-c", "exit 3"]).is_err());
+        assert!(capture_program("/nonexistent/prog", &[]).is_err());
+        assert!(capture_program("relative/prog", &[]).is_err());
+    }
+
+    #[test]
+    fn programs_are_found_only_in_absolute_path_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let tool = d.path().join("mytool");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let abs = d.path().to_string_lossy().into_owned();
+        assert_eq!(resolve_program("mytool", &abs), Some(tool.clone()));
+        assert_eq!(resolve_program("mytool", &format!("::{abs}")), Some(tool));
+        // an empty entry (the current directory) and a relative one are skipped
+        for p in ["", ":", "relative/bin", ".", "bin:"] {
+            assert_eq!(resolve_program("sh_not_here_xyz", p), None, "{p:?}");
+        }
+        // a relative entry that DOES lead to the tool from the current
+        // directory (cwd -> up to / -> down to the tool) must not be searched
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+        let rel = format!("{up}{}", abs.trim_start_matches('/'));
+        assert!(is_executable(&Path::new(&rel).join("mytool")), "{rel}");
+        assert_eq!(resolve_program("mytool", &rel), None);
+        assert_eq!(resolve_program("mytool", &format!("./{rel}:")), None);
+        assert_eq!(resolve_program("", &abs), None);
+        assert_eq!(resolve_program("../x", &abs), None);
+    }
 }
 
 /// The real machine (read-only).
