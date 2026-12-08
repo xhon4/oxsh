@@ -1,4 +1,4 @@
-//! `oxsh --set-login-shell [--dry-run] [--yes]` (spec `install/pr-i4-spec.md`, v2).
+//! `oxsh --set-login-shell [--dry-run] [--yes]` (spec `install/pr-i4-spec.md`, v4).
 //!
 //! Makes oxsh the login shell of the current user, but only after every check
 //! passed and the user confirmed, and only by running a `chsh` found at a fixed
@@ -384,14 +384,22 @@ fn check_written_path(
     Ok(())
 }
 
-/// 7. The binary starts with `-l` and runs one `-c` command.
+/// At most 2000 characters of what the probe printed, then how much more.
+fn shorten(s: &str) -> String {
+    const MAX: usize = 2000;
+    let n = s.chars().count();
+    if n <= MAX {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(MAX).collect();
+    format!("{head}... ({} more characters)", n - MAX)
+}
+
+/// 8. The binary accepts `-l` and runs one `-c` command.
 fn probe(exec: &dyn Exec, binary: &Path, text: &str) -> Result<(), Refused> {
     let r = exec.probe(binary).map_err(|e| {
         refuse(
-            format!(
-                "could not test {} as a login shell ({e}); nothing was changed",
-                esc(text)
-            ),
+            format!("could not test {} ({e}); nothing was changed", esc(text)),
             &[],
         )
     })?;
@@ -402,15 +410,15 @@ fn probe(exec: &dyn Exec, binary: &Path, text: &str) -> Result<(), Refused> {
         Some(c) => format!("exit status {c}"),
         None => "killed by a signal".to_string(),
     };
-    let out = esc(&String::from_utf8_lossy(&r.stdout));
-    let err = esc(&String::from_utf8_lossy(&r.stderr));
+    let out = shorten(&esc(&String::from_utf8_lossy(&r.stdout)));
+    let err = shorten(&esc(&String::from_utf8_lossy(&r.stderr)));
     what.push_str(&format!(", stdout {out:?}"));
     if !err.is_empty() {
         what.push_str(&format!(", stderr {err:?}"));
     }
     Err(refuse(
         format!(
-            "{} did not start cleanly as a login shell with a command ({what}); nothing was changed",
+            "{} did not start cleanly with `-lc` and a command ({what}); nothing was changed",
             esc(text)
         ),
         &["run `oxsh --doctor` and fix what it reports"],
@@ -418,7 +426,7 @@ fn probe(exec: &dyn Exec, binary: &Path, text: &str) -> Result<(), Refused> {
 }
 
 /// The warning that is always printed.
-pub const NO_SCRIPT_WARNING: &str = "Warning: oxsh cannot run script files yet (`oxsh script.sh` is a usage error), so tools that run `$SHELL script` fail while oxsh is your login shell. Until that exists, the safer choice is to start oxsh from your current shell or point your terminal at it.";
+pub const NO_SCRIPT_WARNING: &str = "Warning: oxsh cannot run script files yet (`oxsh script.sh` is a usage error), so tools that run `$SHELL script` fail while oxsh is your login shell. Commands that arrive on standard input are not run either: `ssh host < script` and `ssh -T host <<EOF` currently do nothing (and still exit 0). Until that exists, the safer choice is to start oxsh from your current shell or point your terminal at it.";
 
 /// How to get the previous shell back.
 pub fn way_back(os: Os, previous: &str, user: &str) -> Vec<String> {
@@ -490,7 +498,9 @@ pub fn run_with(
             }
             wl!(err, "");
             wl!(err, "{NO_SCRIPT_WARNING}");
-            wl!(err, "Nothing was changed.");
+            if !r.why.to_lowercase().contains("nothing was changed") {
+                wl!(err, "Nothing was changed.");
+            }
             return 1;
         }
     };
@@ -577,14 +587,16 @@ pub fn run_with(
 
     // Always report the verified state.
     match db_says_us(sys, os, &plan.binary) {
-        Ok((true, _)) => {
+        Ok((true, now)) => {
             wl!(
                 out,
                 "[ok] the account database now says your login shell is {}",
-                esc(&shell)
+                esc(&now)
             );
-            if let Err(e) = &chsh_result {
-                wl!(out, "     (chsh itself reported: {e})");
+            match &chsh_result {
+                Err(e) => wl!(out, "     (chsh itself reported: {e})"),
+                Ok(c) if *c != 0 => wl!(out, "     (chsh itself exited with status {c})"),
+                Ok(_) => {}
             }
             wl!(out, "It takes effect at your next login.");
             wl!(out, "");
@@ -594,9 +606,7 @@ pub fn run_with(
             0
         }
         Ok((false, now)) => {
-            let now_text = if now.is_empty() {
-                "your login shell is empty in the account database".to_string()
-            } else if now == plan.previous {
+            let now_text = if now == plan.previous {
                 format!("your login shell is still {}", esc(&now))
             } else {
                 format!(
@@ -1613,6 +1623,57 @@ mod tests {
         assert_eq!(calls.len(), 3, "{calls:?}");
         assert!(calls[0].starts_with("probe ") && calls[1].starts_with("probe "));
         assert!(calls[2].contains("chsh -s"));
+    }
+
+    #[test]
+    fn the_warning_names_input_on_standard_input_too() {
+        assert!(NO_SCRIPT_WARNING.contains("ssh host < script"));
+        assert!(NO_SCRIPT_WARNING.contains("standard input"));
+        let (s, db) = machine("/bin/bash");
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert!(r.out.contains("ssh -T host <<EOF"), "{}", r.out);
+    }
+
+    #[test]
+    fn a_probe_refusal_cuts_long_output() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        *x.probe.borrow_mut() = Ok(ProbeResult {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: vec![b'x'; 900_000],
+        });
+        let r = go(&s, &db, &x, opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.len() < 10_000, "{}", r.err.len());
+        assert!(r.err.contains("more characters"), "{}", r.err.len());
+    }
+
+    #[test]
+    fn a_refusal_says_nothing_was_changed_once() {
+        let (mut s, db) = machine("/bin/bash");
+        s.metas.get_mut(Path::new(BIN)).unwrap().uid = 1000;
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(
+            r.err.to_lowercase().matches("nothing was changed").count(),
+            1,
+            "{}",
+            r.err
+        );
+    }
+
+    #[test]
+    fn chsh_exiting_non_zero_but_the_database_naming_oxsh_is_ok_and_says_so() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        *x.chsh.borrow_mut() = Ok(1);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        assert!(
+            r.out.contains("chsh itself exited with status 1"),
+            "{}",
+            r.out
+        );
     }
 
     #[test]

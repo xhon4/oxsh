@@ -148,7 +148,7 @@ Nothing else is needed to use oxsh: it does not have to be your login shell. To 
 
 Only do this once you have used oxsh for a while. Two things to know first:
 
-- oxsh cannot run script files yet (see Known Limitations), so tools that run `$SHELL script` will fail if oxsh is your login shell.
+- oxsh cannot run script files yet (see Known Limitations), so tools that run `$SHELL script` will fail if oxsh is your login shell, and commands sent on standard input (`ssh host < script`, `ssh -T host <<EOF`) are not run either (and the exit status is still 0).
 - A login shell must be listed in `/etc/shells`, and oxsh only registers a binary that nobody but root can replace. `~/.cargo/bin/oxsh` (from `cargo install`) is **refused on purpose**: your user can modify it. Copy it to a root-owned directory first:
 
 ```bash
@@ -173,12 +173,12 @@ oxsh never runs `chsh` on its own: only this explicit flag does, and only after 
 2. this binary passes the login-shell safety rules above (root-owned path, not in your home or a temporary directory, named `oxsh*`);
 3. `/etc/shells` lists exactly this binary (a missing line points you to `oxsh --setup --dry-run`); `/etc/shells` must be a regular file;
 4. your current login shell can be read from the account database (`getent passwd` / `dscl`, never `$SHELL`);
-5. if it is already this oxsh, it says so and stops (exit 0);
-6. the way back exists: your current login shell is an absolute path to a safe, executable shell listed in `/etc/shells`, and not another oxsh;
+5. if it is already this oxsh (the same file, even through another path), it says so and stops (exit 0). This is decided before the next checks, so a missing `chsh` does not matter then;
+6. the way back exists: your current login shell is an absolute path to an executable shell listed in `/etc/shells`, not another oxsh, not `nologin`/`false`/`true`, and every part of that path, links included, is owned by root and not writable by others or by you (a link in your home to `/bin/bash` is refused: you could re-point it);
 7. a trustworthy `chsh` exists at `/usr/bin/chsh` or `/bin/chsh` (never looked up on `PATH`; it must be root-owned and not writable by others or by you);
 8. a probe: this binary is started as `<binary> -lc 'echo -n oxsh-login-probe'` and must exit 0 and print exactly `oxsh-login-probe`. The probe shows that oxsh starts with `-l` and runs a command; it does not prove that an interactive login (login, ssh) works.
 
-Before asking, it always prints the warning that oxsh cannot run script files yet, and, unless your login shell is already this oxsh, the way back (`chsh -s <your previous shell>`, plus the recovery commands). It asks only on a terminal; without a terminal it refuses even with `--yes`, because `chsh` may ask for your password. `--yes` skips the question, never a check. After the confirmation it repeats checks 2-4 (the answer can take a while). Then it runs `chsh -s <this binary>` with your terminal attached.
+Before asking, it always prints the warning that oxsh cannot run script files yet (and does not run commands sent on standard input, such as `ssh host < script`), and, unless your login shell is already this oxsh, the way back (`chsh -s <your previous shell>`, plus the recovery commands). It asks only on a terminal; without a terminal it refuses even with `--yes`, because `chsh` may ask for your password. `--yes` skips the question, never a check. After the confirmation it repeats checks 2-4 and the probe (the answer can take a while); if anything changed it stops before `chsh`. Then it runs `chsh -s <this binary>` with your terminal attached. Ctrl-C while `chsh` runs stops `chsh`, not oxsh: oxsh still reads the account database and tells you what it says.
 
 Afterwards it reads the account database again. Exit status **0** only if it now names this oxsh; otherwise **1**, saying what the database says now (or that it could not be read) and printing the manual command. Dry run: **0** if all checks pass. Usage error: **2**. `--set-login-shell` is one action: combined with anything else it is a usage error, and after `-c SCRIPT` it is plain data.
 
