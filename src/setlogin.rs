@@ -432,7 +432,7 @@ fn probe(exec: &dyn Exec, binary: &Path, text: &str) -> Result<(), Refused> {
 }
 
 /// The warning that is always printed.
-pub const NO_SCRIPT_WARNING: &str = "Warning: oxsh cannot run script files yet (`oxsh script.sh` is a usage error), so tools that run `$SHELL script` fail while oxsh is your login shell. Commands that arrive on standard input are not run either: `ssh host < script` and `ssh -T host <<EOF` currently do nothing (and still exit 0). Until that exists, the safer choice is to start oxsh from your current shell or point your terminal at it.";
+pub const NO_SCRIPT_WARNING: &str = "Warning: oxsh cannot run script files yet (`oxsh script.sh` is a usage error), so tools that run `$SHELL script` fail while oxsh is your login shell. It does not read commands from standard input either: `ssh host < script` and `ssh -T host <<EOF` run nothing, print `oxsh: input error: No such device or address` and still exit 0. Until that exists, the safer choice is to start oxsh from your current shell or point your terminal at it.";
 
 /// How to get the previous shell back.
 pub fn way_back(os: Os, previous: &str, user: &str) -> Vec<String> {
