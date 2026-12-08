@@ -687,3 +687,531 @@ pub fn run_set_login_shell(opts: Opts) -> i32 {
         &mut err,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::Meta;
+    use crate::sysenv::fake::FakeSys;
+    use std::cell::RefCell;
+
+    const BIN: &str = "/usr/local/bin/oxsh";
+
+    /// The account database the fake machine reports; `chsh` can change it.
+    #[derive(Default)]
+    struct DbState {
+        login: String,
+        fail: Option<String>,
+    }
+    type Db = std::rc::Rc<RefCell<DbState>>;
+
+    struct FakeExec {
+        db: Db,
+        probe: RefCell<Result<ProbeResult, String>>,
+        /// exit code or error of chsh
+        chsh: RefCell<Result<i32, String>>,
+        /// what the db says after chsh ran (`None`: leave it)
+        after: Option<String>,
+        /// what chsh does to the machine besides the db (e.g. the login shell changes under us)
+        calls: RefCell<Vec<String>>,
+    }
+    impl FakeExec {
+        fn ok(db: &Db) -> Self {
+            FakeExec {
+                db: db.clone(),
+                probe: RefCell::new(Ok(ProbeResult {
+                    code: Some(0),
+                    stdout: PROBE_TEXT.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })),
+                chsh: RefCell::new(Ok(0)),
+                after: Some(BIN.into()),
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+        fn chsh_ran(&self) -> bool {
+            self.calls().iter().any(|c| c.contains("chsh -s"))
+        }
+    }
+    impl Exec for FakeExec {
+        fn probe(&self, binary: &Path) -> Result<ProbeResult, String> {
+            self.calls.borrow_mut().push(format!("probe {}", binary.display()));
+            self.probe.borrow().clone()
+        }
+        fn chsh(&self, chsh: &Path, shell: &str) -> Result<i32, String> {
+            self.calls
+                .borrow_mut()
+                .push(format!("{} -s {shell}", chsh.display()));
+            if let Some(a) = &self.after {
+                self.db.borrow_mut().login = a.clone();
+            }
+            self.chsh.borrow().clone()
+        }
+    }
+
+    /// A healthy machine: root-owned oxsh in /usr/local/bin, listed in
+    /// /etc/shells, login shell /bin/bash (also listed), root-owned chsh.
+    fn machine(login: &str) -> (FakeSys, Db) {
+        let mut s = FakeSys::default();
+        for d in ["/", "/usr", "/usr/local", "/usr/local/bin", "/bin", "/usr/bin"] {
+            s.root_dir(d);
+        }
+        s.root_file(BIN, 0o755);
+        s.root_file("/bin/bash", 0o755);
+        s.root_file("/usr/bin/chsh", 0o4755);
+        s.execs.insert(BIN.into());
+        s.execs.insert("/bin/bash".into());
+        s.files.insert(
+            SHELLS_FILE.into(),
+            format!("# /etc/shells\n/bin/sh\n/bin/bash\n{BIN}\n").into_bytes(),
+        );
+        s.kinds.insert(SHELLS_FILE.into(), Kind::File);
+        s.metas.insert(
+            SHELLS_FILE.into(),
+            Meta {
+                uid: 0,
+                mode: 0o644,
+                is_dir: false,
+                is_file: true,
+                writable_by_me: false,
+            },
+        );
+        s.euid = 1000;
+        s.programs.insert("id -un".into(), Ok("ana\n".into()));
+        (
+            s,
+            std::rc::Rc::new(RefCell::new(DbState {
+                login: login.to_string(),
+                fail: None,
+            })),
+        )
+    }
+
+    struct Ran {
+        rc: i32,
+        out: String,
+        err: String,
+    }
+
+    /// A Sys that reads the account db from the shared cell.
+    struct DbSys<'a> {
+        inner: &'a FakeSys,
+        db: Db,
+    }
+    impl Sys for DbSys<'_> {
+        fn stat(&self, p: &Path) -> std::io::Result<Meta> {
+            self.inner.stat(p)
+        }
+        fn kind(&self, p: &Path) -> std::io::Result<Kind> {
+            self.inner.kind(p)
+        }
+        fn writable(&self, p: &Path) -> bool {
+            self.inner.writable(p)
+        }
+        fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+            self.inner.canonicalize(p)
+        }
+        fn is_exec(&self, p: &Path) -> bool {
+            self.inner.is_exec(p)
+        }
+        fn read(&self, p: &Path) -> std::io::Result<Vec<u8>> {
+            self.inner.read(p)
+        }
+        fn on_path(&self, name: &str) -> bool {
+            self.inner.on_path(name)
+        }
+        fn capture(&self, cmd: &str, args: &[&str]) -> Result<String, String> {
+            if cmd == "getent" && args == ["passwd", "ana"] {
+                let st = self.db.borrow();
+                if let Some(e) = &st.fail {
+                    return Err(e.clone());
+                }
+                return Ok(format!("ana:x:1000:1000::/home/ana:{}\n", st.login));
+            }
+            self.inner.capture(cmd, args)
+        }
+        fn env(&self, key: &str) -> Option<String> {
+            self.inner.env(key)
+        }
+        fn home(&self) -> Option<PathBuf> {
+            self.inner.home()
+        }
+        fn config_dir(&self) -> Option<PathBuf> {
+            self.inner.config_dir()
+        }
+        fn temp_dirs(&self) -> Vec<PathBuf> {
+            self.inner.temp_dirs()
+        }
+        fn euid(&self) -> u32 {
+            self.inner.euid()
+        }
+    }
+
+    fn go(s: &FakeSys, db: &Db, x: &FakeExec, o: Opts, answer: Option<&str>) -> Ran {
+        let sys = DbSys { inner: s, db: db.clone() };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input = std::io::Cursor::new(answer.unwrap_or("").as_bytes().to_vec());
+        let ans: Option<&mut dyn BufRead> = answer.map(|_| &mut input as &mut dyn BufRead);
+        let rc = run_with(
+            &sys,
+            Os::Linux,
+            x,
+            Path::new(SHELLS_FILE),
+            &Ok(PathBuf::from(BIN)),
+            &o,
+            ans,
+            &mut out,
+            &mut err,
+        );
+        Ran {
+            rc,
+            out: String::from_utf8_lossy(&out).into_owned(),
+            err: String::from_utf8_lossy(&err).into_owned(),
+        }
+    }
+
+    fn opts(dry_run: bool, yes: bool) -> Opts {
+        Opts { dry_run, yes }
+    }
+
+    #[test]
+    fn a_healthy_machine_passes_every_check_in_a_dry_run_and_never_runs_chsh() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(true, false), None);
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        assert!(r.out.contains("All checks passed"), "{}", r.out);
+        assert!(r.out.contains("/usr/bin/chsh -s '/usr/local/bin/oxsh'"), "{}", r.out);
+        assert!(r.out.contains("cannot run script files yet"), "{}", r.out);
+        assert!(r.out.contains("chsh -s '/bin/bash'"), "the way back: {}", r.out);
+        assert_eq!(x.calls(), vec![format!("probe {BIN}")]);
+    }
+
+    #[test]
+    fn without_a_terminal_nothing_runs_even_with_yes() {
+        for yes in [false, true] {
+            let (s, db) = machine("/bin/bash");
+            let x = FakeExec::ok(&db);
+            let r = go(&s, &db, &x, opts(false, yes), None);
+            assert_eq!(r.rc, 1, "yes={yes}: {}{}", r.out, r.err);
+            assert!(r.err.contains("not a terminal"), "{}", r.err);
+            assert!(!x.calls().iter().any(|c| c.contains("chsh")), "{:?}", x.calls());
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_yes_on_a_terminal_goes_ahead() {
+        for (answer, want_chsh) in [("n\n", false), ("\n", false), ("", false), ("y\n", true), ("YES\n", true)] {
+            let (s, db) = machine("/bin/bash");
+            let x = FakeExec::ok(&db);
+            let _ = go(&s, &db, &x, opts(false, false), Some(answer));
+            let ran = x.calls().iter().any(|c| c.contains("chsh"));
+            assert_eq!(ran, want_chsh, "{answer:?}: {:?}", x.calls());
+        }
+    }
+
+    #[test]
+    fn root_is_refused() {
+        let (mut s, db) = machine("/bin/bash");
+        s.euid = 0;
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("not as root"), "{}", r.err);
+        assert!(x.calls().is_empty());
+    }
+
+    #[test]
+    fn a_binary_that_fails_the_policy_is_refused() {
+        let (mut s, db) = machine("/bin/bash");
+        s.metas.get_mut(Path::new(BIN)).unwrap().uid = 1000;
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("cannot be a login shell"), "{}", r.err);
+        assert!(x.calls().is_empty());
+    }
+
+    #[test]
+    fn a_binary_not_listed_in_etc_shells_is_refused_and_points_to_setup() {
+        let (mut s, db) = machine("/bin/bash");
+        s.files
+            .insert(SHELLS_FILE.into(), b"/bin/sh\n/bin/bash\n".to_vec());
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("is not listed in /etc/shells"), "{}", r.err);
+        assert!(r.err.contains("--setup --dry-run"), "{}", r.err);
+    }
+
+    #[test]
+    fn a_commented_or_prefixed_line_in_etc_shells_does_not_count() {
+        for content in [
+            format!("/bin/bash\n#{BIN}\n"),
+            format!("/bin/bash\n/opt{BIN}\n"),
+            format!("/bin/bash\n{BIN}-nightly\n"),
+        ] {
+            let (mut s, db) = machine("/bin/bash");
+            s.files.insert(SHELLS_FILE.into(), content.clone().into_bytes());
+            let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+            assert_eq!(r.rc, 1, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_fifo_or_missing_etc_shells_is_refused() {
+        let (mut s, db) = machine("/bin/bash");
+        s.kinds.insert(SHELLS_FILE.into(), Kind::Other);
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("not a regular file"), "{}", r.err);
+
+        let (mut s, db) = machine("/bin/bash");
+        s.metas.remove(Path::new(SHELLS_FILE));
+        s.kinds.remove(Path::new(SHELLS_FILE));
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("does not exist"), "{}", r.err);
+    }
+
+    #[test]
+    fn an_unknown_login_shell_is_refused() {
+        for e in [
+            "exit 2",
+            "getent did not print exactly one account line",
+            "the account entry has 1 fields instead of 7",
+        ] {
+            let (s, db) = machine("/bin/bash");
+            db.borrow_mut().fail = Some(e.to_string());
+            let x = FakeExec::ok(&db);
+            let r = go(&s, &db, &x, opts(true, false), None);
+            assert_eq!(r.rc, 1, "{e:?}");
+            assert!(r.err.contains("cannot tell"), "{}", r.err);
+        }
+    }
+
+    #[test]
+    fn already_the_login_shell_says_so_and_runs_nothing() {
+        let (s, db) = machine(BIN);
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(false, true), Some("y\n"));
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        assert!(r.out.contains("already this oxsh"), "{}", r.out);
+        assert!(r.out.contains("cannot run script files yet"), "warning is always printed");
+        assert!(x.calls().is_empty(), "{:?}", x.calls());
+    }
+
+    #[test]
+    fn no_safe_way_back_is_refused() {
+        // previous shell not listed
+        let (mut s, db) = machine("/bin/zsh");
+        s.root_file("/bin/zsh", 0o755);
+        s.execs.insert("/bin/zsh".into());
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("is not listed in /etc/shells"), "{}", r.err);
+
+        // previous shell listed but not executable
+        let (s, db) = machine("/bin/sh");
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("not an executable"), "{}", r.err);
+
+        // previous shell is another oxsh
+        let (mut s, db) = machine("/opt/oxsh/oxsh-old");
+        s.files.insert(
+            SHELLS_FILE.into(),
+            format!("/bin/bash\n{BIN}\n/opt/oxsh/oxsh-old\n").into_bytes(),
+        );
+        s.root_file("/opt/oxsh/oxsh-old", 0o755);
+        s.execs.insert("/opt/oxsh/oxsh-old".into());
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("another oxsh"), "{}", r.err);
+
+        // previous shell writable by the user
+        let (mut s, db) = machine("/bin/bash");
+        s.metas.get_mut(Path::new("/bin/bash")).unwrap().writable_by_me = true;
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("is not safe"), "{}", r.err);
+    }
+
+    #[test]
+    fn a_probe_that_fails_refuses() {
+        let cases = [
+            Ok(ProbeResult { code: Some(1), stdout: PROBE_TEXT.as_bytes().to_vec(), stderr: b"boom".to_vec() }),
+            Ok(ProbeResult { code: Some(0), stdout: b"oxsh-login-probe\n".to_vec(), stderr: Vec::new() }),
+            Ok(ProbeResult { code: Some(0), stdout: Vec::new(), stderr: Vec::new() }),
+            Ok(ProbeResult { code: None, stdout: PROBE_TEXT.as_bytes().to_vec(), stderr: Vec::new() }),
+            Err("it did not finish within 5s".to_string()),
+        ];
+        for c in cases {
+            let (s, db) = machine("/bin/bash");
+            let x = FakeExec::ok(&db);
+            *x.probe.borrow_mut() = c.clone();
+            let r = go(&s, &db, &x, opts(true, false), None);
+            assert_eq!(r.rc, 1, "{c:?}: {}{}", r.out, r.err);
+            assert!(
+                r.err.contains("did not start cleanly") || r.err.contains("could not test"),
+                "{c:?}: {}",
+                r.err
+            );
+            assert!(!x.calls().iter().any(|c| c.contains("chsh")));
+        }
+    }
+
+    #[test]
+    fn no_trustworthy_chsh_is_refused() {
+        let (mut s, db) = machine("/bin/bash");
+        s.metas.get_mut(Path::new("/usr/bin/chsh")).unwrap().uid = 1000;
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("no trustworthy `chsh`"), "{}", r.err);
+    }
+
+    #[test]
+    fn a_confirmed_run_changes_the_login_shell_and_reports_the_verified_state() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        assert!(x.chsh_ran());
+        assert_eq!(x.calls().iter().filter(|c| c.contains("chsh -s")).count(), 1);
+        assert!(r.out.contains("the account database now says your login shell is /usr/local/bin/oxsh"), "{}", r.out);
+        // the way back is printed before and after
+        assert_eq!(r.out.matches("chsh -s '/bin/bash'").count(), 2, "{}", r.out);
+        let first_way = r.out.find("To switch back").unwrap();
+        let running = r.out.find("Running:").unwrap();
+        assert!(first_way < running, "{}", r.out);
+    }
+
+    #[test]
+    fn chsh_success_with_an_unchanged_database_is_a_failure() {
+        let (s, db) = machine("/bin/bash");
+        let mut x = FakeExec::ok(&db);
+        x.after = None;
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(r.err.contains("chsh reported success, but"), "{}", r.err);
+        assert!(r.err.contains("is /bin/bash"), "{}", r.err);
+    }
+
+    #[test]
+    fn chsh_failure_and_missing_chsh_report_the_database() {
+        let (s, db) = machine("/bin/bash");
+        let mut x = FakeExec::ok(&db);
+        x.after = None;
+        *x.chsh.borrow_mut() = Ok(1);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("chsh failed (exit status 1)"), "{}", r.err);
+
+        let (s, db) = machine("/bin/bash");
+        let mut x = FakeExec::ok(&db);
+        x.after = None;
+        *x.chsh.borrow_mut() = Err("No such file".into());
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("cannot run chsh"), "{}", r.err);
+    }
+
+    #[test]
+    fn chsh_failure_but_the_database_shows_oxsh_is_still_success() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        *x.chsh.borrow_mut() = Err("Password: authentication failure".into());
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        assert!(r.out.contains("chsh itself reported"), "{}", r.out);
+    }
+
+    #[test]
+    fn an_unreadable_database_after_chsh_is_not_reported_as_done() {
+        let (s, db) = machine("/bin/bash");
+        let mut x = FakeExec::ok(&db);
+        // chsh "succeeds" but afterwards the lookup fails
+        struct BreakDb<'a> {
+            inner: FakeExec,
+            db: &'a Db,
+        }
+        impl Exec for BreakDb<'_> {
+            fn probe(&self, b: &Path) -> Result<ProbeResult, String> {
+                self.inner.probe(b)
+            }
+            fn chsh(&self, c: &Path, sh: &str) -> Result<i32, String> {
+                let r = self.inner.chsh(c, sh);
+                self.db.borrow_mut().fail = Some("getent: timed out".into());
+                r
+            }
+        }
+        let b = BreakDb { inner: FakeExec::ok(&db), db: &db };
+        let _ = &mut x;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let sys = DbSys { inner: &s, db: db.clone() };
+        let mut input = std::io::Cursor::new(Vec::new());
+        let rc = run_with(
+            &sys, Os::Linux, &b, Path::new(SHELLS_FILE), &Ok(PathBuf::from(BIN)),
+            &opts(false, true), Some(&mut input), &mut out, &mut err,
+        );
+        assert_eq!(rc, 1);
+        let e = String::from_utf8_lossy(&err);
+        assert!(e.contains("cannot re-read the account database"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("fake-oxsh");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn the_probe_reports_exit_status_stdout_and_stderr() {
+        let d = tempfile::tempdir().unwrap();
+        let p = script(d.path(), "echo -n oxsh-login-probe; echo oops >&2");
+        let r = RealExec.probe(&p).unwrap();
+        assert_eq!(r.code, Some(0));
+        assert_eq!(r.stdout, b"oxsh-login-probe");
+        assert_eq!(r.stderr, b"oops\n");
+        let p = script(d.path(), "exit 3");
+        assert_eq!(RealExec.probe(&p).unwrap().code, Some(3));
+    }
+
+    #[test]
+    fn the_probe_passes_dash_lc_and_starts_in_the_root_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let p = script(d.path(), "printf '%s|' \"$@\"; pwd");
+        let r = RealExec.probe(&p).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&r.stdout),
+            "-lc|echo -n oxsh-login-probe|/\n"
+        );
+    }
+
+    #[test]
+    fn a_probe_that_hangs_or_leaves_a_process_holding_stdout_is_an_error_not_a_hang() {
+        let d = tempfile::tempdir().unwrap();
+        for body in ["sleep 30", "sleep 30 & echo -n oxsh-login-probe"] {
+            let p = script(d.path(), body);
+            let t = Instant::now();
+            let r = RealExec.probe(&p);
+            assert!(r.is_err(), "{body}: {r:?}");
+            assert!(t.elapsed() < Duration::from_secs(9), "{body}: {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_missing_binary_is_an_error() {
+        assert!(RealExec.probe(Path::new("/nonexistent/oxsh")).is_err());
+    }
+}
