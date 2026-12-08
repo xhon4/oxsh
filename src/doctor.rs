@@ -189,7 +189,12 @@ pub fn diagnose(sys: &dyn Sys, os: Os, binary: &Result<PathBuf, String>) -> Vec<
     };
 
     // ── /etc/shells ────────────────────────────────────────────────────
-    let shells = sys.read(&shells_file);
+    // A FIFO or device there would block `read` forever: look before reading.
+    let shells = if sys.kind(&shells_file).is_ok_and(|k| k == Kind::Other) {
+        Err(std::io::Error::other("it is not a regular file"))
+    } else {
+        sys.read(&shells_file)
+    };
     let mut registered = false;
     let mut policy_reported = false;
     match &shells {
@@ -1339,5 +1344,22 @@ j = "ls; missing_tool"
             );
         }
         assert_eq!(command_word("if true; then x; fi"), None);
+    }
+
+    /// Advocate note: `/etc/shells` as a FIFO must be reported, not read.
+    #[test]
+    fn a_special_file_at_etc_shells_is_reported_without_a_read() {
+        let mut s = healthy();
+        // if it were read, this content would make the doctor say "lists"
+        s.files
+            .insert("/etc/shells".into(), b"/bin/sh\n/bin/bash\n".to_vec());
+        s.kinds.insert("/etc/shells".into(), Kind::Other);
+        let f = run(&s, "/usr/local/bin/oxsh");
+        assert!(
+            f.iter().any(|x| x.text.contains("/etc/shells")
+                && x.text.contains("cannot be read (it is not a regular file)")),
+            "{f:?}"
+        );
+        assert!(!f.iter().any(|x| x.text.contains("lists")), "{f:?}");
     }
 }
