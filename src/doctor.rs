@@ -89,7 +89,7 @@ fn command_word(value: &str) -> Option<&str> {
 }
 
 /// Is the command word `w` something the shell can run?
-fn runnable(sys: &dyn Sys, w: &str, home: Option<&Path>) -> bool {
+fn runnable(sys: &dyn Sys, w: &str, home: Option<&Path>, extra: &[PathBuf]) -> bool {
     if crate::builtins::BUILTIN_NAMES.contains(&w) || crate::structured::is_structured_command(w) {
         return true;
     }
@@ -99,7 +99,8 @@ fn runnable(sys: &dyn Sys, w: &str, home: Option<&Path>) -> bool {
     if w.contains('/') {
         return sys.is_exec(Path::new(w));
     }
-    sys.on_path(w)
+    // directories the config's `path.prepend` puts in front of PATH at startup
+    sys.on_path(w) || extra.iter().any(|d| sys.is_exec(&d.join(w)))
 }
 
 /// `~` / `~/x` with the given home, like the shell does for config paths.
@@ -434,12 +435,28 @@ pub fn diagnose(sys: &dyn Sys, os: Os, binary: &Result<PathBuf, String>) -> Vec<
             sys.config_dir().map(|d| d.join("oxsh").join("config.toml"))
         };
         let legacy_kind = legacy.as_ref().and_then(|l| sys.kind(l).ok());
+        // `exists()` is false for a link whose target is gone: the loader skips it.
+        let dangling = sys.kind(&oxshrc).is_err() && sys.stat(&oxshrc).is_ok();
         let used: Option<PathBuf> = match sys.kind(&oxshrc) {
             Ok(_) => Some(oxshrc.clone()),
             Err(_) if legacy_kind.is_some() => legacy.clone(),
             Err(_) => None,
         };
+        if dangling {
+            out.push(f(
+                Level::Problem,
+                format!(
+                    "{} is a symbolic link to something that does not exist: oxsh ignores it and uses its defaults",
+                    show(&oxshrc)
+                ),
+                &[
+                    "create the file it points to, or remove the link".to_string(),
+                    "then `oxsh --init` writes the default config (it will not write through a dangling link)".to_string(),
+                ],
+            ));
+        }
         match &used {
+            None if dangling => {}
             None => out.push(f(
                 Level::Note,
                 format!(
@@ -457,7 +474,23 @@ pub fn diagnose(sys: &dyn Sys, os: Os, binary: &Result<PathBuf, String>) -> Vec<
                             format!("cannot read the config {}: {}", show(p), esc(&e.to_string())),
                             &["fix its permissions; until then the built-in defaults are used".to_string()],
                         )),
-                        Ok(bytes) => match toml::from_str::<Config>(&String::from_utf8_lossy(&bytes)) {
+                        // The loader reads the file as strict UTF-8; so does this.
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Err(e) => {
+                                out.push(f(
+                                    Level::Problem,
+                                    format!(
+                                        "the config {} is not valid UTF-8 (byte {}): oxsh cannot read it and uses its defaults",
+                                        show(p),
+                                        e.utf8_error().valid_up_to()
+                                    ),
+                                    &[
+                                        "re-save the file as UTF-8 (an editor's \"save with encoding\" option, or `iconv -f <old> -t UTF-8`)".to_string(),
+                                        "or start over: `oxsh --init-force` (it saves the old file as <config>.bak.<UTC time> first)".to_string(),
+                                    ],
+                                ));
+                            }
+                            Ok(text) => match toml::from_str::<Config>(&text) {
                             Ok(c) => {
                                 out.push(f(Level::Ok, format!("config {} parses", show(p)), &[]));
                                 aliases_source = show(p);
@@ -475,6 +508,7 @@ pub fn diagnose(sys: &dyn Sys, os: Os, binary: &Result<PathBuf, String>) -> Vec<
                                     "or start over: `oxsh --init-force` (it saves the old file as <config>.bak.<UTC time> first)".to_string(),
                                 ],
                             )),
+                            },
                         },
                     },
                     Ok(kind) => out.push(f(
@@ -576,6 +610,13 @@ pub fn diagnose(sys: &dyn Sys, os: Os, binary: &Result<PathBuf, String>) -> Vec<
 
     // ── aliases and startup commands ───────────────────────────────────
     if let Some(c) = &cfg {
+        // oxsh puts `path.prepend` (absolute after `~` expansion) in front of
+        // PATH before it runs anything, so a program found there is fine.
+        let prepended: Vec<PathBuf> = home
+            .iter()
+            .flat_map(|h| c.path.prepend.iter().map(move |d| expand_tilde(d, h)))
+            .filter(|d| d.is_absolute())
+            .collect();
         let mut names: Vec<&String> = c.aliases.keys().collect();
         names.sort();
         let mut missing = 0;
@@ -589,7 +630,7 @@ pub fn diagnose(sys: &dyn Sys, os: Os, binary: &Result<PathBuf, String>) -> Vec<
             if w != name && c.aliases.contains_key(w) {
                 continue;
             }
-            if !runnable(sys, w, home.as_deref()) {
+            if !runnable(sys, w, home.as_deref(), &prepended) {
                 missing += 1;
                 out.push(f(
                     Level::Problem,
@@ -608,7 +649,7 @@ pub fn diagnose(sys: &dyn Sys, os: Os, binary: &Result<PathBuf, String>) -> Vec<
         }
         for cmd in &c.on_startup {
             let Some(w) = command_word(cmd) else { continue };
-            if !runnable(sys, w, home.as_deref()) {
+            if !runnable(sys, w, home.as_deref(), &prepended) {
                 missing += 1;
                 out.push(f(
                     Level::Problem,
