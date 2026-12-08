@@ -577,7 +577,9 @@ pub fn run_with(
     // The answer can take a while: check again right before chsh.
     if let Err(r) = plan_recheck(sys, os, exec, shells_file, &plan) {
         wl!(err, "[!!] {}", r.why);
-        wl!(err, "Nothing was changed.");
+        if !r.why.to_lowercase().contains("nothing was changed") {
+            wl!(err, "Nothing was changed.");
+        }
         return 1;
     }
 
@@ -1673,6 +1675,25 @@ mod tests {
             r.out.contains("chsh itself exited with status 1"),
             "{}",
             r.out
+        );
+    }
+
+    #[test]
+    fn a_failed_recheck_after_the_confirmation_says_nothing_was_changed_once() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        *x.probe_later.borrow_mut() = Some(Ok(ProbeResult {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }));
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert_eq!(
+            r.err.to_lowercase().matches("nothing was changed").count(),
+            1,
+            "{}",
+            r.err
         );
     }
 
