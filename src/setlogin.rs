@@ -1948,10 +1948,21 @@ mod chsh_tests {
             d.path(),
             "kill -INT $PPID; kill -QUIT $PPID; sleep 0.2; exit 0",
         );
-        let (i0, q0) = (interrupt_guard::current(2), interrupt_guard::current(3));
+        // Start from a known state: with a lost restore, the first test to run
+        // would leave the handler behind and every later test would take it as
+        // "the original" (the validator's mutant survived for that reason).
+        reset_signals(0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(proc_masks().0 & INT_QUIT_BITS, 0);
         assert_eq!(chsh_retrying(&p, "/x").unwrap(), 0);
-        assert_eq!(interrupt_guard::current(2), i0);
-        assert_eq!(interrupt_guard::current(3), q0);
+        assert_eq!(interrupt_guard::current(2), 0);
+        assert_eq!(interrupt_guard::current(3), 0);
+        #[cfg(target_os = "linux")]
+        {
+            let (cgt, ign) = proc_masks();
+            assert_eq!(cgt & INT_QUIT_BITS, 0, "a handler was left installed");
+            assert_eq!(ign & INT_QUIT_BITS, 0);
+        }
     }
 
     /// Signal numbers in the masks of /proc/self/status (Linux): (caught, ignored).
@@ -2036,6 +2047,7 @@ mod chsh_tests {
         let d = tempfile::tempdir().unwrap();
         // the script interrupts itself; if it inherited SIG_IGN it would go on and exit 0
         let p = script(d.path(), "kill -INT $$; sleep 1; exit 0");
+        reset_signals(0);
         // `sh` run as a non-interactive script keeps SIGINT default unless inherited ignored
         assert_eq!(chsh_retrying(&p, "/x").unwrap(), 128 + 2);
     }
