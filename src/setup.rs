@@ -997,7 +997,9 @@ fn platform_setup_dry_run() -> i32 {
         }
     }
     say!();
-    say!("`oxsh --setup` never runs `chsh`; only `oxsh --set-login-shell` does, after its checks and a confirmation.");
+    say!(
+        "`oxsh --setup` never runs `chsh`; only `oxsh --set-login-shell` does, after its checks and a confirmation."
+    );
     say!("(dry run: nothing was changed, sudo was not called)");
     if ok {
         0

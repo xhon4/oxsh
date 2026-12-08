@@ -400,7 +400,9 @@ fn print_usage() {
         "                          Make this oxsh your login shell, only after every safety check"
     );
     println!("                          passed and you confirmed; prints the way back first (not when it");
-    println!("                          already is your login shell); needs a terminal even with --yes");
+    println!(
+        "                          already is your login shell); needs a terminal even with --yes"
+    );
     println!("  oxsh --version          Show version");
     println!("  oxsh --help             Show this help");
     println!();
