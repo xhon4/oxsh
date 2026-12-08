@@ -164,13 +164,13 @@ On macOS with an Intel Homebrew, `/usr/local/bin` is owned by your user and is r
 
 ### Check the install: `oxsh --doctor`
 
-`oxsh --doctor` is strictly read-only (it writes nothing, creates nothing and never runs `sudo`). It reports, each problem with a `fix:` line:
+`oxsh --doctor` is strictly read-only (it writes nothing, creates nothing and never runs `sudo`; the few helper programs it runs, such as `id`, `getent` and `rustc --version`, start in `/` with `RUSTUP_AUTO_INSTALL=0` and are looked up only in the absolute directories of `PATH`). It reports, each problem with a `fix:` line:
 
 - the binary's path and whether it would pass the login-shell safety rules above;
 - `/etc/shells`: whether this oxsh is listed, plus stale lines (a listed oxsh that no longer exists), unsafe lines (a listed oxsh your user can modify), and duplicates;
 - your login shell, read from the account database (`getent passwd` on Linux, `dscl` on macOS; never from `$SHELL`, which only describes the current session), and whether it is a registered oxsh;
-- the config: whether it parses, whether `~/.oxshrc` hides the older `~/.config/oxsh/config.toml`, and whether the history file can be written;
-- aliases and `on_startup` commands whose program is not installed or not on `PATH` (the first word is checked; builtins, other aliases and absolute paths count);
+- the config: whether it is valid UTF-8 and parses (a file that is not UTF-8 is a problem: oxsh itself would not read it), whether `~/.oxshrc` is a link to nothing, whether `~/.oxshrc` hides the older `~/.config/oxsh/config.toml`, and whether the history file can be written;
+- aliases and `on_startup` commands whose program is not installed or not on `PATH` (the first word is checked; builtins, other aliases, absolute paths and the config's `path.prepend` directories count);
 - the Rust version, only when it is older than the minimum needed to rebuild oxsh.
 
 Each line starts with `[ok]`, `[..]` (a note: information that never changes the exit status; for example a `cargo install` binary that cannot be a login shell, which is normal) or `[!!]` (a problem). Exit status: **0** no problems, **1** at least one `[!!]`, **2** usage error. It is not an auditing tool for the rest of your system; it only looks at oxsh's own files and `/etc/shells`.
@@ -185,12 +185,12 @@ oxsh --uninstall               # asks "Proceed? [y/N]" on a terminal; add --yes 
 ./install.sh --uninstall       # same thing, for the binary at $INSTALL_DIR (default /usr/local/bin)
 ```
 
-1. **Refuses while oxsh is your login shell** (or when your login shell cannot be determined), prints how to switch back (`chsh -s <your previous shell>`; usually `/bin/bash` on Linux and `/bin/zsh` on macOS) and changes nothing. Switch back from a session that stays open, log out and in, and run it again.
+1. **Refuses while oxsh is any account's login shell**: yours, or another user's (it reads the whole account database, `getent passwd` or `dscl . -list /Users UserShell`, and names up to ten accounts). It also refuses when your login shell, or that list, cannot be read: it never guesses. It prints how to switch back (`chsh -s <your previous shell>`; usually `/bin/bash` on Linux and `/bin/zsh` on macOS) and changes nothing. Switch back from a session that stays open, log out and in, and run it again. Accounts that LDAP or another network directory does not list to `getent passwd` cannot be seen: check them yourself on a shared machine.
 2. Removes only the exact line for this binary from `/etc/shells` (with `sudo`: it writes the new file next to it, checks it, and renames it over `/etc/shells`). It will not touch `/etc/shells` if it is a symlink, or if the result would list no shell at all.
-3. Deletes this binary (with `sudo` only when its directory is not yours). A binary in `~/.cargo/bin` or `$CARGO_HOME/bin` is **not** deleted: it prints `cargo uninstall oxsh` and exits 1.
-4. Your config and history stay unless you add `--purge`: then `~/.oxshrc`, the older `~/.config/oxsh/config.toml` and `~/.oxsh_history` are each copied to `<file>.bak.<UTC time>` (private, never overwriting an earlier backup) and only then deleted; if any backup fails, nothing is deleted. A history file you configured somewhere else is never deleted.
+3. Deletes this binary (with `sudo` only when its directory is not yours). A binary in the directory cargo installs into (`$CARGO_HOME/bin` if `CARGO_HOME` is set, otherwise `~/.cargo/bin`) is **not** deleted: it prints `cargo uninstall oxsh` and exits 1 (and `--purge` is skipped, as the plan says).
+4. Your config and history stay unless you add `--purge`: then `~/.oxshrc`, the older `~/.config/oxsh/config.toml` and `~/.oxsh_history` are each copied to `<file>.bak.<UTC time>` (private, never overwriting an earlier backup) and only then deleted. The backups are made first, before `/etc/shells` or the binary is touched, so if any backup fails nothing at all has changed. `--purge` needs `HOME` set to an absolute path. A history file you configured somewhere else is never deleted.
 
-Exit status: **0** done (or, with `--dry-run`, the plan can run), **1** refused or failed (the output says what, if anything, already ran), **2** usage error. Run it as your normal user, not as root. It never runs `chsh`.
+Exit status: **0** done (or, with `--dry-run`, the plan can run; it asks no confirmation, so a real run you decline exits 1 even when the dry run said 0), **1** refused or failed (the output says what, if anything, already ran), **2** usage error. Run it as your normal user, not as root. It never runs `chsh`.
 
 The uninstall lives in the binary so there is one implementation of the path rules and of the `/etc/shells` edit; `install.sh --uninstall` just runs `$INSTALL_DIR/oxsh --uninstall` with the same flags (it needs no Rust toolchain).
 
