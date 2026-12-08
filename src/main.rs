@@ -36,6 +36,7 @@ mod loginshell;
 mod parser;
 mod prompt;
 mod scripting;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod setlogin;
 mod setup;
 mod shell;
