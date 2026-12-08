@@ -565,7 +565,7 @@ pub fn run_with(
     }
 
     // The answer can take a while: check again right before chsh.
-    if let Err(r) = plan_recheck(sys, os, shells_file, &plan) {
+    if let Err(r) = plan_recheck(sys, os, exec, shells_file, &plan) {
         wl!(err, "[!!] {}", r.why);
         wl!(err, "Nothing was changed.");
         return 1;
@@ -630,26 +630,39 @@ pub fn run_with(
     }
 }
 
-/// Checks 2, 3 and 4 again, after the confirmation: the binary is still fit
-/// and listed, and the login shell is still the one the plan saw.
-fn plan_recheck(sys: &dyn Sys, os: Os, shells_file: &Path, plan: &Plan) -> Result<(), Refused> {
-    check_binary(sys, os, shells_file, &Ok(plan.binary.clone()))?;
+/// Checks 2, 3, 4 and the probe again, after the confirmation: the binary is
+/// still fit, listed and starts, and the login shell is still the one the plan
+/// saw. (The probe takes well under a second normally; a binary replaced while
+/// the question was open must not get `chsh`.)
+fn plan_recheck(
+    sys: &dyn Sys,
+    os: Os,
+    exec: &dyn Exec,
+    shells_file: &Path,
+    plan: &Plan,
+) -> Result<(), Refused> {
+    let (_, text, _) = check_binary(sys, os, shells_file, &Ok(plan.binary.clone()))?;
     let (_, login) = crate::loginshell::login_shell(sys, os);
     match login {
-        Ok(l) if l == plan.previous => Ok(()),
-        Ok(l) => Err(refuse(
-            format!(
-                "your login shell changed while oxsh was waiting (it was {}, it is now {}); run `oxsh --set-login-shell` again",
-                esc(&plan.previous),
-                esc(&l)
-            ),
-            &[],
-        )),
-        Err(e) => Err(refuse(
-            format!("cannot tell what your login shell is ({})", esc(&e)),
-            &[],
-        )),
+        Ok(l) if l == plan.previous => {}
+        Ok(l) => {
+            return Err(refuse(
+                format!(
+                    "your login shell changed while oxsh was waiting (it was {}, it is now {}); run `oxsh --set-login-shell` again",
+                    esc(&plan.previous),
+                    esc(&l)
+                ),
+                &[],
+            ));
+        }
+        Err(e) => {
+            return Err(refuse(
+                format!("cannot tell what your login shell is ({})", esc(&e)),
+                &[],
+            ));
+        }
     }
+    probe(exec, &plan.binary, &text)
 }
 
 // ── the real machine ─────────────────────────────────────────────────────
@@ -873,6 +886,8 @@ mod tests {
         /// (simulates someone changing the login shell while we waited)
         on_answer: Option<String>,
         probe: RefCell<Result<ProbeResult, String>>,
+        /// what the probe says from its second call on (`None`: the same)
+        probe_later: RefCell<Option<Result<ProbeResult, String>>>,
         /// exit code or error of chsh
         chsh: RefCell<Result<i32, String>>,
         /// what the db says after chsh ran (`None`: leave it)
@@ -890,6 +905,7 @@ mod tests {
                     stdout: PROBE_TEXT.as_bytes().to_vec(),
                     stderr: Vec::new(),
                 })),
+                probe_later: RefCell::new(None),
                 chsh: RefCell::new(Ok(0)),
                 after: Some(BIN.into()),
                 calls: RefCell::new(Vec::new()),
@@ -904,10 +920,14 @@ mod tests {
     }
     impl Exec for FakeExec {
         fn probe(&self, binary: &Path) -> Result<ProbeResult, String> {
+            let first = !self.calls.borrow().iter().any(|c| c.starts_with("probe "));
             self.calls
                 .borrow_mut()
                 .push(format!("probe {}", binary.display()));
-            self.probe.borrow().clone()
+            match (first, &*self.probe_later.borrow()) {
+                (false, Some(later)) => later.clone(),
+                _ => self.probe.borrow().clone(),
+            }
         }
         fn chsh(&self, chsh: &Path, shell: &str) -> Result<i32, String> {
             self.calls
@@ -1561,6 +1581,38 @@ mod tests {
             r.err
         );
         assert!(!x.chsh_ran());
+    }
+
+    #[test]
+    fn a_binary_that_stops_starting_while_the_question_was_open_gets_no_chsh() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        *x.probe_later.borrow_mut() = Some(Ok(ProbeResult {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"cannot start".to_vec(),
+        }));
+        let r = go(&s, &db, &x, opts(false, false), Some("y\n"));
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(r.err.contains("did not start cleanly"), "{}", r.err);
+        assert!(!x.chsh_ran());
+        // the probe ran twice: before the question and after the answer
+        assert_eq!(
+            x.calls().iter().filter(|c| c.starts_with("probe ")).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_good_run_probes_before_and_after_the_confirmation() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        let calls = x.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].starts_with("probe ") && calls[1].starts_with("probe "));
+        assert!(calls[2].contains("chsh -s"));
     }
 
     #[test]
