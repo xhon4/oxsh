@@ -741,13 +741,73 @@ impl Exec for RealExec {
     fn chsh(&self, chsh: &Path, shell: &str) -> Result<i32, String> {
         use std::process::Command;
         // Same process group and terminal: chsh may ask for the password, and
-        // the terminal's Ctrl-C reaches it.
+        // the terminal's Ctrl-C reaches it. It reaches us too: with a no-op
+        // handler (not SIG_IGN, which `exec` would pass on to chsh) we survive,
+        // so the verified state is always reported (I4).
+        let _guard = interrupt_guard::Guard::new();
         let st = Command::new(chsh)
             .arg("-s")
             .arg(shell)
             .status()
             .map_err(|e| format!("{}: {e}", chsh.display()))?;
-        Ok(st.code().unwrap_or(-1))
+        Ok(exit_code_of(&st))
+    }
+}
+
+/// The exit status as a number; killed by signal N is `128 + N`, as a shell
+/// reports it.
+fn exit_code_of(st: &std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(sig) = std::os::unix::process::ExitStatusExt::signal(st) {
+        return 128 + sig;
+    }
+    st.code().unwrap_or(-1)
+}
+
+/// While `chsh` runs, SIGINT and SIGQUIT must not kill oxsh.
+mod interrupt_guard {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGQUIT: i32 = 3;
+
+    extern "C" fn nothing(_: i32) {}
+
+    /// Installs the no-op handlers; puts the old dispositions back on drop.
+    pub struct Guard {
+        old: [(i32, usize); 2],
+    }
+
+    impl Guard {
+        pub fn new() -> Self {
+            let h = nothing as extern "C" fn(i32) as usize;
+            // SAFETY: `signal` with a handler that does nothing is async-signal-safe.
+            let old = [SIGINT, SIGQUIT].map(|n| (n, unsafe { signal(n, h) }));
+            Guard { old }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for (n, h) in self.old {
+                // SAFETY: restoring what `signal` returned (SIG_ERR is `usize::MAX`).
+                if h != usize::MAX {
+                    unsafe { signal(n, h) };
+                }
+            }
+        }
+    }
+
+    /// The current disposition of `n` (test helper): sets it back right away.
+    #[cfg(test)]
+    pub fn current(n: i32) -> usize {
+        // SAFETY: SIG_DFL (0) installed and the previous value put back.
+        unsafe {
+            let h = signal(n, 0);
+            signal(n, h);
+            h
+        }
     }
 }
 
@@ -1625,5 +1685,88 @@ mod probe_tests {
         let e = r.expect_err("stderr held open");
         assert!(e.contains("error output"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(9));
+    }
+}
+
+#[cfg(test)]
+mod chsh_tests {
+    use super::*;
+
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("fake-chsh");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// Signal dispositions are per process: the tests that run a fake `chsh` take
+    /// turns (in production `chsh` runs once).
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn chsh_retrying(p: &Path, shell: &str) -> Result<i32, String> {
+        let mut last = Err(String::new());
+        for _ in 0..50 {
+            last = RealExec.chsh(p, shell);
+            match &last {
+                Err(e) if e.contains("Text file busy") => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        last
+    }
+
+    /// S7: a SIGINT/SIGQUIT that reaches oxsh while `chsh` runs does not kill it.
+    /// The fake `chsh` sends both to its parent (this test process): without the
+    /// guard the whole test binary would die. The dispositions are restored.
+    #[test]
+    fn interrupts_during_chsh_do_not_kill_oxsh_and_are_restored() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tempfile::tempdir().unwrap();
+        let p = script(
+            d.path(),
+            "kill -INT $PPID; kill -QUIT $PPID; sleep 0.2; exit 0",
+        );
+        let (i0, q0) = (interrupt_guard::current(2), interrupt_guard::current(3));
+        assert_eq!(chsh_retrying(&p, "/x").unwrap(), 0);
+        assert_eq!(interrupt_guard::current(2), i0);
+        assert_eq!(interrupt_guard::current(3), q0);
+    }
+
+    /// The child gets the default disposition back: SIGINT kills it (a no-op
+    /// handler is reset by `exec`; SIG_IGN would have been inherited).
+    #[test]
+    fn chsh_does_not_inherit_ignored_interrupts() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tempfile::tempdir().unwrap();
+        // the script interrupts itself; if it inherited SIG_IGN it would go on and exit 0
+        let p = script(d.path(), "kill -INT $$; sleep 1; exit 0");
+        // `sh` run as a non-interactive script keeps SIGINT default unless inherited ignored
+        assert_eq!(chsh_retrying(&p, "/x").unwrap(), 128 + 2);
+    }
+
+    #[test]
+    fn exit_status_and_signals_are_reported_as_a_shell_does() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tempfile::tempdir().unwrap();
+        let p = script(d.path(), "exit 7");
+        assert_eq!(chsh_retrying(&p, "/x").unwrap(), 7);
+        let p = script(d.path(), "kill -KILL $$");
+        assert_eq!(chsh_retrying(&p, "/x").unwrap(), 128 + 9);
+    }
+
+    #[test]
+    fn the_chsh_arguments_are_dash_s_and_the_shell_as_one_argument() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("argv");
+        let p = script(
+            d.path(),
+            &format!("printf '%s|' \"$@\" > '{}'", out.display()),
+        );
+        assert_eq!(chsh_retrying(&p, "/a b/oxsh").unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "-s|/a b/oxsh|");
     }
 }
