@@ -810,10 +810,15 @@ mod interrupt_guard {
     }
     const SIGINT: i32 = 2;
     const SIGQUIT: i32 = 3;
+    const SIG_IGN: usize = 1;
+    const SIG_ERR: usize = usize::MAX;
 
     extern "C" fn nothing(_: i32) {}
 
     /// Installs the no-op handlers; puts the old dispositions back on drop.
+    /// A signal that was ignored when oxsh started stays ignored (`chsh` then
+    /// inherits the ignore, as it would from the shell that started oxsh): the
+    /// caller asked for it, and the guard must not undo that.
     pub struct Guard {
         old: [(i32, usize); 2],
     }
@@ -821,8 +826,16 @@ mod interrupt_guard {
     impl Guard {
         pub fn new() -> Self {
             let h = nothing as extern "C" fn(i32) as usize;
-            // SAFETY: `signal` with a handler that does nothing is async-signal-safe.
-            let old = [SIGINT, SIGQUIT].map(|n| (n, unsafe { signal(n, h) }));
+            // SAFETY: `signal` with SIG_IGN or a handler that does nothing is
+            // async-signal-safe. SIG_IGN first, to read what was there; only if
+            // it was not ignored does the no-op handler replace it.
+            let old = [SIGINT, SIGQUIT].map(|n| {
+                let was = unsafe { signal(n, SIG_IGN) };
+                if was != SIG_IGN && was != SIG_ERR {
+                    unsafe { signal(n, h) };
+                }
+                (n, was)
+            });
             Guard { old }
         }
     }
@@ -830,8 +843,8 @@ mod interrupt_guard {
     impl Drop for Guard {
         fn drop(&mut self) {
             for (n, h) in self.old {
-                // SAFETY: restoring what `signal` returned (SIG_ERR is `usize::MAX`).
-                if h != usize::MAX {
+                // SAFETY: restoring what `signal` returned.
+                if h != SIG_ERR {
                     unsafe { signal(n, h) };
                 }
             }
@@ -1939,6 +1952,80 @@ mod chsh_tests {
         assert_eq!(chsh_retrying(&p, "/x").unwrap(), 0);
         assert_eq!(interrupt_guard::current(2), i0);
         assert_eq!(interrupt_guard::current(3), q0);
+    }
+
+    /// Signal numbers in the masks of /proc/self/status (Linux): (caught, ignored).
+    #[cfg(target_os = "linux")]
+    fn proc_masks() -> (u64, u64) {
+        let st = std::fs::read_to_string("/proc/self/status").unwrap();
+        let get = |key: &str| {
+            let l = st.lines().find(|l| l.starts_with(key)).unwrap();
+            u64::from_str_radix(l[key.len()..].trim(), 16).unwrap()
+        };
+        (get("SigCgt:"), get("SigIgn:"))
+    }
+
+    #[cfg(target_os = "linux")]
+    const INT_QUIT_BITS: u64 = (1 << 1) | (1 << 2); // signal n is bit n-1
+
+    /// Puts both signals to a known value (tests that look at dispositions hold
+    /// the lock and start from here, so that no other test can leave its mark).
+    fn reset_signals(h: usize) {
+        interrupt_guard::set(2, h);
+        interrupt_guard::set(3, h);
+    }
+
+    /// N-a: a signal that was ignored stays ignored while the guard is held (so
+    /// `chsh` inherits the ignore) and is ignored again after it: the guard
+    /// restores exactly the previous disposition.
+    #[test]
+    fn an_ignored_interrupt_stays_ignored_and_is_restored_as_ignored() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        reset_signals(1);
+        {
+            let _g = interrupt_guard::Guard::new();
+            assert_eq!(interrupt_guard::current(2), 1);
+            assert_eq!(interrupt_guard::current(3), 1);
+            #[cfg(target_os = "linux")]
+            {
+                let (cgt, ign) = proc_masks();
+                assert_eq!(cgt & INT_QUIT_BITS, 0, "caught while ignored");
+                assert_eq!(ign & INT_QUIT_BITS, INT_QUIT_BITS);
+            }
+        }
+        assert_eq!(interrupt_guard::current(2), 1);
+        assert_eq!(interrupt_guard::current(3), 1);
+        reset_signals(0);
+    }
+
+    /// The same through `RealExec::chsh`: the child inherits the ignore (its own
+    /// SIGINT does nothing), and oxsh's disposition is still ignore afterwards.
+    #[test]
+    fn chsh_inherits_an_ignore_oxsh_was_started_with() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        reset_signals(1);
+        let d = tempfile::tempdir().unwrap();
+        let p = script(d.path(), "kill -INT $$; sleep 0.2; exit 0");
+        assert_eq!(chsh_retrying(&p, "/x").unwrap(), 0);
+        assert_eq!(interrupt_guard::current(2), 1);
+        reset_signals(0);
+    }
+
+    /// A handler oxsh had (not default, not ignore) comes back too.
+    #[test]
+    fn a_handler_that_was_there_comes_back() {
+        extern "C" fn mine(_: i32) {}
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mine_addr = mine as extern "C" fn(i32) as usize;
+        reset_signals(mine_addr);
+        {
+            let _g = interrupt_guard::Guard::new();
+            assert_ne!(interrupt_guard::current(2), mine_addr);
+            assert_ne!(interrupt_guard::current(2), 0);
+        }
+        assert_eq!(interrupt_guard::current(2), mine_addr);
+        assert_eq!(interrupt_guard::current(3), mine_addr);
+        reset_signals(0);
     }
 
     /// The child gets the default disposition back: SIGINT kills it (a no-op
