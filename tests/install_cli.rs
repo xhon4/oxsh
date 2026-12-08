@@ -454,7 +454,7 @@ fn uninstall_dry_run_prints_the_plan_and_changes_nothing() {
     assert_eq!(run.rc(), 0, "{}", run.all());
     let out = run.out();
     assert!(out.contains("dry run") && out.contains("delete"), "{out}");
-    assert!(out.contains("copy to") && out.contains(".oxshrc"), "{out}");
+    assert!(out.contains("1. copy config") && out.contains(".oxshrc.bak."), "{out}");
     assert!(out.contains("sudo was not called"), "{out}");
 }
 
@@ -861,4 +861,98 @@ fn uninstall_purge_refuses_a_relative_home() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("--purge needs HOME"));
     assert!(r.bin.exists() && r.home.join(".oxshrc").exists());
+}
+
+// ── review round 2 (PR #46) ──────────────────────────────────────────────
+
+/// A `getent` stub: `getent passwd NAME` is the invoker (bash); the bare
+/// `getent passwd` prints `head_cmd`'s output, then bob (this binary), then ana.
+fn getent_with_long_list(r: &Rig, head_cmd: &str) {
+    exec(
+        &r.stubs.join("getent"),
+        &format!(
+            "#!/bin/sh\nif [ $# -eq 1 ]; then\n  {head_cmd}\n  echo 'bob:x:1001:1001::/home/bob:{}'\nfi\necho 'ana:x:1000:1000::/home/ana:/bin/bash'\n",
+            r.bin.display()
+        ),
+    );
+}
+
+/// R2-B1: a listing longer than the capture limit (32 MiB) is not parsed as a
+/// prefix: bob, whose line is past the cut, must still stop the uninstall.
+/// The two cut positions that used to parse: at a line end, and inside a
+/// line's shell field.
+#[test]
+fn uninstall_refuses_a_listing_longer_than_the_limit_whatever_the_cut() {
+    if running_as_root() {
+        return;
+    }
+    // 32 MiB = 524288 lines of exactly 64 bytes: the old cut fell on a line end.
+    // The second variant uses 70-byte lines so the cut falls inside a shell field.
+    let line64 = format!("u:x:1:1::/home/u:/bin/{}", "a".repeat(64 - 24 - 1));
+    let line70 = format!("u:x:1:1::/home/u:/bin/{}", "a".repeat(70 - 24 - 1));
+    for (name, line, bytes) in [
+        ("line end", line64, 32usize << 20),
+        ("mid shell field", line70, (32usize << 20) + 100),
+    ] {
+        let r = Rig::new("/bin/bash");
+        getent_with_long_list(
+            &r,
+            &format!("/usr/bin/yes '{line}' | /usr/bin/head -c {bytes}; echo"),
+        );
+        let before = r.snapshot();
+        let run = r.run(&["--uninstall", "--yes"]);
+        assert_eq!(run.rc(), 1, "{name}: {}", run.all());
+        assert!(
+            run.err().contains("cannot check whether another account"),
+            "{name}: {}",
+            run.all()
+        );
+        assert!(run.err().contains("more than"), "{name}: {}", run.all());
+        assert!(r.bin.exists(), "{name}: the binary must stay");
+        assert_eq!(r.snapshot(), before, "{name}");
+        assert!(!run.sudo);
+    }
+}
+
+/// R2-N1: a helper that leaves a background process holding its stdout must
+/// not hang `--doctor`.
+#[test]
+fn doctor_does_not_hang_on_a_helper_that_leaves_a_background_process() {
+    let r = Rig::new("/bin/bash");
+    exec(
+        &r.stubs.join("id"),
+        "#!/bin/sh\necho ana\n/bin/sleep 30 &\n",
+    );
+    let t = std::time::Instant::now();
+    let run = r.run(&["--doctor"]);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(15),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(run.out().contains("login shell"), "{}", run.all());
+}
+
+/// R2-B2 end to end: nothing the user typed after the backup is lost. The
+/// stub `sudo` is only reached when /etc/shells lists the binary, which the
+/// jail's real /etc/shells does not, so this checks the unchanged-file path
+/// and the report format; the changed-file path is the unit test.
+#[test]
+fn uninstall_purge_still_deletes_unchanged_files_and_names_the_backups() {
+    if running_as_root() {
+        return;
+    }
+    let r = Rig::new("/bin/bash");
+    r.write(".oxshrc", "x = 1\n");
+    r.write(".oxsh_history", "ls\n");
+    let run = r.run(&["--uninstall", "--yes", "--purge"]);
+    assert_eq!(run.rc(), 0, "{}", run.all());
+    assert!(run.out().contains("backed up"), "{}", run.all());
+    assert!(!r.home.join(".oxshrc").exists());
+    let baks: Vec<_> = std::fs::read_dir(&r.home)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
+        .collect();
+    assert_eq!(baks.len(), 2, "{baks:?}");
 }

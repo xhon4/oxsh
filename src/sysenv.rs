@@ -102,8 +102,11 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// like every other helper. When it is not there the returned path does not
 /// exist, so running it fails with "cannot run sudo: No such file".
 pub fn sudo_program() -> std::ffi::OsString {
-    let path_env = std::env::var("PATH").unwrap_or_default();
-    resolve_program("sudo", &path_env)
+    sudo_in(&std::env::var("PATH").unwrap_or_default())
+}
+
+fn sudo_in(path_env: &str) -> std::ffi::OsString {
+    resolve_program("sudo", path_env)
         .map(PathBuf::into_os_string)
         .unwrap_or_else(|| "/nonexistent/sudo-not-on-an-absolute-PATH-entry".into())
 }
@@ -283,6 +286,14 @@ mod capture_tests {
     fn sudo_is_resolved_like_every_other_helper() {
         // never the bare name (which execvp would look up in "" or ".")
         assert!(Path::new(&sudo_program()).is_absolute());
+        // an empty or relative PATH entry never leads to a `sudo`
+        for p in ["", ":", ".", ":.:rel/bin", "./"] {
+            assert_eq!(
+                Path::new(&sudo_in(p)),
+                Path::new("/nonexistent/sudo-not-on-an-absolute-PATH-entry"),
+                "{p:?}"
+            );
+        }
     }
 
     #[test]
