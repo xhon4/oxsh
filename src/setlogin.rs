@@ -15,7 +15,7 @@
 
 use crate::doctor::esc;
 use crate::setup::{
-    HelpCtx, Os, check_ownership_chain, check_shell_path, refusal_help, sh_quote_always,
+    check_ownership_chain, check_shell_path, refusal_help, sh_quote_always, HelpCtx, Os,
 };
 use crate::sysenv::{Kind, Sys};
 use std::io::{BufRead, Write};
@@ -27,6 +27,8 @@ pub const SHELLS_FILE: &str = "/etc/shells";
 pub const CHSH_LOCATIONS: [&str; 2] = ["/usr/bin/chsh", "/bin/chsh"];
 pub const PROBE_TEXT: &str = "oxsh-login-probe";
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// More output than this from the probe is an error.
+pub const PROBE_OUTPUT_LIMIT: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Opts {
@@ -103,12 +105,6 @@ fn read_shells(sys: &dyn Sys, shells_file: &Path) -> Result<Vec<String>, Refused
                 &["fix the problem above, then run `oxsh --set-login-shell` again"],
             ));
         }
-    }
-    if sys.kind(shells_file).is_ok_and(|k| k == Kind::Other) {
-        return Err(refuse(
-            format!("{sf} is not a regular file; oxsh will not read it"),
-            &["fix /etc/shells, then run `oxsh --set-login-shell` again"],
-        ));
     }
     if !sys.kind(shells_file).is_ok_and(|k| k == Kind::File) {
         return Err(refuse(
@@ -303,6 +299,9 @@ fn check_way_back(sys: &dyn Sys, listed: &[String], previous: &str) -> Result<()
     if !p.is_absolute() {
         return Err(why("is not an absolute path".into()));
     }
+    if previous.chars().any(char::is_control) {
+        return Err(why("contains control characters".into()));
+    }
     if base_is_oxsh(previous) {
         return Err(why("is another oxsh".into()));
     }
@@ -444,10 +443,12 @@ pub fn run_with(
     wl!(out, "");
     wl!(out, "{NO_SCRIPT_WARNING}");
     wl!(out, "");
-    for l in way_back(os, &plan.previous, &plan.user) {
-        wl!(out, "{l}");
+    if !plan.already {
+        for l in way_back(os, &plan.previous, &plan.user) {
+            wl!(out, "{l}");
+        }
+        wl!(out, "");
     }
-    wl!(out, "");
 
     if plan.already {
         wl!(out, "Your login shell is already this oxsh. Nothing to do.");
@@ -513,22 +514,24 @@ pub fn run_with(
             0
         }
         Ok((false, now)) => {
+            let now_text = if now.is_empty() {
+                "your login shell is empty in the account database".to_string()
+            } else if now == plan.previous {
+                format!("your login shell is still {}", esc(&now))
+            } else {
+                format!(
+                    "your login shell is now {} (it was {})",
+                    esc(&now),
+                    esc(&plan.previous)
+                )
+            };
             match &chsh_result {
                 Ok(0) => wl!(
                     err,
-                    "[!!] chsh reported success, but the account database still says your login shell is {}",
-                    &esc(&now)
+                    "[!!] chsh reported success, but {now_text}, not this oxsh"
                 ),
-                Ok(c) => wl!(
-                    err,
-                    "[!!] chsh failed (exit status {c}); your login shell is still {}",
-                    &esc(&now)
-                ),
-                Err(e) => wl!(
-                    err,
-                    "[!!] cannot run chsh ({e}); your login shell is still {}",
-                    &esc(&now)
-                ),
+                Ok(c) => wl!(err, "[!!] chsh failed (exit status {c}); {now_text}"),
+                Err(e) => wl!(err, "[!!] cannot run chsh ({e}); {now_text}"),
             }
             wl!(err, "To do it by hand: {cmd}");
             1
@@ -571,21 +574,32 @@ fn plan_recheck(sys: &dyn Sys, os: Os, shells_file: &Path, plan: &Plan) -> Resul
 
 // ── the real machine ─────────────────────────────────────────────────────
 
-fn drain<R: std::io::Read + Send + 'static>(mut r: R) -> std::sync::mpsc::Receiver<Vec<u8>> {
+/// Reads a pipe to its end on its own thread. Keeps at most `PROBE_OUTPUT_LIMIT`
+/// bytes and remembers whether there was more: over the limit is an error,
+/// never a prefix that might happen to equal the expected text.
+fn drain<R: std::io::Read + Send + 'static>(
+    mut r: R,
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
+        let mut too_long = false;
         let mut buf = [0u8; 8192];
         loop {
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
+                Ok(_) if too_long => {} // keep draining so the probe never blocks
                 Ok(n) => {
-                    let room = (1usize << 20).saturating_sub(kept.len());
-                    kept.extend_from_slice(&buf[..n.min(room)]);
+                    if kept.len() + n <= PROBE_OUTPUT_LIMIT {
+                        kept.extend_from_slice(&buf[..n]);
+                    } else {
+                        too_long = true;
+                        kept.clear();
+                    }
                 }
             }
         }
-        let _ = tx.send(kept);
+        let _ = tx.send((kept, too_long));
     });
     rx
 }
@@ -625,10 +639,18 @@ impl Exec for RealExec {
             }
         };
         let grace = Duration::from_secs(2);
-        let stdout = so
+        let (stdout, stdout_long) = so
             .recv_timeout(grace)
             .map_err(|_| "it left a process running that keeps its output open".to_string())?;
-        let stderr = se.recv_timeout(grace).unwrap_or_default();
+        let (stderr, stderr_long) = se
+            .recv_timeout(grace)
+            .map_err(|_| "it left a process running that keeps its error output open".to_string())?;
+        if stdout_long || stderr_long {
+            return Err(format!(
+                "it printed more than {} MiB",
+                PROBE_OUTPUT_LIMIT >> 20
+            ));
+        }
         Ok(ProbeResult {
             code: status.code(),
             stdout,
@@ -707,6 +729,9 @@ mod tests {
 
     struct FakeExec {
         db: Db,
+        /// what the account database says once the confirmation was answered
+        /// (simulates someone changing the login shell while we waited)
+        on_answer: Option<String>,
         probe: RefCell<Result<ProbeResult, String>>,
         /// exit code or error of chsh
         chsh: RefCell<Result<i32, String>>,
@@ -719,6 +744,7 @@ mod tests {
         fn ok(db: &Db) -> Self {
             FakeExec {
                 db: db.clone(),
+                on_answer: None,
                 probe: RefCell::new(Ok(ProbeResult {
                     code: Some(0),
                     stdout: PROBE_TEXT.as_bytes().to_vec(),
@@ -738,7 +764,9 @@ mod tests {
     }
     impl Exec for FakeExec {
         fn probe(&self, binary: &Path) -> Result<ProbeResult, String> {
-            self.calls.borrow_mut().push(format!("probe {}", binary.display()));
+            self.calls
+                .borrow_mut()
+                .push(format!("probe {}", binary.display()));
             self.probe.borrow().clone()
         }
         fn chsh(&self, chsh: &Path, shell: &str) -> Result<i32, String> {
@@ -756,7 +784,14 @@ mod tests {
     /// /etc/shells, login shell /bin/bash (also listed), root-owned chsh.
     fn machine(login: &str) -> (FakeSys, Db) {
         let mut s = FakeSys::default();
-        for d in ["/", "/usr", "/usr/local", "/usr/local/bin", "/bin", "/usr/bin"] {
+        for d in [
+            "/",
+            "/usr",
+            "/usr/local",
+            "/usr/local/bin",
+            "/bin",
+            "/usr/bin",
+        ] {
             s.root_dir(d);
         }
         s.root_file(BIN, 0o755);
@@ -850,10 +885,43 @@ mod tests {
         }
     }
 
+    /// A reader that, when the answer is read, applies `on_answer` to the db.
+    struct HookReader<'a> {
+        inner: std::io::Cursor<Vec<u8>>,
+        db: Db,
+        change: Option<&'a str>,
+    }
+    impl std::io::Read for HookReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.inner, buf)
+        }
+    }
+    impl BufRead for HookReader<'_> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.inner.fill_buf()
+        }
+        fn consume(&mut self, amt: usize) {
+            self.inner.consume(amt)
+        }
+        fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+            if let Some(c) = self.change {
+                self.db.borrow_mut().login = c.to_string();
+            }
+            self.inner.read_line(buf)
+        }
+    }
+
     fn go(s: &FakeSys, db: &Db, x: &FakeExec, o: Opts, answer: Option<&str>) -> Ran {
-        let sys = DbSys { inner: s, db: db.clone() };
+        let sys = DbSys {
+            inner: s,
+            db: db.clone(),
+        };
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut input = std::io::Cursor::new(answer.unwrap_or("").as_bytes().to_vec());
+        let mut input = HookReader {
+            inner: std::io::Cursor::new(answer.unwrap_or("").as_bytes().to_vec()),
+            db: db.clone(),
+            change: x.on_answer.as_deref(),
+        };
         let ans: Option<&mut dyn BufRead> = answer.map(|_| &mut input as &mut dyn BufRead);
         let rc = run_with(
             &sys,
@@ -884,9 +952,17 @@ mod tests {
         let r = go(&s, &db, &x, opts(true, false), None);
         assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
         assert!(r.out.contains("All checks passed"), "{}", r.out);
-        assert!(r.out.contains("/usr/bin/chsh -s '/usr/local/bin/oxsh'"), "{}", r.out);
+        assert!(
+            r.out.contains("/usr/bin/chsh -s '/usr/local/bin/oxsh'"),
+            "{}",
+            r.out
+        );
         assert!(r.out.contains("cannot run script files yet"), "{}", r.out);
-        assert!(r.out.contains("chsh -s '/bin/bash'"), "the way back: {}", r.out);
+        assert!(
+            r.out.contains("chsh -s '/bin/bash'"),
+            "the way back: {}",
+            r.out
+        );
         assert_eq!(x.calls(), vec![format!("probe {BIN}")]);
     }
 
@@ -898,13 +974,23 @@ mod tests {
             let r = go(&s, &db, &x, opts(false, yes), None);
             assert_eq!(r.rc, 1, "yes={yes}: {}{}", r.out, r.err);
             assert!(r.err.contains("not a terminal"), "{}", r.err);
-            assert!(!x.calls().iter().any(|c| c.contains("chsh")), "{:?}", x.calls());
+            assert!(
+                !x.calls().iter().any(|c| c.contains("chsh")),
+                "{:?}",
+                x.calls()
+            );
         }
     }
 
     #[test]
     fn only_an_explicit_yes_on_a_terminal_goes_ahead() {
-        for (answer, want_chsh) in [("n\n", false), ("\n", false), ("", false), ("y\n", true), ("YES\n", true)] {
+        for (answer, want_chsh) in [
+            ("n\n", false),
+            ("\n", false),
+            ("", false),
+            ("y\n", true),
+            ("YES\n", true),
+        ] {
             let (s, db) = machine("/bin/bash");
             let x = FakeExec::ok(&db);
             let _ = go(&s, &db, &x, opts(false, false), Some(answer));
@@ -955,7 +1041,8 @@ mod tests {
             format!("/bin/bash\n{BIN}-nightly\n"),
         ] {
             let (mut s, db) = machine("/bin/bash");
-            s.files.insert(SHELLS_FILE.into(), content.clone().into_bytes());
+            s.files
+                .insert(SHELLS_FILE.into(), content.clone().into_bytes());
             let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
             assert_eq!(r.rc, 1, "{content}");
         }
@@ -1000,7 +1087,10 @@ mod tests {
         let r = go(&s, &db, &x, opts(false, true), Some("y\n"));
         assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
         assert!(r.out.contains("already this oxsh"), "{}", r.out);
-        assert!(r.out.contains("cannot run script files yet"), "warning is always printed");
+        assert!(
+            r.out.contains("cannot run script files yet"),
+            "warning is always printed"
+        );
         assert!(x.calls().is_empty(), "{:?}", x.calls());
     }
 
@@ -1034,7 +1124,10 @@ mod tests {
 
         // previous shell writable by the user
         let (mut s, db) = machine("/bin/bash");
-        s.metas.get_mut(Path::new("/bin/bash")).unwrap().writable_by_me = true;
+        s.metas
+            .get_mut(Path::new("/bin/bash"))
+            .unwrap()
+            .writable_by_me = true;
         let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
         assert_eq!(r.rc, 1);
         assert!(r.err.contains("is not safe"), "{}", r.err);
@@ -1043,10 +1136,26 @@ mod tests {
     #[test]
     fn a_probe_that_fails_refuses() {
         let cases = [
-            Ok(ProbeResult { code: Some(1), stdout: PROBE_TEXT.as_bytes().to_vec(), stderr: b"boom".to_vec() }),
-            Ok(ProbeResult { code: Some(0), stdout: b"oxsh-login-probe\n".to_vec(), stderr: Vec::new() }),
-            Ok(ProbeResult { code: Some(0), stdout: Vec::new(), stderr: Vec::new() }),
-            Ok(ProbeResult { code: None, stdout: PROBE_TEXT.as_bytes().to_vec(), stderr: Vec::new() }),
+            Ok(ProbeResult {
+                code: Some(1),
+                stdout: PROBE_TEXT.as_bytes().to_vec(),
+                stderr: b"boom".to_vec(),
+            }),
+            Ok(ProbeResult {
+                code: Some(0),
+                stdout: b"oxsh-login-probe\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+            Ok(ProbeResult {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            Ok(ProbeResult {
+                code: None,
+                stdout: PROBE_TEXT.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            }),
             Err("it did not finish within 5s".to_string()),
         ];
         for c in cases {
@@ -1080,8 +1189,16 @@ mod tests {
         let r = go(&s, &db, &x, opts(false, true), Some(""));
         assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
         assert!(x.chsh_ran());
-        assert_eq!(x.calls().iter().filter(|c| c.contains("chsh -s")).count(), 1);
-        assert!(r.out.contains("the account database now says your login shell is /usr/local/bin/oxsh"), "{}", r.out);
+        assert_eq!(
+            x.calls().iter().filter(|c| c.contains("chsh -s")).count(),
+            1
+        );
+        assert!(
+            r.out
+                .contains("the account database now says your login shell is /usr/local/bin/oxsh"),
+            "{}",
+            r.out
+        );
         // the way back is printed before and after
         assert_eq!(r.out.matches("chsh -s '/bin/bash'").count(), 2, "{}", r.out);
         let first_way = r.out.find("To switch back").unwrap();
@@ -1097,7 +1214,7 @@ mod tests {
         let r = go(&s, &db, &x, opts(false, true), Some(""));
         assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
         assert!(r.err.contains("chsh reported success, but"), "{}", r.err);
-        assert!(r.err.contains("is /bin/bash"), "{}", r.err);
+        assert!(r.err.contains("is still /bin/bash"), "{}", r.err);
     }
 
     #[test]
@@ -1148,18 +1265,67 @@ mod tests {
                 r
             }
         }
-        let b = BreakDb { inner: FakeExec::ok(&db), db: &db };
+        let b = BreakDb {
+            inner: FakeExec::ok(&db),
+            db: &db,
+        };
         let _ = &mut x;
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let sys = DbSys { inner: &s, db: db.clone() };
+        let sys = DbSys {
+            inner: &s,
+            db: db.clone(),
+        };
         let mut input = std::io::Cursor::new(Vec::new());
         let rc = run_with(
-            &sys, Os::Linux, &b, Path::new(SHELLS_FILE), &Ok(PathBuf::from(BIN)),
-            &opts(false, true), Some(&mut input), &mut out, &mut err,
+            &sys,
+            Os::Linux,
+            &b,
+            Path::new(SHELLS_FILE),
+            &Ok(PathBuf::from(BIN)),
+            &opts(false, true),
+            Some(&mut input),
+            &mut out,
+            &mut err,
         );
         assert_eq!(rc, 1);
         let e = String::from_utf8_lossy(&err);
         assert!(e.contains("cannot re-read the account database"), "{e}");
+    }
+
+    #[test]
+    fn a_login_shell_that_changed_while_the_question_was_open_stops_before_chsh() {
+        let (s, db) = machine("/bin/bash");
+        let mut x = FakeExec::ok(&db);
+        x.on_answer = Some("/bin/zsh".into());
+        let r = go(&s, &db, &x, opts(false, false), Some("y\n"));
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(
+            r.err.contains("changed while oxsh was waiting"),
+            "{}",
+            r.err
+        );
+        assert!(!x.chsh_ran());
+    }
+
+    #[test]
+    fn already_oxsh_does_not_offer_to_switch_back_to_oxsh() {
+        let (s, db) = machine(BIN);
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 0);
+        assert!(!r.out.contains("To switch back"), "{}", r.out);
+    }
+
+    #[test]
+    fn a_previous_shell_with_control_characters_is_refused() {
+        let (s, db) = machine("/bin/ba\x1b[2Jsh");
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(
+            r.err.contains("contains control characters")
+                || r.err.contains("the login shell field is not a usable path"),
+            "{}",
+            r.err
+        );
     }
 }
 
@@ -1206,12 +1372,43 @@ mod probe_tests {
             let t = Instant::now();
             let r = RealExec.probe(&p);
             assert!(r.is_err(), "{body}: {r:?}");
-            assert!(t.elapsed() < Duration::from_secs(9), "{body}: {:?}", t.elapsed());
+            assert!(
+                t.elapsed() < Duration::from_secs(9),
+                "{body}: {:?}",
+                t.elapsed()
+            );
         }
     }
 
     #[test]
     fn a_missing_binary_is_an_error() {
         assert!(RealExec.probe(Path::new("/nonexistent/oxsh")).is_err());
+    }
+
+    #[test]
+    fn a_probe_with_too_much_output_is_an_error_not_a_prefix() {
+        let d = tempfile::tempdir().unwrap();
+        // stdout starts with the expected text, then far more than the limit
+        let p = script(
+            d.path(),
+            "echo -n oxsh-login-probe; head -c 3000000 /dev/zero | tr '\\0' x",
+        );
+        let r = RealExec.probe(&p);
+        let e = r.expect_err("too much stdout");
+        assert!(e.contains("more than 1 MiB"), "{e}");
+        let p = script(d.path(), "head -c 3000000 /dev/zero | tr '\\0' x >&2");
+        let r = RealExec.probe(&p);
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn a_probe_that_leaves_a_process_holding_stderr_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let p = script(d.path(), "sleep 30 >&2 & echo -n oxsh-login-probe");
+        let t = Instant::now();
+        let r = RealExec.probe(&p);
+        let e = r.expect_err("stderr held open");
+        assert!(e.contains("error output"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(9));
     }
 }

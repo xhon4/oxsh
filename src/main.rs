@@ -405,8 +405,9 @@ fn print_usage() {
     println!("  oxsh --help             Show this help");
     println!();
     println!("Options are read only before the -c script. --init, --init-force, --setup,");
-    println!("--doctor and --uninstall must be the only action (--dry-run goes with --setup or");
-    println!("--uninstall; --purge and --yes only with --uninstall). They exit 0 on success, 1");
+    println!("--doctor, --uninstall and --set-login-shell must be the only action (--dry-run goes");
+    println!("with --setup, --uninstall or --set-login-shell; --purge only with --uninstall; --yes");
+    println!("with --uninstall or --set-login-shell). They exit 0 on success, 1");
     println!("when a step fails or is refused, 2 for a usage error. --setup refuses user-writable");
     println!("or temporary binary paths.");
     println!();

@@ -454,7 +454,10 @@ fn uninstall_dry_run_prints_the_plan_and_changes_nothing() {
     assert_eq!(run.rc(), 0, "{}", run.all());
     let out = run.out();
     assert!(out.contains("dry run") && out.contains("delete"), "{out}");
-    assert!(out.contains("1. copy config") && out.contains(".oxshrc.bak."), "{out}");
+    assert!(
+        out.contains("1. copy config") && out.contains(".oxshrc.bak."),
+        "{out}"
+    );
     assert!(out.contains("sudo was not called"), "{out}");
 }
 
@@ -972,8 +975,16 @@ fn set_login_shell_refuses_a_user_owned_binary_and_runs_no_chsh() {
     ] {
         let run = r.run(args);
         assert_eq!(run.rc(), 1, "{args:?}: {}", run.all());
-        assert!(run.all().contains("cannot be a login shell") || run.all().contains("not as root"), "{args:?}: {}", run.all());
-        assert!(run.all().contains("cannot run script files yet"), "the warning is always printed: {}", run.all());
+        assert!(
+            run.all().contains("cannot be a login shell") || run.all().contains("not as root"),
+            "{args:?}: {}",
+            run.all()
+        );
+        assert!(
+            run.all().contains("cannot run script files yet"),
+            "the warning is always printed: {}",
+            run.all()
+        );
         assert!(!run.sudo);
     }
     assert_eq!(r.snapshot(), before);
