@@ -394,6 +394,13 @@ fn print_usage() {
         "                          refuses while oxsh is your login shell; --purge also removes the"
     );
     println!("                          config and history (each is backed up first)");
+    println!("  oxsh --set-login-shell [--dry-run] [--yes]");
+    println!(
+        "                          Make this oxsh your login shell, only after every safety check"
+    );
+    println!(
+        "                          passed and you confirmed; prints the way back first"
+    );
     println!("  oxsh --version          Show version");
     println!("  oxsh --help             Show this help");
     println!();

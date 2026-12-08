@@ -160,6 +160,29 @@ sudo install -m 0755 ~/.cargo/bin/oxsh /usr/local/bin/oxsh
 
 On macOS with an Intel Homebrew, `/usr/local/bin` is owned by your user and is refused; use another root-owned directory such as `/opt/oxsh/bin` (`sudo mkdir -p /opt/oxsh/bin && sudo install -m 0755 ~/.cargo/bin/oxsh /opt/oxsh/bin/oxsh`). `--setup` and `--setup --dry-run` print the right command for your machine when they refuse a path.
 
+### Make oxsh your login shell: `oxsh --set-login-shell`
+
+```bash
+oxsh --set-login-shell --dry-run   # runs every check, prints what would run; never runs chsh
+oxsh --set-login-shell            # asks "Proceed? [y/N]" on a terminal, then runs chsh
+```
+
+oxsh never runs `chsh` on its own: only this explicit flag does, and only after **all** of these checks passed. The first one that fails refuses (exit 1) and changes nothing:
+
+1. you are not root;
+2. this binary passes the login-shell safety rules above (root-owned path, not in your home or a temporary directory, named `oxsh*`);
+3. `/etc/shells` lists exactly this binary (a missing line points you to `oxsh --setup --dry-run`); `/etc/shells` must be a regular file;
+4. your current login shell can be read from the account database (`getent passwd` / `dscl`, never `$SHELL`);
+5. if it is already this oxsh, it says so and stops (exit 0);
+6. the way back exists: your current login shell is an absolute path to a safe, executable shell listed in `/etc/shells`, and not another oxsh;
+7. a trustworthy `chsh` exists at `/usr/bin/chsh` or `/bin/chsh` (never looked up on `PATH`; it must be root-owned and not writable by others or by you);
+8. a probe: this binary is started as `<binary> -lc 'echo -n oxsh-login-probe'` and must exit 0 and print exactly `oxsh-login-probe`. The probe shows that oxsh starts with `-l` and runs a command; it does not prove that an interactive login (login, ssh) works.
+
+Before asking, it always prints the warning that oxsh cannot run script files yet, and the way back (`chsh -s <your previous shell>`, plus the recovery commands). It asks only on a terminal; without a terminal it refuses even with `--yes`, because `chsh` may ask for your password. `--yes` skips the question, never a check. After the confirmation it repeats checks 2-4 (the answer can take a while). Then it runs `chsh -s <this binary>` with your terminal attached.
+
+Afterwards it reads the account database again. Exit status **0** only if it now names this oxsh; otherwise **1**, saying what the database says now (or that it could not be read) and printing the manual command. Dry run: **0** if all checks pass. Usage error: **2**. `--set-login-shell` is one action: combined with anything else it is a usage error, and after `-c SCRIPT` it is plain data.
+
+
 `--setup` prints the `chsh` command to run (it never runs it for you) and how to switch back. If a step is refused, it says why and prints the exact command to run by hand.
 
 ### Check the install: `oxsh --doctor`
