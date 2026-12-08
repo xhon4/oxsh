@@ -51,6 +51,12 @@ pub trait Exec {
     fn probe(&self, binary: &Path) -> Result<ProbeResult, String>;
     /// Run `<chsh> -s <shell>` with the terminal inherited; its exit code.
     fn chsh(&self, chsh: &Path, shell: &str) -> Result<i32, String>;
+    /// Held from just before `chsh` runs until the verified state is reported:
+    /// SIGINT and SIGQUIT must not kill oxsh before it has said what the account
+    /// database holds (I4, S9). The fakes in the tests hold nothing by default.
+    fn hold_interrupts(&self) -> Option<interrupt_guard::Guard> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -583,6 +589,10 @@ pub fn run_with(
         return 1;
     }
 
+    // Kept until this function returns: after `chsh` there is still the re-read
+    // of the account database and the report (a Ctrl-C 10 ms after `chsh` ended
+    // must not kill oxsh before it says what the database holds).
+    let _hold = exec.hold_interrupts();
     wl!(out, "Running: {cmd}");
     let shell = plan.binary.to_string_lossy().into_owned();
     let chsh_result = exec.chsh(&chsh_path, &shell);
@@ -763,6 +773,10 @@ impl Exec for RealExec {
         })
     }
 
+    fn hold_interrupts(&self) -> Option<interrupt_guard::Guard> {
+        Some(interrupt_guard::Guard::new())
+    }
+
     fn chsh(&self, chsh: &Path, shell: &str) -> Result<i32, String> {
         use std::process::Command;
         // Same process group and terminal: chsh may ask for the password, and
@@ -822,6 +836,18 @@ mod interrupt_guard {
                 }
             }
         }
+    }
+
+    /// Signal dispositions are per process: the tests that install the guard or
+    /// look at a disposition take turns (in production it is held once).
+    #[cfg(test)]
+    pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Sets the disposition of `n` (test helper); returns the previous one.
+    #[cfg(test)]
+    pub fn set(n: i32, h: usize) -> usize {
+        // SAFETY: plain `signal`; the tests that call it hold TEST_LOCK.
+        unsafe { signal(n, h) }
     }
 
     /// The current disposition of `n` (test helper): sets it back right away.
@@ -889,6 +915,11 @@ mod tests {
     struct DbState {
         login: String,
         fail: Option<String>,
+        /// record the SIGINT disposition at each read of the account database
+        /// (only for the test that holds TEST_LOCK: looking at a disposition
+        /// changes it for a moment, which other tests must not do)
+        observe: bool,
+        sigint_at_read: Vec<usize>,
     }
     type Db = std::rc::Rc<RefCell<DbState>>;
 
@@ -906,6 +937,8 @@ mod tests {
         after: Option<String>,
         /// what chsh does to the machine besides the db (e.g. the login shell changes under us)
         calls: RefCell<Vec<String>>,
+        /// hold the real interrupt guard, as `RealExec` does
+        hold: bool,
     }
     impl FakeExec {
         fn ok(db: &Db) -> Self {
@@ -921,6 +954,7 @@ mod tests {
                 chsh: RefCell::new(Ok(0)),
                 after: Some(BIN.into()),
                 calls: RefCell::new(Vec::new()),
+                hold: false,
             }
         }
         fn calls(&self) -> Vec<String> {
@@ -931,6 +965,9 @@ mod tests {
         }
     }
     impl Exec for FakeExec {
+        fn hold_interrupts(&self) -> Option<interrupt_guard::Guard> {
+            self.hold.then(interrupt_guard::Guard::new)
+        }
         fn probe(&self, binary: &Path) -> Result<ProbeResult, String> {
             let first = !self.calls.borrow().iter().any(|c| c.starts_with("probe "));
             self.calls
@@ -993,6 +1030,8 @@ mod tests {
             std::rc::Rc::new(RefCell::new(DbState {
                 login: login.to_string(),
                 fail: None,
+                observe: false,
+                sigint_at_read: Vec::new(),
             })),
         )
     }
@@ -1032,7 +1071,10 @@ mod tests {
         }
         fn capture(&self, cmd: &str, args: &[&str]) -> Result<String, String> {
             if cmd == "getent" && args == ["passwd", "ana"] {
-                let st = self.db.borrow();
+                let mut st = self.db.borrow_mut();
+                if st.observe {
+                    st.sigint_at_read.push(interrupt_guard::current(2));
+                }
                 if let Some(e) = &st.fail {
                     return Err(e.clone());
                 }
@@ -1697,6 +1739,36 @@ mod tests {
         );
     }
 
+    /// S9: the guard is still held when the account database is re-read after
+    /// `chsh` (a Ctrl-C a few ms after `chsh` returned used to kill oxsh before
+    /// the report), and it is let go when `run_with` returns.
+    #[test]
+    fn interrupts_stay_held_until_the_account_database_is_re_read() {
+        let _turn = interrupt_guard::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        interrupt_guard::set(2, 0);
+        interrupt_guard::set(3, 0);
+        let (s, db) = machine("/bin/bash");
+        db.borrow_mut().observe = true;
+        let mut x = FakeExec::ok(&db);
+        x.hold = true;
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        let seen = db.borrow().sigint_at_read.clone();
+        // reads: the plan, the re-check, then the verification after chsh
+        assert!(seen.len() >= 3, "{seen:?}");
+        assert_eq!(seen[0], 0, "{seen:?}");
+        assert_eq!(seen[1], 0, "{seen:?}");
+        assert_ne!(
+            *seen.last().unwrap(),
+            0,
+            "no guard at the re-read: {seen:?}"
+        );
+        assert_eq!(interrupt_guard::current(2), 0);
+        assert_eq!(interrupt_guard::current(3), 0);
+    }
+
     #[test]
     fn already_oxsh_does_not_offer_to_switch_back_to_oxsh() {
         let (s, db) = machine(BIN);
@@ -1834,9 +1906,9 @@ mod chsh_tests {
         p
     }
 
-    /// Signal dispositions are per process: the tests that run a fake `chsh` take
-    /// turns (in production `chsh` runs once).
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Signal dispositions are per process: the tests that run a fake `chsh` take
+    // turns (in production `chsh` runs once).
+    use super::interrupt_guard::TEST_LOCK as ONE_AT_A_TIME;
 
     fn chsh_retrying(p: &Path, shell: &str) -> Result<i32, String> {
         let mut last = Err(String::new());
