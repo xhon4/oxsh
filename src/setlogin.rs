@@ -1529,6 +1529,25 @@ mod tests {
 mod probe_tests {
     use super::*;
 
+    /// `RealExec.probe`, retried while the kernel says "Text file busy": a script
+    /// that was just written can still be open for writing in a child that another
+    /// test thread forked a moment ago (it closes on that child's `exec`). The same
+    /// retry the stub-`sudo` fixture of the install tests uses; production code
+    /// probes a binary that was installed long before.
+    fn probe_retrying(p: &Path) -> Result<ProbeResult, String> {
+        let mut last = Err(String::new());
+        for _ in 0..50 {
+            last = RealExec.probe(p);
+            match &last {
+                Err(e) if e.contains("Text file busy") => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        last
+    }
+
     fn script(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let p = dir.join("fake-oxsh");
@@ -1541,19 +1560,19 @@ mod probe_tests {
     fn the_probe_reports_exit_status_stdout_and_stderr() {
         let d = tempfile::tempdir().unwrap();
         let p = script(d.path(), "echo -n oxsh-login-probe; echo oops >&2");
-        let r = RealExec.probe(&p).unwrap();
+        let r = probe_retrying(&p).unwrap();
         assert_eq!(r.code, Some(0));
         assert_eq!(r.stdout, b"oxsh-login-probe");
         assert_eq!(r.stderr, b"oops\n");
         let p = script(d.path(), "exit 3");
-        assert_eq!(RealExec.probe(&p).unwrap().code, Some(3));
+        assert_eq!(probe_retrying(&p).unwrap().code, Some(3));
     }
 
     #[test]
     fn the_probe_passes_dash_lc_and_starts_in_the_root_directory() {
         let d = tempfile::tempdir().unwrap();
         let p = script(d.path(), "printf '%s|' \"$@\"; pwd");
-        let r = RealExec.probe(&p).unwrap();
+        let r = probe_retrying(&p).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&r.stdout),
             "-lc|echo -n oxsh-login-probe|/\n"
@@ -1566,7 +1585,7 @@ mod probe_tests {
         for body in ["sleep 30", "sleep 30 & echo -n oxsh-login-probe"] {
             let p = script(d.path(), body);
             let t = Instant::now();
-            let r = RealExec.probe(&p);
+            let r = probe_retrying(&p);
             assert!(r.is_err(), "{body}: {r:?}");
             assert!(
                 t.elapsed() < Duration::from_secs(9),
@@ -1578,7 +1597,7 @@ mod probe_tests {
 
     #[test]
     fn a_missing_binary_is_an_error() {
-        assert!(RealExec.probe(Path::new("/nonexistent/oxsh")).is_err());
+        assert!(probe_retrying(Path::new("/nonexistent/oxsh")).is_err());
     }
 
     #[test]
@@ -1589,11 +1608,11 @@ mod probe_tests {
             d.path(),
             "echo -n oxsh-login-probe; head -c 3000000 /dev/zero | tr '\\0' x",
         );
-        let r = RealExec.probe(&p);
+        let r = probe_retrying(&p);
         let e = r.expect_err("too much stdout");
         assert!(e.contains("more than 1 MiB"), "{e}");
         let p = script(d.path(), "head -c 3000000 /dev/zero | tr '\\0' x >&2");
-        let r = RealExec.probe(&p);
+        let r = probe_retrying(&p);
         assert!(r.is_err(), "{r:?}");
     }
 
@@ -1602,7 +1621,7 @@ mod probe_tests {
         let d = tempfile::tempdir().unwrap();
         let p = script(d.path(), "sleep 30 >&2 & echo -n oxsh-login-probe");
         let t = Instant::now();
-        let r = RealExec.probe(&p);
+        let r = probe_retrying(&p);
         let e = r.expect_err("stderr held open");
         assert!(e.contains("error output"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(9));
