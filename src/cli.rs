@@ -49,6 +49,11 @@ pub enum Action {
         purge: bool,
         yes: bool,
     },
+    /// `--set-login-shell [--dry-run] [--yes]`.
+    SetLoginShell {
+        dry_run: bool,
+        yes: bool,
+    },
 }
 
 /// A usage error: the message for stderr (without the `oxsh: ` prefix).
@@ -63,12 +68,13 @@ fn is_short_cluster(a: &str) -> bool {
 }
 
 /// The flags that stand for an action by themselves.
-const PRIMARY: [&str; 5] = [
+const PRIMARY: [&str; 6] = [
     "--init",
     "--init-force",
     "--setup",
     "--doctor",
     "--uninstall",
+    "--set-login-shell",
 ];
 /// Flags that only modify a primary action.
 const MODIFIERS: [&str; 3] = ["--dry-run", "--purge", "--yes"];
@@ -78,6 +84,7 @@ fn allowed_modifiers(primary: &str) -> &'static [&'static str] {
     match primary {
         "--setup" => &["--dry-run"],
         "--uninstall" => &["--dry-run", "--purge", "--yes"],
+        "--set-login-shell" => &["--dry-run", "--yes"],
         _ => &[],
     }
 }
@@ -96,7 +103,9 @@ fn flag_action(args: &[String]) -> Result<Action, UsageError> {
             .find(|a| MODIFIERS.contains(a))
             .unwrap_or("--dry-run");
         let needs = if m == "--dry-run" {
-            "--setup or --uninstall"
+            "--setup, --uninstall or --set-login-shell"
+        } else if m == "--yes" {
+            "--uninstall or --set-login-shell"
         } else {
             "--uninstall"
         };
@@ -133,6 +142,10 @@ fn flag_action(args: &[String]) -> Result<Action, UsageError> {
         "--doctor" => Action::Doctor,
         "--setup" if has("--dry-run") => Action::SetupDryRun,
         "--setup" => Action::Setup,
+        "--set-login-shell" => Action::SetLoginShell {
+            dry_run: has("--dry-run"),
+            yes: has("--yes"),
+        },
         _ => Action::Uninstall {
             dry_run: has("--dry-run"),
             purge: has("--purge"),
@@ -161,7 +174,7 @@ pub fn parse(args: &[String]) -> Result<Action, UsageError> {
             "--version" | "-v" => return Ok(Action::Version),
             "--help" | "-h" => return Ok(Action::Help),
             "--init" | "--init-force" | "--setup" | "--doctor" | "--uninstall" | "--dry-run"
-            | "--purge" | "--yes" => return flag_action(args),
+            | "--purge" | "--yes" | "--set-login-shell" => return flag_action(args),
             _ if a.starts_with('-') && a != "-" => {
                 return Err(UsageError(format!("unknown option: {a}")));
             }
@@ -230,6 +243,7 @@ mod tests {
             "--setup",
             "--doctor",
             "--uninstall",
+            "--set-login-shell",
             "--dry-run",
             "--purge",
             "--yes",
@@ -406,6 +420,7 @@ mod tests {
             "--setup",
             "--doctor",
             "--uninstall",
+            "--set-login-shell",
             "--dry-run",
             "--purge",
             "--yes",
@@ -435,7 +450,7 @@ mod tests {
         }
         assert_eq!(
             lists.len(),
-            1 + 19 + 19usize.pow(2) + 19usize.pow(3) + 19usize.pow(4)
+            1 + 20 + 20usize.pow(2) + 20usize.pow(3) + 20usize.pow(4)
         );
         for l in &lists {
             let r = parse(&argv(l));
@@ -448,13 +463,18 @@ mod tests {
             }
             // An action with modifiers is exactly its flag plus allowed,
             // distinct modifiers: nothing else rides along.
-            if matches!(r, Ok(Action::SetupDryRun | Action::Uninstall { .. })) {
+            if matches!(
+                r,
+                Ok(Action::SetupDryRun | Action::Uninstall { .. } | Action::SetLoginShell { .. })
+            ) {
                 let mut sorted = l.clone();
                 sorted.sort_unstable();
                 sorted.dedup();
                 assert_eq!(sorted.len(), l.len(), "duplicates in {l:?}");
                 let primary = if matches!(r, Ok(Action::SetupDryRun)) {
                     "--setup"
+                } else if matches!(r, Ok(Action::SetLoginShell { .. })) {
+                    "--set-login-shell"
                 } else {
                     "--uninstall"
                 };
@@ -596,19 +616,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn set_login_shell_modifiers_reach_the_action() {
+        for (args, dry_run, yes) in [
+            (&["--set-login-shell"][..], false, false),
+            (&["--set-login-shell", "--dry-run"], true, false),
+            (&["--set-login-shell", "--yes"], false, true),
+            (&["--yes", "--dry-run", "--set-login-shell"], true, true),
+        ] {
+            assert_eq!(
+                parse(&argv(args)),
+                Ok(Action::SetLoginShell { dry_run, yes }),
+                "{args:?}"
+            );
+        }
+    }
+
     /// P5: a modifier without its action is a usage error.
     #[test]
     fn modifiers_alone_are_usage_errors() {
         assert_eq!(
             parse(&argv(&["--dry-run"])),
-            err("--dry-run needs --setup or --uninstall (nothing was changed)")
+            err("--dry-run needs --setup, --uninstall or --set-login-shell (nothing was changed)")
         );
-        for m in ["--purge", "--yes"] {
-            assert_eq!(
-                parse(&argv(&[m])),
-                err(&format!("{m} needs --uninstall (nothing was changed)"))
-            );
-        }
+        assert_eq!(
+            parse(&argv(&["--purge"])),
+            err("--purge needs --uninstall (nothing was changed)")
+        );
+        assert_eq!(
+            parse(&argv(&["--yes"])),
+            err("--yes needs --uninstall or --set-login-shell (nothing was changed)")
+        );
         assert!(parse(&argv(&["--dry-run", "--purge"])).is_err());
         assert!(parse(&argv(&["--yes", "--purge", "--dry-run"])).is_err());
         assert!(parse(&argv(&["-c", "--dry-run"])).is_err());

@@ -36,6 +36,8 @@ mod loginshell;
 mod parser;
 mod prompt;
 mod scripting;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod setlogin;
 mod setup;
 mod shell;
 mod structured;
@@ -152,9 +154,18 @@ fn main() {
             purge,
             yes,
         })),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        cli::Action::SetLoginShell { dry_run, yes } => {
+            std::process::exit(setlogin::run_set_login_shell(setlogin::Opts {
+                dry_run,
+                yes,
+            }))
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        cli::Action::Doctor | cli::Action::Uninstall { .. } => {
-            eprintln!("oxsh: --doctor and --uninstall are not supported on this platform");
+        cli::Action::Doctor | cli::Action::Uninstall { .. } | cli::Action::SetLoginShell { .. } => {
+            eprintln!(
+                "oxsh: --doctor, --uninstall and --set-login-shell are not supported on this platform"
+            );
             std::process::exit(1);
         }
         cli::Action::Command { script, args } => Some((script, args)),
@@ -384,12 +395,25 @@ fn print_usage() {
         "                          refuses while oxsh is your login shell; --purge also removes the"
     );
     println!("                          config and history (each is backed up first)");
+    println!("  oxsh --set-login-shell [--dry-run] [--yes]");
+    println!(
+        "                          Make this oxsh your login shell, only after every safety check"
+    );
+    println!(
+        "                          passed and you confirmed; prints the way back first (not when it"
+    );
+    println!(
+        "                          already is your login shell); needs a terminal even with --yes"
+    );
     println!("  oxsh --version          Show version");
     println!("  oxsh --help             Show this help");
     println!();
     println!("Options are read only before the -c script. --init, --init-force, --setup,");
-    println!("--doctor and --uninstall must be the only action (--dry-run goes with --setup or");
-    println!("--uninstall; --purge and --yes only with --uninstall). They exit 0 on success, 1");
+    println!("--doctor, --uninstall and --set-login-shell must be the only action (--dry-run goes");
+    println!(
+        "with --setup, --uninstall or --set-login-shell; --purge only with --uninstall; --yes"
+    );
+    println!("with --uninstall or --set-login-shell). They exit 0 on success, 1");
     println!("when a step fails or is refused, 2 for a usage error. --setup refuses user-writable");
     println!("or temporary binary paths.");
     println!();

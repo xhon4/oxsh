@@ -454,7 +454,10 @@ fn uninstall_dry_run_prints_the_plan_and_changes_nothing() {
     assert_eq!(run.rc(), 0, "{}", run.all());
     let out = run.out();
     assert!(out.contains("dry run") && out.contains("delete"), "{out}");
-    assert!(out.contains("1. copy config") && out.contains(".oxshrc.bak."), "{out}");
+    assert!(
+        out.contains("1. copy config") && out.contains(".oxshrc.bak."),
+        "{out}"
+    );
     assert!(out.contains("sudo was not called"), "{out}");
 }
 
@@ -955,4 +958,55 @@ fn uninstall_purge_still_deletes_unchanged_files_and_names_the_backups() {
         .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
         .collect();
     assert_eq!(baks.len(), 2, "{baks:?}");
+}
+
+// ── --set-login-shell (PR-I4) ─────────────────────────────────────────────
+
+/// The copy of the binary lives in a user-owned temp dir, so the policy check
+/// refuses it: nothing can reach `chsh`. Usage errors are checked too.
+#[test]
+fn set_login_shell_refuses_a_user_owned_binary_and_runs_no_chsh() {
+    let r = Rig::new("/bin/bash");
+    let before = r.snapshot();
+    for args in [
+        &["--set-login-shell"][..],
+        &["--set-login-shell", "--dry-run"],
+        &["--set-login-shell", "--yes"],
+    ] {
+        let run = r.run(args);
+        assert_eq!(run.rc(), 1, "{args:?}: {}", run.all());
+        assert!(
+            run.all().contains("cannot be a login shell") || run.all().contains("not as root"),
+            "{args:?}: {}",
+            run.all()
+        );
+        assert!(
+            run.all().contains("cannot run script files yet"),
+            "the warning is always printed: {}",
+            run.all()
+        );
+        assert!(!run.sudo);
+    }
+    assert_eq!(r.snapshot(), before);
+}
+
+#[test]
+fn set_login_shell_usage_errors() {
+    let r = Rig::new("/bin/bash");
+    for args in [
+        &["--set-login-shell", "--purge"][..],
+        &["--set-login-shell", "--uninstall"],
+        &["--set-login-shell", "--doctor"],
+        &["--set-login-shell", "x"],
+        &["--set-login-shell", "--yes", "--yes"],
+        &["--set-login-shell", "--dry-run", "--dry-run"],
+        &["-l", "--set-login-shell"],
+    ] {
+        let run = r.run(args);
+        assert_eq!(run.rc(), 2, "{args:?}: {}", run.all());
+    }
+    // after -c it is data
+    let run = r.run(&["-c", "echo \"$2\"", "x", "--set-login-shell"]);
+    assert_eq!(run.rc(), 0, "{}", run.all());
+    assert_eq!(run.out().trim(), "--set-login-shell");
 }
