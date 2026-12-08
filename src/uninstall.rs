@@ -2132,4 +2132,24 @@ mod tests {
         assert_eq!(r.rc, 1);
         assert!(r.err.contains("(it is home)"), "{}", r.err);
     }
+
+    /// If the original cannot be read to compare it, it is kept, not deleted.
+    #[test]
+    fn an_original_that_cannot_be_compared_is_kept() {
+        if crate::setup::sys_euid() == 0 {
+            return; // root reads mode-000 files
+        }
+        let t = t();
+        let hist = t.home.join(".oxsh_history");
+        write(&hist, "h\n");
+        let h2 = hist.clone();
+        let p = Direct::with_hook(move || {
+            std::fs::set_permissions(&h2, std::fs::Permissions::from_mode(0o000)).unwrap();
+        });
+        let r = go(&t, opts(true), &p, None);
+        std::fs::set_permissions(&hist, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(hist.exists(), "{}", r.err);
+        assert!(r.err.contains("cannot read"), "{}", r.err);
+    }
 }
