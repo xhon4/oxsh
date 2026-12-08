@@ -75,7 +75,8 @@ pub struct Plan {
     pub previous: String,
     /// `previous` is this binary (same path or same file).
     pub already: bool,
-    pub chsh: PathBuf,
+    /// The trusted `chsh`; `None` only when `already` (nothing will run).
+    pub chsh: Option<PathBuf>,
 }
 
 /// A file's content split into trimmed lines, ignoring `#` comments.
@@ -265,20 +266,30 @@ pub fn plan(
         check_way_back(sys, &listed, &previous)?;
     }
 
-    // chsh: a fixed, trustworthy location
+    // Already this oxsh: nothing will run, so nothing else is needed (a missing
+    // or untrusted `chsh` must not turn "already done" into a refusal).
+    if already {
+        return Ok(Plan {
+            binary,
+            user,
+            previous,
+            already,
+            chsh: None,
+        });
+    }
+
+    // 7. chsh: a fixed, trustworthy location
     let chsh = find_chsh(sys)?;
 
-    // 7. probe
-    if !already {
-        probe(exec, &binary, &text)?;
-    }
+    // 8. probe
+    probe(exec, &binary, &text)?;
 
     Ok(Plan {
         binary,
         user,
         previous,
         already,
-        chsh,
+        chsh: Some(chsh),
     })
 }
 
@@ -451,13 +462,28 @@ pub fn run_with(
     }
 
     if plan.already {
+        if Path::new(&plan.previous) != plan.binary.as_path() {
+            wl!(
+                out,
+                "(the account database names {}, which is the same file as {})",
+                esc(&plan.previous),
+                esc(&plan.binary.to_string_lossy())
+            );
+        }
         wl!(out, "Your login shell is already this oxsh. Nothing to do.");
         return 0;
     }
+    let Some(chsh_path) = plan.chsh.clone() else {
+        wl!(
+            err,
+            "[!!] internal error: no chsh was chosen (nothing was changed)"
+        );
+        return 1;
+    };
 
     let cmd = format!(
         "{} -s {}",
-        plan.chsh.display(),
+        chsh_path.display(),
         sh_quote_always(&esc(&plan.binary.to_string_lossy()))
     );
     if opts.dry_run {
@@ -493,7 +519,7 @@ pub fn run_with(
 
     wl!(out, "Running: {cmd}");
     let shell = plan.binary.to_string_lossy().into_owned();
-    let chsh_result = exec.chsh(&plan.chsh, &shell);
+    let chsh_result = exec.chsh(&chsh_path, &shell);
 
     // Always report the verified state.
     match db_says_us(sys, os, &plan.binary) {
@@ -1092,6 +1118,34 @@ mod tests {
             "warning is always printed"
         );
         assert!(x.calls().is_empty(), "{:?}", x.calls());
+    }
+
+    #[test]
+    fn already_oxsh_needs_no_chsh_and_no_probe() {
+        for (dry, yes) in [(false, false), (false, true), (true, false)] {
+            let (mut s, db) = machine(BIN);
+            // neither chsh location exists
+            for c in CHSH_LOCATIONS {
+                s.kinds.remove(Path::new(c));
+                s.metas.remove(Path::new(c));
+            }
+            let x = FakeExec::ok(&db);
+            let r = go(&s, &db, &x, opts(dry, yes), None);
+            assert_eq!(r.rc, 0, "dry={dry} yes={yes}: {}{}", r.out, r.err);
+            assert!(r.out.contains("already this oxsh"), "{}", r.out);
+            assert!(r.out.contains("cannot run script files yet"), "{}", r.out);
+            assert!(x.calls().is_empty(), "{:?}", x.calls());
+        }
+    }
+
+    #[test]
+    fn already_oxsh_through_another_path_to_the_same_file_says_so() {
+        let (mut s, db) = machine("/opt/link/oxsh");
+        s.canon.insert("/opt/link/oxsh".into(), BIN.into());
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        assert!(r.out.contains("which is the same file as"), "{}", r.out);
+        assert!(r.out.contains("/opt/link/oxsh"), "{}", r.out);
     }
 
     #[test]
