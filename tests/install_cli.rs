@@ -684,3 +684,181 @@ fn a_new_config_is_never_locked_against_its_owner_by_the_umask() {
         assert!(std::fs::read_to_string(r.home.join(".oxshrc")).is_ok() || running_as_root());
     }
 }
+
+// ── review round 1 (PR #46) ──────────────────────────────────────────────
+
+/// B2: a read-only check must not let `rustc` (a rustup shim) act on the
+/// project it happens to be started in, or install a toolchain.
+#[test]
+fn doctor_runs_its_helpers_from_the_root_directory_without_rustup_auto_install() {
+    let r = Rig::new("/bin/bash");
+    let saw = r.work.join("..").join("rustc-saw");
+    exec(
+        &r.stubs.join("rustc"),
+        &format!(
+            "#!/bin/sh\n{{ pwd; echo \"auto=$RUSTUP_AUTO_INSTALL\"; }} > '{}'\necho 'rustc 1.99.0 (x 2026-01-01)'\n",
+            saw.display()
+        ),
+    );
+    // a project the shim would act on, if it were started here
+    std::fs::write(
+        r.work.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"nightly-2020-01-01\"\n",
+    )
+    .unwrap();
+    let before = r.snapshot();
+    let run = r.run(&["--doctor"]);
+    assert!(saw.exists(), "the stub rustc was never run: {}", run.all());
+    assert_eq!(
+        std::fs::read_to_string(&saw).unwrap(),
+        "/\nauto=0\n",
+        "cwd is / and rustup may not auto-install"
+    );
+    assert_eq!(r.snapshot(), before);
+    assert!(!run.sudo);
+}
+
+/// B2 (and the stall nit): a helper that prints a lot and one that hangs.
+#[test]
+fn doctor_survives_a_helper_that_prints_a_lot() {
+    let r = Rig::new("/bin/bash");
+    exec(
+        &r.stubs.join("rustc"),
+        "#!/bin/sh\nhead -c 2000000 /dev/zero | tr '\\0' x\n",
+    );
+    let t = std::time::Instant::now();
+    let run = r.run(&["--doctor"]);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(run.out().contains("oxsh"), "{}", run.all());
+}
+
+/// B3: the loader reads the config as strict UTF-8; so does the doctor.
+#[test]
+fn doctor_reports_a_config_that_is_not_utf8_as_a_problem() {
+    let r = Rig::new("/bin/bash");
+    // valid TOML apart from one byte that is not UTF-8
+    std::fs::write(
+        r.home.join(".oxshrc"),
+        b"[aliases]\nll = \"ls -l\" # caf\xe9\n",
+    )
+    .unwrap();
+    let before = r.snapshot();
+    let run = r.run(&["--doctor"]);
+    assert_eq!(run.rc(), 1, "{}", run.all());
+    assert!(run.out().contains("is not valid UTF-8"), "{}", run.all());
+    assert!(
+        !run.out().contains("config") || !run.out().contains("parses"),
+        "{}",
+        run.all()
+    );
+    assert_eq!(r.snapshot(), before);
+}
+
+/// Nit: an alias to a program the config's `path.prepend` provides is fine.
+#[test]
+fn doctor_counts_the_configs_path_prepend_when_it_looks_for_alias_programs() {
+    let r = Rig::new("/bin/bash");
+    let tools = r.home.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    exec(&tools.join("mytool"), "#!/bin/sh\nexit 0\n");
+    r.write(
+        ".oxshrc",
+        "[path]\nprepend = [\"~/tools\"]\n[aliases]\nmt = \"mytool --x\"\nnope = \"nosuchtool\"\n",
+    );
+    let run = r.run(&["--doctor"]);
+    assert!(!run.out().contains("alias mt "), "{}", run.all());
+    assert!(
+        run.out().contains("alias nope runs `nosuchtool`"),
+        "{}",
+        run.all()
+    );
+}
+
+/// Nit: a ~/.oxshrc link to nothing is reported as that.
+#[test]
+fn doctor_reports_a_dangling_oxshrc_as_dangling() {
+    let r = Rig::new("/bin/bash");
+    std::os::unix::fs::symlink(r.home.join("nowhere"), r.home.join(".oxshrc")).unwrap();
+    let run = r.run(&["--doctor"]);
+    assert_eq!(run.rc(), 1, "{}", run.all());
+    assert!(
+        run.out()
+            .contains("symbolic link to something that does not exist"),
+        "{}",
+        run.all()
+    );
+    assert!(
+        !run.out().contains("does not exist); the built-in"),
+        "{}",
+        run.all()
+    );
+}
+
+/// B1: ANOTHER account's login shell is this binary.
+#[test]
+fn uninstall_refuses_while_another_account_uses_the_binary_and_when_the_list_is_unreadable() {
+    if running_as_root() {
+        return;
+    }
+    let r = Rig::new("/bin/bash");
+    // `getent passwd NAME` is the invoker (bash); `getent passwd` lists bob too
+    exec(
+        &r.stubs.join("getent"),
+        &format!(
+            "#!/bin/sh\nif [ $# -eq 1 ]; then echo 'root:x:0:0::/root:/bin/bash'; echo 'bob:x:1001:1001::/home/bob:{}'; fi\necho 'ana:x:1000:1000::/home/ana:/bin/bash'\n",
+            r.bin.display()
+        ),
+    );
+    let before = r.snapshot();
+    for args in [
+        &["--uninstall", "--yes"][..],
+        &["--uninstall", "--yes", "--purge"],
+        &["--uninstall", "--dry-run"],
+    ] {
+        let run = r.run(args);
+        assert_eq!(run.rc(), 1, "{args:?}: {}", run.all());
+        assert!(run.err().contains("bob"), "{}", run.all());
+        assert!(run.err().contains("Nothing was changed"), "{}", run.all());
+        assert!(r.bin.exists());
+        assert_eq!(r.snapshot(), before);
+        assert!(!run.sudo);
+    }
+    // the invoker looks fine, the full list cannot be had: fail closed
+    exec(
+        &r.stubs.join("getent"),
+        "#!/bin/sh\nif [ $# -eq 1 ]; then exit 2; fi\necho 'ana:x:1000:1000::/home/ana:/bin/bash'\n",
+    );
+    let run = r.run(&["--uninstall", "--yes"]);
+    assert_eq!(run.rc(), 1, "{}", run.all());
+    assert!(
+        run.err().contains("cannot check whether another account"),
+        "{}",
+        run.all()
+    );
+    assert!(r.bin.exists());
+}
+
+/// Nit: `--purge` with a relative HOME deletes nothing.
+#[test]
+fn uninstall_purge_refuses_a_relative_home() {
+    if running_as_root() {
+        return;
+    }
+    let r = Rig::new("/bin/bash");
+    r.write(".oxshrc", "x = 1\n");
+    let mut c = r.command(&r.bin);
+    c.env("HOME", "home").current_dir(r.home.parent().unwrap());
+    let out = c.args(["--uninstall", "--yes", "--purge"]).output_retry();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--purge needs HOME"));
+    assert!(r.bin.exists() && r.home.join(".oxshrc").exists());
+}
