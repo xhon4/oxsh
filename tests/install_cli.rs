@@ -313,12 +313,12 @@ fn doctor_and_the_other_new_flags_are_usage_errors_in_bad_company() {
 fn the_new_flags_after_the_script_are_data() {
     for flag in ["--doctor", "--uninstall", "--dry-run", "--purge", "--yes"] {
         let r = Rig::new("/bin/bash");
-        let run = r.run(&["-c", "echo \"$2\"", "x", flag]);
+        let run = r.run(&["-c", "echo \"$1\"", "x", flag]);
         // `$1` is the first script argument, `x`; the flag is `$2` and never an option
         assert_eq!(run.rc(), 0, "{flag}: {}", run.all());
         assert_eq!(run.out().trim(), "x", "{flag}");
         assert!(r.bin.exists() && !run.sudo, "{flag}");
-        let run = r.run(&["-c", "echo \"$2\"", flag]);
+        let run = r.run(&["-c", "echo \"$1\"", flag]);
         assert_eq!(run.out().trim(), flag, "{flag}");
         assert!(r.bin.exists() && !run.sudo, "{flag}");
     }
