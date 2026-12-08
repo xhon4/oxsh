@@ -15,7 +15,7 @@
 
 use crate::doctor::esc;
 use crate::setup::{
-    HelpCtx, Os, check_ownership_chain, check_shell_path, refusal_help, sh_quote_always,
+    HelpCtx, Meta, Os, check_ownership_chain, check_shell_path, refusal_help, sh_quote_always,
 };
 use crate::sysenv::{Kind, Sys};
 use std::io::{BufRead, Write};
@@ -322,10 +322,64 @@ fn check_way_back(sys: &dyn Sys, listed: &[String], previous: &str) -> Result<()
     if !sys.is_exec(p) {
         return Err(why("is not an executable regular file".into()));
     }
-    let stat = |q: &Path| sys.stat(q);
+    // Not a shell at all: a listed `nologin`/`false` would "work" as a way back
+    // and lock the account out. Judged by the written name and the resolved one
+    // (`/bin/false` may be a link to busybox, `/usr/sbin/nologin` a link too).
     let real = sys.canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    for name in [p, real.as_path()] {
+        let base = name
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if NOT_A_SHELL.contains(&base.as_str()) {
+            return Err(why(format!("is `{base}`, which is not a shell")));
+        }
+    }
+    let stat = |q: &Path| sys.stat(q);
+    // The path as written: every part (a link in it too) must be root-owned, so
+    // that nobody but root can point it somewhere else; then the file it leads to.
+    if let Err(e) = check_written_path(p, &stat) {
+        return Err(why(format!("is not safe: {e}")));
+    }
     if let Err(r) = check_ownership_chain(&real, &stat) {
         return Err(why(format!("is not safe: {r}")));
+    }
+    Ok(())
+}
+
+/// Names that are listed in `/etc/shells` on some systems but refuse a login.
+const NOT_A_SHELL: [&str; 3] = ["nologin", "false", "true"];
+
+/// Every component of `path`, as written, is root-owned and not writable by
+/// everyone or by us. A symbolic link in it counts as long as root owns it (the
+/// directory above it is checked in the previous step); the file it leads to is
+/// judged separately by `check_ownership_chain`.
+fn check_written_path(
+    path: &Path,
+    stat: &dyn Fn(&Path) -> std::io::Result<Meta>,
+) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    let comps: Vec<_> = path.components().collect();
+    for (i, c) in comps.iter().enumerate() {
+        cur.push(c);
+        let m = stat(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+        let last = i + 1 == comps.len();
+        let is_link_or_other = !m.is_dir && !m.is_file;
+        if !last && m.is_file {
+            return Err(format!("{} is not a directory", cur.display()));
+        }
+        if m.uid != 0 {
+            return Err(format!("{} is not owned by root", cur.display()));
+        }
+        // a link's own mode is meaningless (always 0777)
+        if !is_link_or_other {
+            if m.mode & 0o002 != 0 {
+                return Err(format!("{} is writable by everyone", cur.display()));
+            }
+            if m.writable_by_me {
+                return Err(format!("{} is writable by you", cur.display()));
+            }
+        }
     }
     Ok(())
 }
@@ -1185,6 +1239,94 @@ mod tests {
         let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
         assert_eq!(r.rc, 1);
         assert!(r.err.contains("is not safe"), "{}", r.err);
+    }
+
+    /// A link `link` -> `target`, owned by `uid`, in a directory chain owned by `dir_uid`.
+    fn add_link(s: &mut FakeSys, link: &str, target: &str, uid: u32) {
+        s.metas.insert(
+            PathBuf::from(link),
+            Meta {
+                uid,
+                mode: 0o777,
+                is_dir: false,
+                is_file: false,
+                writable_by_me: false,
+            },
+        );
+        s.kinds.insert(PathBuf::from(link), Kind::File);
+        s.canon.insert(PathBuf::from(link), PathBuf::from(target));
+        s.execs.insert(PathBuf::from(link));
+    }
+
+    fn list_in_shells(s: &mut FakeSys, extra: &str) {
+        let cur = String::from_utf8(s.files[Path::new(SHELLS_FILE)].clone()).unwrap();
+        s.files
+            .insert(SHELLS_FILE.into(), format!("{cur}{extra}\n").into_bytes());
+    }
+
+    #[test]
+    fn a_way_back_that_is_a_user_owned_link_to_a_good_shell_is_refused() {
+        // ~/bashlink -> /bin/bash, listed in /etc/shells: the target is safe, but
+        // its owner can point the link anywhere
+        let (mut s, db) = machine("/home/ana/bashlink");
+        s.root_dir("/home");
+        s.metas.insert(
+            "/home/ana".into(),
+            Meta {
+                uid: 1000,
+                mode: 0o755,
+                is_dir: true,
+                is_file: false,
+                writable_by_me: true,
+            },
+        );
+        s.kinds.insert("/home/ana".into(), Kind::Dir);
+        add_link(&mut s, "/home/ana/bashlink", "/bin/bash", 1000);
+        list_in_shells(&mut s, "/home/ana/bashlink");
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(true, false), None);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(r.err.contains("is not safe"), "{}", r.err);
+        assert!(x.calls().is_empty(), "{:?}", x.calls());
+    }
+
+    #[test]
+    fn a_root_owned_link_in_the_way_back_is_fine() {
+        // /usr/local/bin/sh-link (root) -> /bin/bash, and a merged /usr (/lib -> usr/lib)
+        let (mut s, db) = machine("/usr/local/bin/bashlink");
+        add_link(&mut s, "/usr/local/bin/bashlink", "/bin/bash", 0);
+        list_in_shells(&mut s, "/usr/local/bin/bashlink");
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+    }
+
+    #[test]
+    fn a_way_back_that_is_nologin_or_false_is_refused() {
+        for (shell, target) in [
+            ("/usr/sbin/nologin", "/usr/sbin/nologin"),
+            ("/bin/false", "/bin/false"),
+            ("/bin/true", "/bin/true"),
+            // a link to busybox: the written name gives it away
+            ("/bin/false", "/bin/busybox"),
+            // a harmless name linking to nologin: the resolved name gives it away
+            ("/bin/safe", "/usr/sbin/nologin"),
+        ] {
+            let (mut s, db) = machine(shell);
+            s.root_dir("/usr/sbin");
+            s.root_file(target, 0o755);
+            s.execs.insert(target.into());
+            if shell != target {
+                add_link(&mut s, shell, target, 0);
+            } else {
+                s.execs.insert(shell.into());
+            }
+            list_in_shells(&mut s, shell);
+            let x = FakeExec::ok(&db);
+            let r = go(&s, &db, &x, opts(true, false), None);
+            assert_eq!(r.rc, 1, "{shell} -> {target}: {}{}", r.out, r.err);
+            assert!(r.err.contains("which is not a shell"), "{shell}: {}", r.err);
+            assert!(x.calls().is_empty());
+        }
     }
 
     #[test]
