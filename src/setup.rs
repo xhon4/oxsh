@@ -846,10 +846,11 @@ fn platform_setup() -> i32 {
     }
     temp_dirs.push(t);
     let home = dirs::home_dir().map(|h| h.canonicalize().unwrap_or(h));
+    let sudo_path = crate::sysenv::sudo_program();
     let env = Env {
         binary: binary.clone(),
         shells_file: Path::new(SHELLS_FILE),
-        sudo: OsStr::new("sudo"),
+        sudo: &sudo_path,
         home,
         temp_dirs,
         stat: &sys::stat,
@@ -952,10 +953,11 @@ fn platform_setup_dry_run() -> i32 {
     let sysenv = crate::sysenv::RealSys;
     let temp_dirs = crate::sysenv::Sys::temp_dirs(&sysenv);
     let home = crate::sysenv::Sys::home(&sysenv);
+    let sudo_path = crate::sysenv::sudo_program();
     let env = Env {
         binary: binary.clone(),
         shells_file: Path::new(SHELLS_FILE),
-        sudo: OsStr::new("sudo"),
+        sudo: &sudo_path,
         home,
         temp_dirs,
         stat: &sys::stat,

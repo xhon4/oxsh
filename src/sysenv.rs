@@ -90,44 +90,91 @@ pub fn resolve_program(name: &str, path_env: &str) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
-/// Run a read-only helper and return its stdout when it exits 0 in time.
+/// The most stdout `capture_program` accepts. More is an ERROR, never a cut:
+/// a safety decision must not be made on a prefix of an answer.
+pub const CAPTURE_LIMIT: usize = 32 << 20;
+
+/// How long, after the helper has exited, we wait for its stdout to reach EOF.
+/// A helper that left a background process holding the pipe is an error.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// `sudo` for the real machine: found only in the absolute `PATH` entries,
+/// like every other helper. When it is not there the returned path does not
+/// exist, so running it fails with "cannot run sudo: No such file".
+pub fn sudo_program() -> std::ffi::OsString {
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    resolve_program("sudo", &path_env)
+        .map(PathBuf::into_os_string)
+        .unwrap_or_else(|| "/nonexistent/sudo-not-on-an-absolute-PATH-entry".into())
+}
+
+/// Run a read-only helper and return its COMPLETE stdout when it exits 0 in
+/// time. Anything else is an `Err`: a failure, a timeout, output longer than
+/// [`CAPTURE_LIMIT`], or a helper that leaves a process holding its stdout.
 ///
 /// The helper starts in `/` and with `RUSTUP_AUTO_INSTALL=0`: a rustup shim
 /// (`rustc --version`) otherwise reads `rust-toolchain.toml` from the current
 /// directory and may download and install a toolchain, which a read-only check
-/// must never cause. stdout is drained by a thread while we wait, so a helper
-/// that prints more than a pipe buffer neither stalls nor gets killed.
+/// must never cause. It runs in its own process group, which is killed when it
+/// times out. stdout is drained by a thread while we wait, so a helper that
+/// prints more than a pipe buffer neither stalls nor gets killed.
 pub fn capture_program(cmd: &str, args: &[&str]) -> Result<String, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let path_env = std::env::var("PATH").unwrap_or_default();
     let program =
         resolve_program(cmd, &path_env).ok_or_else(|| format!("cannot run {cmd}: not found"))?;
-    let mut child = Command::new(&program)
+    let mut command = Command::new(&program);
+    command
         .args(args)
         .current_dir("/")
         .env("RUSTUP_AUTO_INSTALL", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("cannot run {cmd}: {e}"))?;
     let mut so = child.stdout.take().expect("stdout is piped");
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, bool)>();
+    std::thread::spawn(move || {
         let mut kept = Vec::new();
+        let mut too_long = false;
         let mut buf = [0u8; 8192];
         loop {
             match so.read(&mut buf) {
                 Ok(0) | Err(_) => break,
+                Ok(_) if too_long => {} // keep draining so the helper never blocks
                 Ok(n) => {
-                    // keep at most 1 MiB; keep draining so the helper never blocks
-                    let room = (1usize << 20).saturating_sub(kept.len());
-                    kept.extend_from_slice(&buf[..n.min(room)]);
+                    if kept.len() + n <= CAPTURE_LIMIT {
+                        kept.extend_from_slice(&buf[..n]);
+                    } else {
+                        // remember it, and drop what we have: never a prefix
+                        too_long = true;
+                        kept.clear();
+                    }
                 }
             }
         }
-        kept
+        let _ = tx.send((kept, too_long));
     });
+    let kill_group = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // SAFETY: plain syscall; the child is not reaped yet, so its pid
+            // (= its process group id) cannot belong to anybody else.
+            unsafe {
+                kill(-(child.id() as i32), 9);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let deadline = std::time::Instant::now() + CAPTURE_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -136,9 +183,7 @@ pub fn capture_program(cmd: &str, args: &[&str]) -> Result<String, String> {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                // a grandchild may still hold the pipe: do not wait for the reader
+                kill_group(&mut child);
                 return Err(format!("{cmd} did not answer within {CAPTURE_TIMEOUT:?}"));
             }
             Err(e) => return Err(format!("{cmd}: {e}")),
@@ -147,8 +192,16 @@ pub fn capture_program(cmd: &str, args: &[&str]) -> Result<String, String> {
     if !status.success() {
         return Err(format!("{cmd} failed ({status})"));
     }
-    let out = reader.join().unwrap_or_default();
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    match rx.recv_timeout(DRAIN_GRACE) {
+        Ok((_, true)) => Err(format!(
+            "{cmd} printed more than {} MiB; the answer is not used",
+            CAPTURE_LIMIT >> 20
+        )),
+        Ok((out, false)) => Ok(String::from_utf8_lossy(&out).into_owned()),
+        Err(_) => Err(format!(
+            "{cmd} left a process running that keeps its output open"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -165,10 +218,58 @@ mod capture_tests {
     #[test]
     fn a_helper_with_a_lot_of_output_is_neither_stalled_nor_killed() {
         let t = std::time::Instant::now();
+        // 3 MB: well past a pipe buffer, well under the limit: returned whole
         let out =
             capture_program("/bin/sh", &["-c", "head -c 3000000 /dev/zero | tr '\\0' x"]).unwrap();
-        assert_eq!(out.len(), 1 << 20, "capped at 1 MiB");
+        assert_eq!(out.len(), 3_000_000);
         assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    }
+
+    /// R2-B1: more than the limit is an error, never a prefix, whatever byte
+    /// the cut would have fallen on.
+    #[test]
+    fn output_over_the_limit_is_an_error_not_a_prefix() {
+        let n = CAPTURE_LIMIT + 1;
+        for script in [
+            // one byte over: the cut would be inside the last line
+            format!("head -c {n} /dev/zero | tr '\\0' x"),
+            // exactly at a line end: 64-byte lines, 1 extra full line over the limit
+            format!(
+                "yes 0123456789012345678901234567890123456789012345678901234567890123 | head -c {}",
+                (CAPTURE_LIMIT / 65 + 1) * 65
+            ),
+        ] {
+            let r = capture_program("/bin/sh", &["-c", &script]);
+            let e = r.expect_err("a cut answer must not be returned");
+            assert!(e.contains("more than"), "{e}");
+        }
+        // exactly the limit is still fine
+        let ok = capture_program(
+            "/bin/sh",
+            &[
+                "-c",
+                &format!("head -c {CAPTURE_LIMIT} /dev/zero | tr '\\0' x"),
+            ],
+        );
+        assert_eq!(ok.unwrap().len(), CAPTURE_LIMIT);
+    }
+
+    /// R2-N1: a helper that exits but leaves a process holding stdout.
+    #[test]
+    fn a_helper_that_leaves_a_background_process_is_an_error_not_a_hang() {
+        let t = std::time::Instant::now();
+        let r = capture_program("/bin/sh", &["-c", "echo hi; sleep 30 &"]);
+        assert!(r.is_err(), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    }
+
+    /// A hung helper is killed with its whole process group.
+    #[test]
+    fn a_hung_helper_and_its_children_are_killed_after_the_timeout() {
+        let t = std::time::Instant::now();
+        let r = capture_program("/bin/sh", &["-c", "sleep 60 & sleep 60"]);
+        assert!(r.is_err());
+        assert!(t.elapsed() < Duration::from_secs(9), "{:?}", t.elapsed());
     }
 
     #[test]
@@ -176,6 +277,12 @@ mod capture_tests {
         assert!(capture_program("/bin/sh", &["-c", "exit 3"]).is_err());
         assert!(capture_program("/nonexistent/prog", &[]).is_err());
         assert!(capture_program("relative/prog", &[]).is_err());
+    }
+
+    #[test]
+    fn sudo_is_resolved_like_every_other_helper() {
+        // never the bare name (which execvp would look up in "" or ".")
+        assert!(Path::new(&sudo_program()).is_absolute());
     }
 
     #[test]
