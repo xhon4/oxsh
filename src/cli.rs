@@ -616,6 +616,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn set_login_shell_modifiers_reach_the_action() {
+        for (args, dry_run, yes) in [
+            (&["--set-login-shell"][..], false, false),
+            (&["--set-login-shell", "--dry-run"], true, false),
+            (&["--set-login-shell", "--yes"], false, true),
+            (&["--yes", "--dry-run", "--set-login-shell"], true, true),
+        ] {
+            assert_eq!(
+                parse(&argv(args)),
+                Ok(Action::SetLoginShell { dry_run, yes }),
+                "{args:?}"
+            );
+        }
+    }
+
     /// P5: a modifier without its action is a usage error.
     #[test]
     fn modifiers_alone_are_usage_errors() {

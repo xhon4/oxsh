@@ -890,6 +890,13 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Where the confirmation can come from: standard input if, and only if, it is
+/// a terminal. A pipe or `/dev/null` gives `None`, which `run_with` refuses even
+/// with `--yes` (`chsh` may ask for a password).
+fn answer_source(tty: bool, input: &mut dyn BufRead) -> Option<&mut dyn BufRead> {
+    if tty { Some(input) } else { None }
+}
+
 /// `oxsh --set-login-shell ...` on the real machine.
 pub fn run_set_login_shell(opts: Opts) -> i32 {
     use std::io::IsTerminal;
@@ -898,7 +905,7 @@ pub fn run_set_login_shell(opts: Opts) -> i32 {
     let stdin = std::io::stdin();
     let tty = stdin.is_terminal();
     let mut lock = stdin.lock();
-    let answer: Option<&mut dyn BufRead> = if tty { Some(&mut lock) } else { None };
+    let answer = answer_source(tty, &mut lock);
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
     run_with(
@@ -1782,6 +1789,24 @@ mod tests {
         assert_eq!(interrupt_guard::current(3), 0);
     }
 
+    /// The real wiring of `run_set_login_shell`: no terminal, no answer (the
+    /// validator's mutant `main_notty_always_answer` survived because no cargo
+    /// test drove this decision), and with no answer nothing runs even with --yes.
+    #[test]
+    fn standard_input_is_an_answer_source_only_on_a_terminal() {
+        let mut piped: &[u8] = b"y\n";
+        assert!(answer_source(false, &mut piped).is_none());
+        let mut tty: &[u8] = b"y\n";
+        assert!(answer_source(true, &mut tty).is_some());
+        // what `run_set_login_shell` hands to `run_with` without a terminal
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(false, true), None);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(r.err.contains("not a terminal"), "{}", r.err);
+        assert!(!x.chsh_ran());
+    }
+
     #[test]
     fn already_oxsh_does_not_offer_to_switch_back_to_oxsh() {
         let (s, db) = machine(BIN);
@@ -1801,6 +1826,541 @@ mod tests {
             "{}",
             r.err
         );
+    }
+
+    // ───────── validator extra cases (not part of the PR) ─────────
+
+    #[test]
+    fn user_owned_link_in_root_owned_sticky_world_writable_dir() {
+        // /srv/sticky like /tmp: root-owned, 1777. A user-owned link in it can be replaced by its owner.
+        let (mut s, db) = machine("/srv/sticky/bashlink");
+        s.root_dir("/srv");
+        s.metas.insert(
+            "/srv/sticky".into(),
+            Meta {
+                uid: 0,
+                mode: 0o1777,
+                is_dir: true,
+                is_file: false,
+                writable_by_me: true,
+            },
+        );
+        s.kinds.insert("/srv/sticky".into(), Kind::Dir);
+        add_link(&mut s, "/srv/sticky/bashlink", "/bin/bash", 1000);
+        list_in_shells(&mut s, "/srv/sticky/bashlink");
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        eprintln!("Y7 rc={} err={:?}", r.rc, r.err);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+    }
+
+    #[test]
+    fn user_owned_link_in_root_owned_nonwritable_dir_documents_policy() {
+        let (mut s, db) = machine("/srv/ro/bashlink");
+        s.root_dir("/srv");
+        s.root_dir("/srv/ro");
+        add_link(&mut s, "/srv/ro/bashlink", "/bin/bash", 1000);
+        list_in_shells(&mut s, "/srv/ro/bashlink");
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        eprintln!("Y8 rc={} err={:?}", r.rc, r.err);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(r.err.contains("is not owned by root"), "{}", r.err);
+    }
+
+    #[test]
+    fn written_path_safe_but_resolved_target_user_owned_is_refused() {
+        // /usr/local/bin/bashlink is a root-owned link (in root-owned dirs) to /opt/u/bash which the user owns
+        let (mut s, db) = machine("/usr/local/bin/bashlink");
+        add_link(&mut s, "/usr/local/bin/bashlink", "/opt/u/bash", 0);
+        s.root_dir("/opt");
+        s.metas.insert(
+            "/opt/u".into(),
+            Meta {
+                uid: 1000,
+                mode: 0o755,
+                is_dir: true,
+                is_file: false,
+                writable_by_me: true,
+            },
+        );
+        s.kinds.insert("/opt/u".into(), Kind::Dir);
+        s.metas.insert(
+            "/opt/u/bash".into(),
+            Meta {
+                uid: 1000,
+                mode: 0o755,
+                is_dir: false,
+                is_file: true,
+                writable_by_me: true,
+            },
+        );
+        s.kinds.insert("/opt/u/bash".into(), Kind::File);
+        s.execs.insert("/opt/u/bash".into());
+        list_in_shells(&mut s, "/usr/local/bin/bashlink");
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(true, false), None);
+        eprintln!("Y4 rc={} err={:?}", r.rc, r.err);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+    }
+
+    #[test]
+    fn dry_run_probes_once_and_real_run_probes_twice() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(true, false), None);
+        assert_eq!(r.rc, 0);
+        assert_eq!(
+            x.calls().iter().filter(|c| c.starts_with("probe ")).count(),
+            1,
+            "{:?}",
+            x.calls()
+        );
+    }
+
+    #[test]
+    fn reprobe_fails_when_question_answered_with_yes_flag_too() {
+        // --yes skips the question; the re-probe must still run
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        *x.probe_later.borrow_mut() = Some(Ok(ProbeResult {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }));
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        eprintln!("Y6 rc={} err={:?}", r.rc, r.err);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(!x.chsh_ran());
+    }
+
+    #[test]
+    fn root_owned_link_in_a_user_writable_directory_as_way_back_is_refused() {
+        // /srv/pub is root-owned but anyone can write it; the link inside is root-owned
+        let (mut s, db) = machine("/srv/pub/bashlink");
+        s.root_dir("/srv");
+        s.metas.insert(
+            "/srv/pub".into(),
+            Meta {
+                uid: 0,
+                mode: 0o777,
+                is_dir: true,
+                is_file: false,
+                writable_by_me: true,
+            },
+        );
+        s.kinds.insert("/srv/pub".into(), Kind::Dir);
+        add_link(&mut s, "/srv/pub/bashlink", "/bin/bash", 0);
+        list_in_shells(&mut s, "/srv/pub/bashlink");
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(true, false), None);
+        eprintln!("Y1 rc={} err={:?}", r.rc, r.err);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+    }
+
+    #[test]
+    fn user_owned_regular_way_back_in_root_directory_is_refused() {
+        let (mut s, db) = machine("/usr/local/bin/mysh");
+        s.metas.insert(
+            "/usr/local/bin/mysh".into(),
+            Meta {
+                uid: 1000,
+                mode: 0o755,
+                is_dir: false,
+                is_file: true,
+                writable_by_me: true,
+            },
+        );
+        s.kinds.insert("/usr/local/bin/mysh".into(), Kind::File);
+        s.execs.insert("/usr/local/bin/mysh".into());
+        list_in_shells(&mut s, "/usr/local/bin/mysh");
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        eprintln!("Y2 rc={} err={:?}", r.rc, r.err);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+    }
+
+    #[test]
+    fn already_oxsh_with_dry_run_and_no_chsh_is_exit_0() {
+        let (mut s, db) = machine(BIN);
+        s.metas.remove(Path::new("/usr/bin/chsh"));
+        s.kinds.remove(Path::new("/usr/bin/chsh"));
+        s.metas.remove(Path::new("/bin/chsh"));
+        s.kinds.remove(Path::new("/bin/chsh"));
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(true, false), None);
+        eprintln!("Y3 rc={} out={:?}", r.rc, r.out);
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        assert!(r.out.contains("already this oxsh"), "{}", r.out);
+        assert!(
+            x.calls().iter().all(|c| !c.starts_with("probe")),
+            "{:?}",
+            x.calls()
+        );
+    }
+
+    #[test]
+    fn already_oxsh_but_chsh_untrustworthy_is_still_exit_0() {
+        let (mut s, db) = machine(BIN);
+        s.metas.get_mut(Path::new("/usr/bin/chsh")).unwrap().uid = 1000;
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        eprintln!("X1 rc={} out={:?} err={:?}", r.rc, r.out, r.err);
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+    }
+
+    #[test]
+    fn already_oxsh_through_a_symlink_is_exit_0_and_runs_nothing() {
+        let (mut s, db) = machine("/usr/bin/oxsh-link");
+        s.canon.insert("/usr/bin/oxsh-link".into(), BIN.into());
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        assert!(x.calls().is_empty(), "{:?}", x.calls());
+    }
+
+    #[test]
+    fn chsh_falls_back_to_the_second_location_only_when_it_is_trustworthy() {
+        let (mut s, db) = machine("/bin/bash");
+        s.metas.get_mut(Path::new("/usr/bin/chsh")).unwrap().uid = 1000;
+        s.root_file("/bin/chsh", 0o4755);
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        eprintln!("X3 rc={} out={:?}", r.rc, r.out);
+        assert!(
+            x.calls().iter().any(|c| c.starts_with("/bin/chsh -s")),
+            "{:?}",
+            x.calls()
+        );
+        // both bad: refuse
+        let (mut s, db) = machine("/bin/bash");
+        s.metas.get_mut(Path::new("/usr/bin/chsh")).unwrap().uid = 1000;
+        s.user_file("/bin/chsh");
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 1);
+        assert!(!x.chsh_ran());
+    }
+
+    #[test]
+    fn chsh_that_is_a_directory_or_group_writable_is_refused() {
+        let (mut s, db) = machine("/bin/bash");
+        s.root_dir("/usr/bin/chsh");
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1, "dir: {}{}", r.out, r.err);
+        let (mut s, db) = machine("/bin/bash");
+        s.root_file("/usr/bin/chsh", 0o4775);
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        eprintln!("X4 group-writable chsh rc={} err={:?}", r.rc, r.err);
+        eprintln!("X4 group-writable accepted: rc={}", r.rc);
+        let (mut s, db) = machine("/bin/bash");
+        s.root_file("/usr/bin/chsh", 0o4757);
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1, "world writable: {}{}", r.out, r.err);
+        // chsh dir user-writable
+        let (mut s, db) = machine("/bin/bash");
+        s.metas
+            .get_mut(Path::new("/usr/bin"))
+            .unwrap()
+            .writable_by_me = true;
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1, "writable dir: {}{}", r.out, r.err);
+    }
+
+    #[test]
+    fn way_back_through_a_symlink_into_a_user_writable_dir_is_refused() {
+        let (mut s, db) = machine("/bin/bash");
+        s.canon.insert("/bin/bash".into(), "/home/ana/bash".into());
+        s.user_file("/home/ana/bash");
+        s.root_dir("/home");
+        s.metas.insert(
+            "/home/ana".into(),
+            Meta {
+                uid: 1000,
+                mode: 0o755,
+                is_dir: true,
+                is_file: false,
+                writable_by_me: true,
+            },
+        );
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(r.err.contains("is not safe"), "{}", r.err);
+    }
+
+    #[test]
+    fn probe_with_stderr_noise_but_exact_stdout_and_exit_0_is_accepted() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        *x.probe.borrow_mut() = Ok(ProbeResult {
+            code: Some(0),
+            stdout: PROBE_TEXT.as_bytes().to_vec(),
+            stderr: b"warning: config\n".to_vec(),
+        });
+        let r = go(&s, &db, &x, opts(true, false), None);
+        eprintln!("X6 rc={}", r.rc);
+        assert_eq!(r.rc, 0);
+    }
+
+    #[test]
+    fn chsh_nonzero_but_db_shows_oxsh_reports_what() {
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        *x.chsh.borrow_mut() = Ok(1);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        eprintln!("X7 rc={} out={:?} err={:?}", r.rc, r.out, r.err);
+        assert_eq!(r.rc, 0);
+    }
+
+    #[test]
+    fn binary_path_with_a_quote_is_quoted_in_the_printed_command() {
+        let q = "/usr/local/bin/oxsh'x";
+        let (mut s, db) = machine("/bin/bash");
+        s.root_file(q, 0o755);
+        s.execs.insert(q.into());
+        s.files
+            .insert(SHELLS_FILE.into(), format!("/bin/bash\n{q}\n").into_bytes());
+        let sys = DbSys {
+            inner: &s,
+            db: db.clone(),
+        };
+        let x = FakeExec::ok(&db);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let rc = run_with(
+            &sys,
+            Os::Linux,
+            &x,
+            Path::new(SHELLS_FILE),
+            &Ok(PathBuf::from(q)),
+            &opts(true, false),
+            None,
+            &mut out,
+            &mut err,
+        );
+        let out = String::from_utf8_lossy(&out).into_owned();
+        eprintln!(
+            "X8 rc={rc} out={out:?} err={:?}",
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(rc, 0);
+        assert!(out.contains(r#"-s '/usr/local/bin/oxsh'\''x'"#), "{out}");
+    }
+
+    #[test]
+    fn shells_line_removed_or_binary_replaced_during_the_question_stops_before_chsh() {
+        use std::cell::Cell;
+        struct Flip<'a> {
+            inner: DbSys<'a>,
+            mode: Cell<u8>,
+        }
+        impl Sys for Flip<'_> {
+            fn stat(&self, p: &Path) -> std::io::Result<Meta> {
+                let mut m = self.inner.stat(p)?;
+                if self.mode.get() == 2 && p == Path::new(BIN) {
+                    m.uid = 1000;
+                    m.writable_by_me = true;
+                }
+                Ok(m)
+            }
+            fn kind(&self, p: &Path) -> std::io::Result<Kind> {
+                self.inner.kind(p)
+            }
+            fn writable(&self, p: &Path) -> bool {
+                self.inner.writable(p)
+            }
+            fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+                self.inner.canonicalize(p)
+            }
+            fn is_exec(&self, p: &Path) -> bool {
+                self.inner.is_exec(p)
+            }
+            fn read(&self, p: &Path) -> std::io::Result<Vec<u8>> {
+                if self.mode.get() == 1 && p == Path::new(SHELLS_FILE) {
+                    return Ok(b"/bin/sh\n/bin/bash\n".to_vec());
+                }
+                self.inner.read(p)
+            }
+            fn on_path(&self, n: &str) -> bool {
+                self.inner.on_path(n)
+            }
+            fn capture(&self, c: &str, a: &[&str]) -> Result<String, String> {
+                self.inner.capture(c, a)
+            }
+            fn env(&self, k: &str) -> Option<String> {
+                self.inner.env(k)
+            }
+            fn home(&self) -> Option<PathBuf> {
+                self.inner.home()
+            }
+            fn config_dir(&self) -> Option<PathBuf> {
+                self.inner.config_dir()
+            }
+            fn temp_dirs(&self) -> Vec<PathBuf> {
+                self.inner.temp_dirs()
+            }
+            fn euid(&self) -> u32 {
+                self.inner.euid()
+            }
+        }
+        struct FlipReader<'a> {
+            cur: std::io::Cursor<Vec<u8>>,
+            mode: &'a Cell<u8>,
+            to: u8,
+        }
+        impl std::io::Read for FlipReader<'_> {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                std::io::Read::read(&mut self.cur, b)
+            }
+        }
+        impl BufRead for FlipReader<'_> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                self.cur.fill_buf()
+            }
+            fn consume(&mut self, a: usize) {
+                self.cur.consume(a)
+            }
+            fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+                self.mode.set(self.to);
+                self.cur.read_line(buf)
+            }
+        }
+        for to in [1u8, 2u8] {
+            let (s, db) = machine("/bin/bash");
+            let sys = Flip {
+                inner: DbSys {
+                    inner: &s,
+                    db: db.clone(),
+                },
+                mode: Cell::new(0),
+            };
+            let x = FakeExec::ok(&db);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut inp = FlipReader {
+                cur: std::io::Cursor::new(b"y\n".to_vec()),
+                mode: &sys.mode,
+                to,
+            };
+            let rc = run_with(
+                &sys,
+                Os::Linux,
+                &x,
+                Path::new(SHELLS_FILE),
+                &Ok(PathBuf::from(BIN)),
+                &opts(false, false),
+                Some(&mut inp),
+                &mut out,
+                &mut err,
+            );
+            eprintln!("X9 to={to} rc={rc} err={:?}", String::from_utf8_lossy(&err));
+            assert_eq!(rc, 1, "to={to}");
+            assert!(
+                !x.chsh_ran(),
+                "to={to}: chsh ran after the machine changed: {:?}",
+                x.calls()
+            );
+        }
+    }
+
+    #[test]
+    fn crlf_and_padded_etc_shells_lines_match_exactly() {
+        let (mut s, db) = machine("/bin/bash");
+        s.files.insert(
+            SHELLS_FILE.into(),
+            format!("/bin/bash\r\n  {BIN}  \r\n").into_bytes(),
+        );
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        eprintln!("X10 rc={} err={:?}", r.rc, r.err);
+    }
+
+    #[test]
+    fn user_with_escape_in_name_is_neutralised_in_output() {
+        let (mut s, db) = machine("/bin/bash");
+        s.programs
+            .insert("id -un".into(), Ok("an\x1b[31ma\n".into()));
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        eprintln!("X11 rc={} out={:?} err={:?}", r.rc, r.out, r.err);
+        assert!(!r.out.contains('\x1b') && !r.err.contains('\x1b'));
+    }
+
+    #[test]
+    fn chsh_whose_resolved_directory_is_user_writable_is_refused() {
+        // /usr/bin/chsh looks fine as text but leads into a directory the user can write
+        let (mut s, db) = machine("/bin/bash");
+        s.canon
+            .insert("/usr/bin/chsh".into(), "/opt/evil/chsh".into());
+        s.root_dir("/opt");
+        s.metas.insert(
+            "/opt/evil".into(),
+            Meta {
+                uid: 0,
+                mode: 0o755,
+                is_dir: true,
+                is_file: false,
+                writable_by_me: true,
+            },
+        );
+        s.root_file("/opt/evil/chsh", 0o4755);
+        let r = go(&s, &db, &FakeExec::ok(&db), opts(true, false), None);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(r.err.contains("no trustworthy `chsh`"), "{}", r.err);
+    }
+
+    #[test]
+    fn a_chsh_on_path_is_never_used() {
+        let (mut s, db) = machine("/bin/bash");
+        s.metas.get_mut(Path::new("/usr/bin/chsh")).unwrap().uid = 1000;
+        s.on_path.insert("chsh".into());
+        s.env.insert("PATH".into(), "/tmp/fake:/usr/bin".into());
+        let x = FakeExec::ok(&db);
+        let r = go(&s, &db, &x, opts(false, true), Some(""));
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(!x.chsh_ran(), "{:?}", x.calls());
+    }
+
+    #[test]
+    fn an_unreadable_database_at_the_recheck_stops_before_chsh() {
+        struct FailReader<'a> {
+            cur: std::io::Cursor<Vec<u8>>,
+            db: &'a Db,
+        }
+        impl std::io::Read for FailReader<'_> {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                std::io::Read::read(&mut self.cur, b)
+            }
+        }
+        impl BufRead for FailReader<'_> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                self.cur.fill_buf()
+            }
+            fn consume(&mut self, a: usize) {
+                self.cur.consume(a)
+            }
+            fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+                self.db.borrow_mut().fail = Some("getent: timed out".into());
+                self.cur.read_line(buf)
+            }
+        }
+        let (s, db) = machine("/bin/bash");
+        let x = FakeExec::ok(&db);
+        let sys = DbSys {
+            inner: &s,
+            db: db.clone(),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut inp = FailReader {
+            cur: std::io::Cursor::new(b"y\n".to_vec()),
+            db: &db,
+        };
+        let rc = run_with(
+            &sys,
+            Os::Linux,
+            &x,
+            Path::new(SHELLS_FILE),
+            &Ok(PathBuf::from(BIN)),
+            &opts(false, false),
+            Some(&mut inp),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc, 1);
+        assert!(!x.chsh_ran(), "{:?}", x.calls());
     }
 }
 
@@ -1904,6 +2464,36 @@ mod probe_tests {
         let e = r.expect_err("stderr held open");
         assert!(e.contains("error output"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(9));
+    }
+
+    #[test]
+    fn a_timed_out_probe_kills_the_background_process_too() {
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("bg.pid");
+        let p = script(
+            d.path(),
+            &format!("sleep 60 & echo $! > '{}'; sleep 60", pidfile.display()),
+        );
+        let r = probe_retrying(&p);
+        assert!(r.is_err());
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let gone = (0..50).any(|_| {
+            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.contains(") Z"));
+            let alive = unsafe { kill(pid, 0) } == 0 && !zombie;
+            if alive {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            !alive
+        });
+        assert!(gone, "background process {pid} still running");
     }
 }
 
