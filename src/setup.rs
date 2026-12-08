@@ -161,7 +161,7 @@ pub fn check_shell_path(
 /// Every element from `/` to `path` is a real file/directory owned by root,
 /// not writable by everyone or by the invoking user; the last one is an
 /// executable file.
-fn check_ownership_chain(
+pub(crate) fn check_ownership_chain(
     path: &Path,
     stat: &dyn Fn(&Path) -> std::io::Result<Meta>,
 ) -> Result<(), Refusal> {

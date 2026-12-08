@@ -36,6 +36,7 @@ mod loginshell;
 mod parser;
 mod prompt;
 mod scripting;
+mod setlogin;
 mod setup;
 mod shell;
 mod structured;
@@ -152,9 +153,18 @@ fn main() {
             purge,
             yes,
         })),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        cli::Action::SetLoginShell { dry_run, yes } => {
+            std::process::exit(setlogin::run_set_login_shell(setlogin::Opts {
+                dry_run,
+                yes,
+            }))
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        cli::Action::Doctor | cli::Action::Uninstall { .. } => {
-            eprintln!("oxsh: --doctor and --uninstall are not supported on this platform");
+        cli::Action::Doctor
+        | cli::Action::Uninstall { .. }
+        | cli::Action::SetLoginShell { .. } => {
+            eprintln!("oxsh: --doctor, --uninstall and --set-login-shell are not supported on this platform");
             std::process::exit(1);
         }
         cli::Action::Command { script, args } => Some((script, args)),
