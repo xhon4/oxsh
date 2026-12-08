@@ -266,13 +266,40 @@ mod capture_tests {
         assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     }
 
-    /// A hung helper is killed with its whole process group.
+    /// A hung helper is killed with its whole process group: the background
+    /// process it started does not survive it.
     #[test]
     fn a_hung_helper_and_its_children_are_killed_after_the_timeout() {
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("child.pid");
+        let script = format!("sleep 60 & echo $! > '{}'; sleep 60", pidfile.display());
         let t = std::time::Instant::now();
-        let r = capture_program("/bin/sh", &["-c", "sleep 60 & sleep 60"]);
+        let r = capture_program("/bin/sh", &["-c", &script]);
         assert!(r.is_err());
         assert!(t.elapsed() < Duration::from_secs(9), "{:?}", t.elapsed());
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // signal 0 only asks "does it exist"; give the kernel a moment to reap
+        let gone = (0..50).any(|_| {
+            // SAFETY: signal 0 sends nothing.
+            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|st| st.contains(") Z"));
+            let alive = unsafe { kill(pid, 0) } == 0 && !zombie;
+            if alive {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            !alive
+        });
+        assert!(
+            gone,
+            "the helper's background process {pid} is still running"
+        );
     }
 
     #[test]
