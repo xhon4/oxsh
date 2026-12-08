@@ -2426,8 +2426,13 @@ mod probe_tests {
             let t = Instant::now();
             let r = probe_retrying(&p);
             assert!(r.is_err(), "{body}: {r:?}");
+            // The error itself is asserted above and must still come back, not a
+            // hang (`sleep 30`). The wall-clock bound is only "well below that":
+            // the worst case is the 5 s probe timeout plus the kill (about 6 s per
+            // iteration), and a loaded box (an 81 s whole-suite run was seen) made
+            // 9 s too tight.
             assert!(
-                t.elapsed() < Duration::from_secs(9),
+                t.elapsed() < Duration::from_secs(15),
                 "{body}: {:?}",
                 t.elapsed()
             );
