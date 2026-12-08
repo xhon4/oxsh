@@ -101,6 +101,54 @@ pub fn login_shell(sys: &dyn Sys, os: Os) -> (Result<String, String>, Result<Str
     (user, shell)
 }
 
+/// Every `(user, shell)` in the account database: `getent passwd` (all
+/// accounts the system enumerates) or `dscl . -list /Users UserShell`.
+///
+/// Fail closed: an empty answer, a line that is not the expected shape, or a
+/// helper that fails is an error, never "no accounts". macOS accounts that have
+/// no `UserShell` are skipped (`dscl` prints the name alone).
+pub fn all_shells(sys: &dyn Sys, os: Os) -> Result<Vec<(String, String)>, String> {
+    let mut v = Vec::new();
+    match os {
+        Os::Linux => {
+            let out = sys
+                .capture("getent", &["passwd"])
+                .map_err(|e| format!("cannot list the accounts: {e}"))?;
+            for line in out.lines().filter(|l| !l.trim().is_empty()) {
+                let user = line.split(':').next().unwrap_or("").to_string();
+                match parse_passwd_line(line) {
+                    Ok(shell) => v.push((user, shell)),
+                    // a shell field that is not a usable path cannot be this binary
+                    Err(e) if e.starts_with("the login shell field") => {
+                        v.push((user, String::new()));
+                    }
+                    Err(e) => return Err(format!("unexpected line in the account list: {e}")),
+                }
+            }
+        }
+        Os::MacOs => {
+            let out = sys
+                .capture("dscl", &[".", "-list", "/Users", "UserShell"])
+                .map_err(|e| format!("cannot list the accounts: {e}"))?;
+            for line in out.lines().filter(|l| !l.trim().is_empty()) {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                match f.as_slice() {
+                    [_name] => {}
+                    [name, shell] if valid_shell(shell) => {
+                        v.push((name.to_string(), shell.to_string()))
+                    }
+                    [name, _] => v.push((name.to_string(), String::new())),
+                    _ => return Err("unexpected line in the account list".to_string()),
+                }
+            }
+        }
+    }
+    if v.is_empty() {
+        return Err("the account list is empty".to_string());
+    }
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +225,63 @@ mod tests {
             .insert("dscl".into(), Ok("UserShell: /bin/zsh\n".into()));
         assert_eq!(login_shell(&m, Os::MacOs).1, Ok("/bin/zsh".into()));
         assert_eq!(m.calls.borrow()[1], "dscl . -read /Users/ana UserShell");
+    }
+
+    #[test]
+    fn the_whole_account_database_is_listed_and_strictly_parsed() {
+        let mut s = FakeSys::default();
+        s.programs.insert(
+            "getent passwd".into(),
+            Ok("root:x:0:0:root:/root:/bin/bash\n\nbob:x:1001:1001::/home/bob:/usr/local/bin/oxsh\nnobody:x:65534:65534::/:\ndaemon:x:1:1::/:/bad shell\n".into()),
+        );
+        let v = all_shells(&s, Os::Linux).unwrap();
+        assert_eq!(
+            v,
+            vec![
+                ("root".to_string(), "/bin/bash".to_string()),
+                ("bob".to_string(), "/usr/local/bin/oxsh".to_string()),
+                ("nobody".to_string(), "/bin/sh".to_string()),
+                ("daemon".to_string(), String::new()),
+            ]
+        );
+        assert_eq!(s.calls.borrow().as_slice(), ["getent passwd"]);
+        // fail closed
+        for bad in [
+            Err("exit 2".to_string()),
+            Ok(String::new()),
+            Ok("\n\n".to_string()),
+            Ok("root:x:0:0:/root:/bin/bash\n".to_string()),
+            Ok("ok:x:1:1::/h:/bin/sh\ngarbage\n".to_string()),
+        ] {
+            let mut s = FakeSys::default();
+            s.programs.insert("getent passwd".into(), bad.clone());
+            assert!(all_shells(&s, Os::Linux).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_macos_account_list() {
+        let mut s = FakeSys::default();
+        s.programs.insert(
+            "dscl . -list /Users UserShell".into(),
+            Ok("_www                    /usr/bin/false\nana                     /opt/oxsh/bin/oxsh\nnoshell\n".into()),
+        );
+        let v = all_shells(&s, Os::MacOs).unwrap();
+        assert_eq!(
+            v,
+            vec![
+                ("_www".to_string(), "/usr/bin/false".to_string()),
+                ("ana".to_string(), "/opt/oxsh/bin/oxsh".to_string()),
+            ]
+        );
+        for bad in [
+            Err("x".to_string()),
+            Ok(String::new()),
+            Ok("a b c\n".to_string()),
+        ] {
+            let mut s = FakeSys::default();
+            s.programs.insert("dscl".into(), bad.clone());
+            assert!(all_shells(&s, Os::MacOs).is_err(), "{bad:?}");
+        }
     }
 }

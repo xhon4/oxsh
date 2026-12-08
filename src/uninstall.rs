@@ -118,6 +118,9 @@ pub struct Plan {
     pub purge: Vec<PurgeItem>,
     /// Config/history files that exist and stay (without `--purge`).
     pub kept: Vec<PathBuf>,
+    /// `--purge` was asked for but will not run, because the binary stays
+    /// (cargo owns it): the plan says so, as the real run does.
+    pub purge_skipped: bool,
     pub notes: Vec<String>,
 }
 
@@ -155,6 +158,16 @@ fn plan_shells(sys: &dyn Sys, shells_file: &Path, line: &str) -> Result<ShellsSt
             ));
         }
     };
+    // A FIFO (or device) would block `read` forever: look before reading.
+    if sys.kind(shells_file).is_ok_and(|k| k == Kind::Other) {
+        return Err(refuse(
+            format!(
+                "{} is not a regular file; oxsh will not read or replace it",
+                shells_file.display()
+            ),
+            &["fix /etc/shells, then run `oxsh --uninstall` again"],
+        ));
+    }
     let content = sys.read(shells_file).map_err(|e| {
         refuse(
             format!("cannot read {}: {e}", shells_file.display()),
@@ -313,6 +326,54 @@ pub fn plan(
         });
     }
 
+    // The binary is system-wide: no OTHER account may have it as login shell
+    // either (deleting it would lock that account out of ssh/login/su).
+    let accounts = crate::loginshell::all_shells(sys, os).map_err(|e| {
+        refuse(
+            format!(
+                "cannot check whether another account uses this oxsh as its login shell ({}); removing it could lock that account out (nothing was changed)",
+                esc(&e)
+            ),
+            &[
+                "check by hand: `getent passwd | grep oxsh` (macOS: `dscl . -list /Users UserShell`)",
+                "when no account lists this oxsh, run `oxsh --uninstall` again once the listing works",
+            ],
+        )
+    })?;
+    let users: Vec<&str> = accounts
+        .iter()
+        .filter(|(_, shell)| {
+            !shell.is_empty()
+                && (shell == text
+                    || sys
+                        .canonicalize(Path::new(shell))
+                        .is_ok_and(|c| c == *binary))
+        })
+        .map(|(u, _)| u.as_str())
+        .collect();
+    if !users.is_empty() {
+        let shown: Vec<String> = users.iter().take(10).map(|u| esc(u)).collect();
+        let more = users.len().saturating_sub(10);
+        let usermod = match os {
+            Os::Linux => "as root: usermod -s /bin/bash NAME   (or `chsh -s /bin/bash NAME`)",
+            Os::MacOs => "as an administrator: sudo dscl . -create /Users/NAME UserShell /bin/zsh",
+        };
+        return Err(Refused {
+            why: format!(
+                "{} account(s) use this oxsh as their login shell: {}{}; removing it would lock them out (nothing was changed)",
+                users.len(),
+                shown.join(", "),
+                if more > 0 { format!(" and {more} more") } else { String::new() }
+            ),
+            help: vec![
+                String::new(),
+                "Give each of those accounts another shell first (the account can run `chsh -s <shell>`, or an administrator:)".to_string(),
+                format!("  {usermod}"),
+                "then run `oxsh --uninstall` again.".to_string(),
+            ],
+        });
+    }
+
     let shells = plan_shells(sys, shells_file, text)?;
 
     // Who installed the binary decides how it can be removed.
@@ -334,6 +395,25 @@ pub fn plan(
     } else {
         BinStep::Sudo
     };
+
+    // --purge deletes under $HOME: it must be an absolute path, not whatever
+    // the current directory happens to make of a relative one.
+    // (`Sys::home` canonicalises, which would silently turn a relative HOME
+    // into wherever the current directory is: look at the variable itself.)
+    let env_home = sys.env("HOME");
+    if opts.purge
+        && !(home.as_ref().is_some_and(|h| h.is_absolute())
+            && env_home.as_deref().is_some_and(|h| h.starts_with('/')))
+    {
+        return Err(refuse(
+            format!(
+                "--purge needs HOME to be set to an absolute path (it is {}); it would not know which files are yours (nothing was changed)",
+                home.as_ref()
+                    .map_or("not set".to_string(), |h| esc(&h.to_string_lossy()))
+            ),
+            &["set HOME to your home directory, or run --uninstall without --purge"],
+        ));
+    }
 
     // Config, legacy config, history: only the fixed default locations.
     let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
@@ -402,6 +482,12 @@ pub fn plan(
         }
     }
 
+    // The real run skips --purge when the binary stays: say the same here.
+    let purge_skipped = opts.purge && matches!(bin, BinStep::Cargo(_));
+    if purge_skipped {
+        kept = purge.drain(..).map(|i| i.path).collect();
+    }
+
     Ok(Plan {
         binary: binary.clone(),
         login_shell: login,
@@ -409,6 +495,7 @@ pub fn plan(
         bin,
         purge,
         kept,
+        purge_skipped,
         notes,
     })
 }
@@ -421,7 +508,7 @@ fn q(p: &Path) -> String {
 pub fn describe(plan: &Plan, shells_file: &Path, opts: &Opts) -> Vec<String> {
     let mut v = vec![
         format!("Binary:       {}", esc(&plan.binary.to_string_lossy())),
-        format!("Login shell:  {} (not oxsh)", esc(&plan.login_shell)),
+        format!("Login shell:  {} (not this binary)", esc(&plan.login_shell)),
         String::new(),
         "This will, in this order, stopping at the first failure:".to_string(),
     ];
@@ -450,7 +537,12 @@ pub fn describe(plan: &Plan, shells_file: &Path, opts: &Opts) -> Vec<String> {
             esc(&d.to_string_lossy())
         )),
     }
-    if opts.purge {
+    if opts.purge && plan.purge_skipped {
+        v.push("  3. --purge: will NOT run (the binary stays, so the uninstall is not complete); your config and history are not touched".to_string());
+        for k in &plan.kept {
+            v.push(format!("     stays: {}", q(k)));
+        }
+    } else if opts.purge {
         if plan.purge.is_empty() {
             v.push("  3. --purge: no config or history file found, nothing to delete".to_string());
         }
@@ -579,10 +671,10 @@ fn exec_binary(
     }
 }
 
-/// Back up every item first; delete only if all backups worked.
-fn exec_purge(items: &[PurgeItem], out: &mut dyn Write) -> Result<(), String> {
+/// Copy every item to a `.bak.<time>` file. Done BEFORE anything is removed,
+/// so a backup that fails stops the whole uninstall while it is still whole.
+fn backup_purge(items: &[PurgeItem], out: &mut dyn Write) -> Result<(), String> {
     let stamp = crate::config::now_stamp();
-    let mut backups = Vec::new();
     for it in items {
         match crate::config::backup_existing(&it.path, &stamp) {
             Ok(b) => {
@@ -592,16 +684,20 @@ fn exec_purge(items: &[PurgeItem], out: &mut dyn Write) -> Result<(), String> {
                     esc(&it.path.to_string_lossy()),
                     esc(&b.to_string_lossy())
                 );
-                backups.push(b);
             }
             Err(e) => {
                 return Err(format!(
-                    "cannot back up {} ({e}); nothing was deleted",
+                    "cannot back up {} ({e}); nothing was changed (backups already made are only copies)",
                     esc(&it.path.to_string_lossy())
                 ));
             }
         }
     }
+    Ok(())
+}
+
+/// Delete the items (their backups exist).
+fn delete_purge(items: &[PurgeItem], out: &mut dyn Write) -> Result<(), String> {
     for it in items {
         std::fs::remove_file(&it.path)
             .map_err(|e| format!("cannot delete {}: {e}", esc(&it.path.to_string_lossy())))?;
@@ -694,6 +790,21 @@ pub fn run_with(
         }
     }
 
+    // 0. --purge: the copies first, while nothing has been removed yet
+    let backed_up = opts.purge && !plan.purge.is_empty();
+    if backed_up && let Err(e) = backup_purge(&plan.purge, out) {
+        wl!(err, "[!!] {e}");
+        return 1;
+    }
+    let copies_note = |err: &mut dyn Write| {
+        if backed_up {
+            wl!(
+                err,
+                "The *.bak.* files made by --purge are only copies; your originals are in place. Delete the copies if you do not need them."
+            );
+        }
+    };
+
     // 1. /etc/shells
     if let ShellsStep::Remove { old, new, .. } = &plan.shells {
         match exec_shells(sys, privr, shells_file, old, new) {
@@ -716,6 +827,7 @@ pub fn run_with(
                     esc(&plan.binary.to_string_lossy()),
                     shells_file.display()
                 );
+                copies_note(err);
                 return 1;
             }
         }
@@ -746,6 +858,7 @@ pub fn run_with(
                 wl!(err, "[!!] {e}");
                 wl!(err, "Delete it by hand: sudo rm -- {}", q(&plan.binary));
                 wl!(err, "Your config and history were not touched.");
+                copies_note(err);
                 return 1;
             }
         },
@@ -754,7 +867,7 @@ pub fn run_with(
     // 3. data
     if opts.purge {
         if complete {
-            if let Err(e) = exec_purge(&plan.purge, out) {
+            if let Err(e) = delete_purge(&plan.purge, out) {
                 wl!(err, "[!!] {e}");
                 return 1;
             }
@@ -900,10 +1013,16 @@ mod tests {
         sys.home = Some(home.clone());
         sys.config_dir = Some(home.join(".config"));
         sys.euid = 1000;
+        sys.env
+            .insert("HOME".into(), home.to_string_lossy().into_owned());
         sys.programs.insert("id -un".into(), Ok("ana\n".into()));
         sys.programs.insert(
             "getent passwd ana".into(),
             Ok("ana:x:1000:1000::/home/ana:/bin/bash\n".into()),
+        );
+        sys.programs.insert(
+            "getent passwd".into(),
+            Ok("root:x:0:0:root:/root:/bin/bash\nana:x:1000:1000::/home/ana:/bin/bash\n".into()),
         );
         T {
             _dir: dir,
@@ -953,6 +1072,12 @@ mod tests {
 
     fn shells_text(t: &T) -> String {
         std::fs::read_to_string(&t.shells).unwrap()
+    }
+
+    fn has_backup(t: &T) -> bool {
+        std::fs::read_dir(&t.home)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().contains(".bak."))
     }
 
     fn tmp_left(t: &T) -> bool {
@@ -1099,13 +1224,12 @@ mod tests {
                 t.home.join(".oxshrc").exists(),
                 "{fail}: --purge does not run (U12)"
             );
+            // the copies are made first; the originals are untouched
             assert!(
-                !std::fs::read_dir(&t.home).unwrap().any(|e| e
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".bak."))
+                has_backup(&t),
+                "{fail}: copies were made before anything changed"
             );
+            assert!(r.err.contains("only copies"), "{fail}: {}", r.err);
             assert!(r.err.contains("To finish by hand"), "{fail}");
         }
     }
@@ -1216,13 +1340,8 @@ mod tests {
         assert!(t.bin.exists());
         assert!(r.err.contains("sudo rm -- "), "{}", r.err);
         assert!(t.home.join(".oxshrc").exists());
-        assert!(
-            !std::fs::read_dir(&t.home).unwrap().any(|e| e
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains(".bak."))
-        );
+        assert!(has_backup(&t));
+        assert!(r.err.contains("only copies"), "{}", r.err);
         // the shells line is already gone (step 1 finished); say so by exit status only
         assert_eq!(shells_text(&t), SHELLS);
     }
@@ -1588,7 +1707,11 @@ mod tests {
         let r = go(&t, opts(true), &Direct::ok(), None);
         std::fs::set_permissions(&t.home, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
-        assert!(r.err.contains("nothing was deleted"), "{}", r.err);
+        assert!(r.err.contains("nothing was changed"), "{}", r.err);
+        // nothing else was touched either: the order is copies, shells, binary, delete
+        assert!(t.bin.exists());
+        assert!(shells_text(&t).contains("oxsh"));
+        assert!(!r.err.contains("nothing was deleted"));
         assert_eq!(
             std::fs::read_to_string(t.home.join(".oxshrc")).unwrap(),
             "a = 1\n"
@@ -1658,5 +1781,181 @@ mod tests {
             r.out
         );
         assert!(!r.out.contains('\x1b'));
+    }
+
+    // B1: any account, not only the invoker
+    fn accounts(t: &mut T, db: &str) {
+        t.sys.programs.insert("getent passwd".into(), Ok(db.into()));
+    }
+
+    #[test]
+    fn another_account_whose_login_shell_is_this_binary_blocks_the_uninstall() {
+        let mut t = t();
+        let link = t.root.join("link-oxsh");
+        std::os::unix::fs::symlink(&t.bin, &link).unwrap();
+        for shell in [t.bin.display().to_string(), link.display().to_string()] {
+            accounts(
+                &mut t,
+                &format!(
+                    "root:x:0:0::/root:/bin/bash\nana:x:1000:1000::/home/ana:/bin/bash\nbob:x:1001:1001::/home/bob:{shell}\n"
+                ),
+            );
+            for o in [
+                opts(true),
+                Opts {
+                    dry_run: true,
+                    purge: false,
+                    yes: false,
+                },
+            ] {
+                let p = Direct::ok();
+                let before = shells_text(&t);
+                let r = go(&t, o, &p, None);
+                assert_eq!(r.rc, 1, "{shell}: {}{}", r.out, r.err);
+                assert!(r.err.contains("bob"), "{shell}: {}", r.err);
+                assert!(r.err.contains("lock them out"), "{}", r.err);
+                assert!(r.err.contains("Nothing was changed"));
+                assert!(t.bin.exists() && p.calls().is_empty());
+                assert_eq!(shells_text(&t), before);
+            }
+        }
+        // many accounts: the list is capped
+        let mut db = String::from("ana:x:1000:1000::/home/ana:/bin/bash\n");
+        for i in 0..25 {
+            db.push_str(&format!("u{i}:x:{}:1::/h:{}\n", 2000 + i, t.bin.display()));
+        }
+        accounts(&mut t, &db);
+        let r = go(&t, opts(false), &Direct::ok(), None);
+        assert_eq!(r.rc, 1);
+        assert!(
+            r.err.contains("25 account(s)") && r.err.contains("and 15 more"),
+            "{}",
+            r.err
+        );
+        assert!(!r.err.contains("u24"), "{}", r.err);
+    }
+
+    #[test]
+    fn accounts_with_other_shells_do_not_block_and_an_unreadable_list_does() {
+        let mut t = t();
+        let bin = t.bin.display().to_string();
+        accounts(
+            &mut t,
+            &format!(
+                "ana:x:1000:1000::/home/ana:/bin/bash\nbob:x:1001:1::/h:{}-other\nnologin:x:2:2::/:/usr/sbin/nologin\nempty:x:3:3::/:\n",
+                bin
+            ),
+        );
+        let r = go(&t, opts(false), &Direct::ok(), None);
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+
+        // fail closed: no listing, an empty one, a garbled line
+        for bad in [
+            Err("getent failed".to_string()),
+            Ok(String::new()),
+            Ok("ana:x:1000:1000::/home/ana:/bin/bash\nthis is not a passwd line\n".to_string()),
+        ] {
+            let mut t = super::tests::t();
+            t.sys.programs.insert("getent passwd".into(), bad.clone());
+            let p = Direct::ok();
+            let r = go(&t, opts(false), &p, None);
+            assert_eq!(r.rc, 1, "{bad:?}");
+            assert!(
+                r.err.contains("cannot check whether another account"),
+                "{}",
+                r.err
+            );
+            assert!(r.err.contains("Nothing was changed"));
+            assert!(t.bin.exists() && p.calls().is_empty(), "{bad:?}");
+        }
+    }
+
+    // nits
+    #[test]
+    fn purge_with_a_cargo_binary_is_planned_as_skipped_and_the_real_run_agrees() {
+        let mut t = t();
+        t.sys
+            .env
+            .insert("CARGO_HOME".into(), t.root.to_string_lossy().into());
+        write(&t.home.join(".oxshrc"), "a = 1\n");
+        let dry = go(
+            &t,
+            Opts {
+                dry_run: true,
+                purge: true,
+                yes: false,
+            },
+            &Direct::ok(),
+            None,
+        );
+        assert_eq!(dry.rc, 1, "{}{}", dry.out, dry.err);
+        assert!(dry.out.contains("will NOT run"), "{}", dry.out);
+        assert!(!dry.out.contains("copy to"), "{}", dry.out);
+        let real = go(&t, opts(true), &Direct::ok(), None);
+        assert_eq!(real.rc, dry.rc);
+        assert!(real.err.contains("--purge skipped"), "{}", real.err);
+        assert!(t.home.join(".oxshrc").exists() && !has_backup(&t));
+    }
+
+    #[test]
+    fn purge_needs_an_absolute_home() {
+        // (HOME in the environment, what `Sys::home` makes of it)
+        for (env, home) in [
+            (Some("relative/home"), Some(PathBuf::from("relative/home"))),
+            // the real `Sys::home` canonicalises, so the relative name looks absolute
+            (Some("home"), None),
+            (None, None),
+        ] {
+            let mut t = t();
+            write(&t.home.join(".oxshrc"), "a = 1\n");
+            let abs = t.sys.home.clone();
+            t.sys.home = home.clone().or(abs);
+            t.sys.env.remove("HOME");
+            if let Some(e) = env {
+                t.sys.env.insert("HOME".into(), e.into());
+            }
+            let p = Direct::ok();
+            let r = go(&t, opts(true), &p, None);
+            assert_eq!(r.rc, 1, "{home:?}: {}{}", r.out, r.err);
+            assert!(r.err.contains("--purge needs HOME"), "{}", r.err);
+            assert!(t.bin.exists() && p.calls().is_empty());
+            // without --purge the home is not used for deleting anything
+            let r = go(&t, opts(false), &Direct::ok(), None);
+            assert_eq!(r.rc, 0, "{home:?}: {}{}", r.out, r.err);
+        }
+    }
+
+    #[test]
+    fn a_fifo_at_the_shells_path_is_refused_without_a_read() {
+        let t = t();
+        std::fs::remove_file(&t.shells).unwrap();
+        let ok = std::process::Command::new("mkfifo").arg(&t.shells).status();
+        if !ok.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let p = Direct::ok();
+        // a read would hang: a watchdog opens the FIFO for writing after a
+        // while, which lets the stuck read end, and the test then fails
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let fifo = t.shells.clone();
+        let watchdog = std::thread::spawn(move || {
+            if done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_err()
+            {
+                let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+                return true;
+            }
+            false
+        });
+        let r = go(&t, opts(false), &p, None);
+        let _ = done_tx.send(());
+        assert!(
+            !watchdog.join().unwrap(),
+            "uninstall blocked reading a FIFO"
+        );
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(r.err.contains("not a regular file"), "{}", r.err);
+        assert!(t.bin.exists() && p.calls().is_empty());
     }
 }
