@@ -408,8 +408,7 @@ pub fn plan(
         return Err(refuse(
             format!(
                 "--purge needs HOME to be set to an absolute path (it is {}); it would not know which files are yours (nothing was changed)",
-                home.as_ref()
-                    .map_or("not set".to_string(), |h| esc(&h.to_string_lossy()))
+                env_home.as_deref().map_or("not set".to_string(), esc)
             ),
             &["set HOME to your home directory, or run --uninstall without --purge"],
         ));
@@ -513,46 +512,70 @@ pub fn describe(plan: &Plan, shells_file: &Path, opts: &Opts) -> Vec<String> {
         "This will, in this order, stopping at the first failure:".to_string(),
     ];
     let sf = shells_file.display();
+    let backs_up = opts.purge && !plan.purge_skipped && !plan.purge.is_empty();
+    let mut step = 0;
+    let mut next = || {
+        step += 1;
+        step
+    };
+    if backs_up {
+        // the copies come first: a failed copy stops everything while it is whole
+        let n = next();
+        for (i, it) in plan.purge.iter().enumerate() {
+            v.push(format!(
+                "  {} copy {} {} to {}.bak.<UTC time> (nothing is deleted yet)",
+                if i == 0 {
+                    format!("{n}.")
+                } else {
+                    " ".repeat(n.to_string().len() + 1)
+                },
+                it.what,
+                q(&it.path),
+                esc(&it.path.to_string_lossy())
+            ));
+        }
+    }
+    let n = next();
     match &plan.shells {
         ShellsStep::NotListed => v.push(format!(
-            "  1. {sf}: no line for this binary, nothing to remove"
+            "  {n}. {sf}: no line for this binary, nothing to remove"
         )),
         ShellsStep::Remove { removed, .. } => {
             v.push(format!(
-                "  1. remove {removed} line(s) equal to {} from {sf} (sudo: write {sf}.oxsh-new, chmod 0644, check it, rename it over {sf})",
+                "  {n}. remove {removed} line(s) equal to {} from {sf} (sudo: write {sf}.oxsh-new, chmod 0644, check it, rename it over {sf})",
                 esc(&plan.binary.to_string_lossy())
             ));
         }
     }
+    let n = next();
     match &plan.bin {
-        BinStep::Direct => v.push(format!("  2. delete {}", q(&plan.binary))),
+        BinStep::Direct => v.push(format!("  {n}. delete {}", q(&plan.binary))),
         BinStep::Sudo => v.push(format!(
-            "  2. delete {} (sudo rm -- {})",
+            "  {n}. delete {} (sudo rm -- {})",
             q(&plan.binary),
             q(&plan.binary)
         )),
         BinStep::Cargo(d) => v.push(format!(
-            "  2. NOT delete {}: it is in {}, where cargo installs programs; run `cargo uninstall oxsh` (the exit status will be 1)",
+            "  {n}. NOT delete {}: it is in {}, where cargo installs programs; run `cargo uninstall oxsh` (the exit status will be 1)",
             q(&plan.binary),
             esc(&d.to_string_lossy())
         )),
     }
     if opts.purge && plan.purge_skipped {
-        v.push("  3. --purge: will NOT run (the binary stays, so the uninstall is not complete); your config and history are not touched".to_string());
+        let n = next();
+        v.push(format!("  {n}. --purge: will NOT run (the binary stays, so the uninstall is not complete); your config and history are not touched"));
         for k in &plan.kept {
             v.push(format!("     stays: {}", q(k)));
         }
     } else if opts.purge {
+        let n = next();
         if plan.purge.is_empty() {
-            v.push("  3. --purge: no config or history file found, nothing to delete".to_string());
-        }
-        for (i, it) in plan.purge.iter().enumerate() {
             v.push(format!(
-                "  {} {} {}: copy to {}.bak.<UTC time> first, then delete",
-                if i == 0 { "3." } else { "  " },
-                it.what,
-                q(&it.path),
-                esc(&it.path.to_string_lossy())
+                "  {n}. --purge: no config or history file found, nothing to delete"
+            ));
+        } else {
+            v.push(format!(
+                "  {n}. delete the originals, each ONLY if it is still identical to its copy (a file that changed since is kept and reported)"
             ));
         }
     } else {
@@ -673,8 +696,9 @@ fn exec_binary(
 
 /// Copy every item to a `.bak.<time>` file. Done BEFORE anything is removed,
 /// so a backup that fails stops the whole uninstall while it is still whole.
-fn backup_purge(items: &[PurgeItem], out: &mut dyn Write) -> Result<(), String> {
+fn backup_purge(items: &[PurgeItem], out: &mut dyn Write) -> Result<Vec<PathBuf>, String> {
     let stamp = crate::config::now_stamp();
+    let mut backups = Vec::new();
     for it in items {
         match crate::config::backup_existing(&it.path, &stamp) {
             Ok(b) => {
@@ -684,6 +708,7 @@ fn backup_purge(items: &[PurgeItem], out: &mut dyn Write) -> Result<(), String> 
                     esc(&it.path.to_string_lossy()),
                     esc(&b.to_string_lossy())
                 );
+                backups.push(b);
             }
             Err(e) => {
                 return Err(format!(
@@ -693,20 +718,58 @@ fn backup_purge(items: &[PurgeItem], out: &mut dyn Write) -> Result<(), String> 
             }
         }
     }
-    Ok(())
+    Ok(backups)
 }
 
-/// Delete the items (their backups exist).
-fn delete_purge(items: &[PurgeItem], out: &mut dyn Write) -> Result<(), String> {
-    for it in items {
-        std::fs::remove_file(&it.path)
-            .map_err(|e| format!("cannot delete {}: {e}", esc(&it.path.to_string_lossy())))?;
-        let _ = writeln!(
-            out,
-            "[ok] deleted {} ({})",
-            esc(&it.path.to_string_lossy()),
-            it.what
-        );
+/// Delete an item ONLY if its content right now equals its backup, byte for
+/// byte. The time between the backup and this point can be long (a `sudo`
+/// password prompt, the other steps), and another oxsh session appends to the
+/// history while it runs: a file that changed is KEPT and reported, never
+/// deleted, so no text exists only in a file that was removed.
+fn delete_purge(
+    items: &[PurgeItem],
+    backups: &[PathBuf],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), String> {
+    let mut kept = 0;
+    for (it, bak) in items.iter().zip(backups) {
+        let name = esc(&it.path.to_string_lossy());
+        let now = match std::fs::read(&it.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = writeln!(out, "[ok] {name} ({}) is already gone", it.what);
+                continue;
+            }
+            Err(e) => {
+                kept += 1;
+                let _ = writeln!(
+                    err,
+                    "[!!] cannot read {name} to compare it with its backup ({e}); kept it"
+                );
+                continue;
+            }
+        };
+        match std::fs::read(bak) {
+            Ok(b) if b == now => {}
+            _ => {
+                kept += 1;
+                let _ = writeln!(
+                    err,
+                    "[!!] {name} ({}) changed after it was backed up (or its backup cannot be read): kept it, not deleted. The backup {} holds the older content.",
+                    it.what,
+                    esc(&bak.to_string_lossy())
+                );
+                continue;
+            }
+        }
+        std::fs::remove_file(&it.path).map_err(|e| format!("cannot delete {name}: {e}"))?;
+        let _ = writeln!(out, "[ok] deleted {name} ({})", it.what);
+    }
+    if kept > 0 {
+        return Err(format!(
+            "--purge is incomplete: {kept} file(s) were kept because they changed after their backup; look at them, then delete what you do not need"
+        ));
     }
     Ok(())
 }
@@ -792,9 +855,15 @@ pub fn run_with(
 
     // 0. --purge: the copies first, while nothing has been removed yet
     let backed_up = opts.purge && !plan.purge.is_empty();
-    if backed_up && let Err(e) = backup_purge(&plan.purge, out) {
-        wl!(err, "[!!] {e}");
-        return 1;
+    let mut backups = Vec::new();
+    if backed_up {
+        match backup_purge(&plan.purge, out) {
+            Ok(b) => backups = b,
+            Err(e) => {
+                wl!(err, "[!!] {e}");
+                return 1;
+            }
+        }
     }
     let copies_note = |err: &mut dyn Write| {
         if backed_up {
@@ -867,7 +936,7 @@ pub fn run_with(
     // 3. data
     if opts.purge {
         if complete {
-            if let Err(e) = delete_purge(&plan.purge, out) {
+            if let Err(e) = delete_purge(&plan.purge, &backups, out, err) {
                 wl!(err, "[!!] {e}");
                 return 1;
             }
@@ -909,7 +978,7 @@ pub fn run_uninstall(opts: Opts) -> i32 {
     run_with(
         &sys,
         Os::current(),
-        &Sudo(OsStr::new("sudo")),
+        &Sudo(&crate::sysenv::sudo_program()),
         Path::new("/etc/shells"),
         &binary,
         &opts,
@@ -932,6 +1001,9 @@ mod tests {
         fail: &'static str,
         tamper: bool,
         log: RefCell<Vec<String>>,
+        /// Runs when `tee` is called: "the user typed in another session while
+        /// the sudo password prompt was open".
+        hook: Option<Box<dyn Fn()>>,
     }
     impl Direct {
         fn ok() -> Self {
@@ -939,6 +1011,13 @@ mod tests {
                 fail: "",
                 tamper: false,
                 log: RefCell::new(Vec::new()),
+                hook: None,
+            }
+        }
+        fn with_hook(f: impl Fn() + 'static) -> Self {
+            Direct {
+                hook: Some(Box::new(f)),
+                ..Direct::ok()
             }
         }
         fn failing(p: &'static str) -> Self {
@@ -955,6 +1034,11 @@ mod tests {
         fn run(&self, argv: &[String], stdin: Option<&[u8]>) -> Result<(), String> {
             use std::process::{Command, Stdio};
             self.log.borrow_mut().push(argv.join(" "));
+            if argv[0] == "tee"
+                && let Some(h) = &self.hook
+            {
+                h();
+            }
             if argv[0] == self.fail {
                 return Err(format!("{} denied", argv[0]));
             }
@@ -1602,10 +1686,17 @@ mod tests {
                 .contains(".bak."))
         );
         assert!(
-            r.out.contains("dry run") && r.out.contains("copy to"),
+            r.out.contains("dry run") && r.out.contains("copy config"),
             "{}",
             r.out
         );
+        // the numbering says what the run does: the copies come first
+        let copy = r.out.find("1. copy config").expect(&r.out);
+        let shells = r.out.find("2. remove 1 line").expect(&r.out);
+        let bin = r.out.find("3. delete ").expect(&r.out);
+        let del = r.out.find("4. delete the originals").expect(&r.out);
+        assert!(copy < shells && shells < bin && bin < del, "{}", r.out);
+        assert!(r.out.contains("ONLY if it is still identical"), "{}", r.out);
         // the plan it printed is the plan a real run executes
         let r2 = go(&t, opts(true), &Direct::ok(), None);
         assert_eq!(r2.rc, 0, "{}{}", r2.out, r2.err);
@@ -1957,5 +2048,88 @@ mod tests {
         assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
         assert!(r.err.contains("not a regular file"), "{}", r.err);
         assert!(t.bin.exists() && p.calls().is_empty());
+    }
+
+    /// R2-B2: the window between the backup and the delete spans the sudo steps.
+    /// Invariant: a file is deleted only if its content right now equals its backup.
+    #[test]
+    fn a_file_edited_after_its_backup_is_kept_not_deleted() {
+        let t = t();
+        let (rc, hist) = (t.home.join(".oxshrc"), t.home.join(".oxsh_history"));
+        write(&rc, "alias a = 1\n");
+        write(&hist, "cmd1\ncmd2\n");
+        let (rc2, hist2) = (rc.clone(), hist.clone());
+        let p = Direct::with_hook(move || {
+            // typed in another oxsh session / edited while sudo waited
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&hist2)
+                .unwrap();
+            f.write_all(b"cmd3-typed-while-sudo-waited\n").unwrap();
+            let mut f = std::fs::OpenOptions::new().append(true).open(&rc2).unwrap();
+            f.write_all(b"precious_new_alias\n").unwrap();
+        });
+        let r = go(&t, opts(true), &p, None);
+        assert_eq!(
+            r.rc, 1,
+            "an incomplete purge is not a success: {}{}",
+            r.out, r.err
+        );
+        // both changed files are still there with their new content
+        assert!(
+            std::fs::read_to_string(&hist)
+                .unwrap()
+                .contains("cmd3-typed-while-sudo-waited")
+        );
+        assert!(
+            std::fs::read_to_string(&rc)
+                .unwrap()
+                .contains("precious_new_alias")
+        );
+        assert!(
+            r.err.contains("changed after it was backed up"),
+            "{}",
+            r.err
+        );
+        assert!(r.err.contains("--purge is incomplete"), "{}", r.err);
+        // the backups hold the older content and are named in the report
+        assert!(r.err.contains(".bak."), "{}", r.err);
+        // the rest of the uninstall did happen
+        assert!(!t.bin.exists());
+    }
+
+    #[test]
+    fn only_the_changed_file_is_kept_and_a_file_gone_meanwhile_is_fine() {
+        let t = t();
+        let (rc, hist) = (t.home.join(".oxshrc"), t.home.join(".oxsh_history"));
+        write(&rc, "a = 1\n");
+        write(&hist, "h\n");
+        let (rc2, hist2) = (rc.clone(), hist.clone());
+        let p = Direct::with_hook(move || {
+            std::fs::remove_file(&rc2).unwrap(); // the user removed it themselves
+            std::fs::write(&hist2, "h\nnew\n").unwrap();
+        });
+        let r = go(&t, opts(true), &p, None);
+        assert_eq!(r.rc, 1, "{}{}", r.out, r.err);
+        assert!(r.out.contains("is already gone"), "{}", r.out);
+        assert_eq!(std::fs::read_to_string(&hist).unwrap(), "h\nnew\n");
+        // an unchanged file is deleted as before
+        let t = self::t();
+        write(&t.home.join(".oxshrc"), "a = 1\n");
+        let r = go(&t, opts(true), &Direct::ok(), None);
+        assert_eq!(r.rc, 0, "{}{}", r.out, r.err);
+        assert!(!t.home.join(".oxshrc").exists());
+    }
+
+    #[test]
+    fn the_relative_home_message_shows_what_the_user_set() {
+        let mut t = t();
+        write(&t.home.join(".oxshrc"), "a = 1\n");
+        // `Sys::home` would have canonicalised "home" to an absolute path
+        t.sys.env.insert("HOME".into(), "home".into());
+        let r = go(&t, opts(true), &Direct::ok(), None);
+        assert_eq!(r.rc, 1);
+        assert!(r.err.contains("(it is home)"), "{}", r.err);
     }
 }
