@@ -15,7 +15,7 @@
 
 use crate::doctor::esc;
 use crate::setup::{
-    check_ownership_chain, check_shell_path, refusal_help, sh_quote_always, HelpCtx, Os,
+    HelpCtx, Os, check_ownership_chain, check_shell_path, refusal_help, sh_quote_always,
 };
 use crate::sysenv::{Kind, Sys};
 use std::io::{BufRead, Write};
@@ -642,9 +642,9 @@ impl Exec for RealExec {
         let (stdout, stdout_long) = so
             .recv_timeout(grace)
             .map_err(|_| "it left a process running that keeps its output open".to_string())?;
-        let (stderr, stderr_long) = se
-            .recv_timeout(grace)
-            .map_err(|_| "it left a process running that keeps its error output open".to_string())?;
+        let (stderr, stderr_long) = se.recv_timeout(grace).map_err(|_| {
+            "it left a process running that keeps its error output open".to_string()
+        })?;
         if stdout_long || stderr_long {
             return Err(format!(
                 "it printed more than {} MiB",

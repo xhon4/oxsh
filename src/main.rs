@@ -162,10 +162,10 @@ fn main() {
             }))
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        cli::Action::Doctor
-        | cli::Action::Uninstall { .. }
-        | cli::Action::SetLoginShell { .. } => {
-            eprintln!("oxsh: --doctor, --uninstall and --set-login-shell are not supported on this platform");
+        cli::Action::Doctor | cli::Action::Uninstall { .. } | cli::Action::SetLoginShell { .. } => {
+            eprintln!(
+                "oxsh: --doctor, --uninstall and --set-login-shell are not supported on this platform"
+            );
             std::process::exit(1);
         }
         cli::Action::Command { script, args } => Some((script, args)),
@@ -399,15 +399,15 @@ fn print_usage() {
     println!(
         "                          Make this oxsh your login shell, only after every safety check"
     );
-    println!(
-        "                          passed and you confirmed; prints the way back first"
-    );
+    println!("                          passed and you confirmed; prints the way back first");
     println!("  oxsh --version          Show version");
     println!("  oxsh --help             Show this help");
     println!();
     println!("Options are read only before the -c script. --init, --init-force, --setup,");
     println!("--doctor, --uninstall and --set-login-shell must be the only action (--dry-run goes");
-    println!("with --setup, --uninstall or --set-login-shell; --purge only with --uninstall; --yes");
+    println!(
+        "with --setup, --uninstall or --set-login-shell; --purge only with --uninstall; --yes"
+    );
     println!("with --uninstall or --set-login-shell). They exit 0 on success, 1");
     println!("when a step fails or is refused, 2 for a usage error. --setup refuses user-writable");
     println!("or temporary binary paths.");
