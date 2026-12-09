@@ -1,0 +1,2052 @@
+//! `oxsh --import-zsh [--from FILE] [--write]` (PR-I5, spec v1 in the
+//! author's notes `install/pr-i5-spec.md`).
+//!
+//! Reads `~/.zshrc` (or FILE) **as text**: zsh is never run, nothing is
+//! sourced, evaluated or expanded. Top-level, unconditional, literal `alias`,
+//! `export`, PATH prepends, a few `setopt`s and `bindkey -v/-e` are translated
+//! into oxsh's TOML; everything else is listed as skipped with its line number
+//! and the reason, never guessed (fail closed). The result is shown first and
+//! written only after a confirmation or `--write`, to a separate file
+//! (`~/.oxshrc-from-zsh.toml`), atomically and with a backup of what was there.
+
+use crate::doctor::esc;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Larger input is refused, never cut.
+pub const INPUT_LIMIT: u64 = 1 << 20;
+/// The file the import writes, in the home directory.
+pub const TARGET_NAME: &str = ".oxshrc-from-zsh.toml";
+
+// ── lexing (pure) ─────────────────────────────────────────────────────────
+
+/// One piece of a word.
+#[derive(Debug, Clone, PartialEq)]
+enum Part {
+    /// Literal text; `quoted` if it came from quotes or a backslash.
+    Lit { text: String, quoted: bool },
+    /// `$NAME` or `${NAME}` (only a plain name).
+    Var(String),
+    /// Anything evaluated by zsh: `$(..)`, backquotes, `${..}` with more than a
+    /// name, `$'..'`, special parameters. The text says what.
+    Dynamic(&'static str),
+}
+
+type Word = Vec<Part>;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Word(Word),
+    /// `name=(...)` / `name+=(...)`.
+    Array {
+        name: String,
+        append: bool,
+        elems: Vec<Word>,
+    },
+    Op(&'static str),
+    Newline,
+}
+
+/// The buffer ends inside a quote, `$(`, an array or after a `\`.
+#[derive(Debug, PartialEq)]
+struct Open;
+
+const OPS: [&str; 26] = [
+    "<<<", "<<-", ";;", ";&", ";|", "&&", "&|", "&!", "&>", "||", "|&", "<<", "<>", "<&", "<(",
+    ">>", ">|", ">!", ">&", ">(", ";", "&", "|", "<", ">", "(",
+];
+
+fn is_redirection(op: &str) -> bool {
+    op.starts_with('<') || op.starts_with('>') || op == "&>"
+}
+
+struct Lexer<'a> {
+    c: &'a [char],
+    i: usize,
+    /// Nesting of substitutions being skipped (bounded: no stack overflow).
+    nest: usize,
+}
+
+/// Deeper nesting is treated like an unclosed construct (never translated).
+const MAX_NEST: usize = 32;
+/// A logical line longer than this (in physical lines or bytes) stops the
+/// translation: re-lexing a growing buffer must stay bounded (I2: no hang).
+const MAX_LOGICAL_LINES: usize = 200;
+const MAX_LOGICAL_BYTES: usize = 64 * 1024;
+
+impl Lexer<'_> {
+    fn peek(&self, k: usize) -> Option<char> {
+        self.c.get(self.i + k).copied()
+    }
+
+    fn tokens(&mut self) -> Result<Vec<Tok>, Open> {
+        let mut out = Vec::new();
+        loop {
+            match self.peek(0) {
+                None => return Ok(out),
+                Some(' ' | '\t') => self.i += 1,
+                Some('\n') => {
+                    self.i += 1;
+                    out.push(Tok::Newline);
+                }
+                Some('#') => {
+                    // a comment: to the end of the physical line
+                    while let Some(ch) = self.peek(0) {
+                        if ch == '\n' {
+                            break;
+                        }
+                        self.i += 1;
+                    }
+                }
+                Some(')') => {
+                    self.i += 1;
+                    out.push(Tok::Op(")"));
+                }
+                Some(ch) if ";&|<>(".contains(ch) => {
+                    let rest: String = self.c[self.i..(self.i + 3).min(self.c.len())]
+                        .iter()
+                        .collect();
+                    let op = OPS
+                        .iter()
+                        .find(|o| rest.starts_with(**o))
+                        .copied()
+                        .unwrap_or("?");
+                    self.i += op.len().max(1);
+                    out.push(Tok::Op(op));
+                }
+                Some(_) => out.push(self.word()?),
+            }
+        }
+    }
+
+    /// One word (or an array assignment) starting at a non-blank, non-op char.
+    fn word(&mut self) -> Result<Tok, Open> {
+        let mut parts: Word = Vec::new();
+        let mut lit = String::new();
+        let mut lit_quoted = false;
+        macro_rules! flush {
+            () => {
+                if !lit.is_empty() {
+                    parts.push(Part::Lit {
+                        text: std::mem::take(&mut lit),
+                        quoted: lit_quoted,
+                    });
+                }
+            };
+        }
+        macro_rules! push_lit {
+            ($s:expr, $q:expr) => {{
+                if lit_quoted != $q {
+                    flush!();
+                    lit_quoted = $q;
+                }
+                lit.push_str($s);
+            }};
+        }
+        while let Some(ch) = self.peek(0) {
+            match ch {
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | ')' => break,
+                '(' => {
+                    // `name=(` / `name+=(`: an array assignment
+                    let mut w = parts.clone();
+                    if !lit.is_empty() {
+                        w.push(Part::Lit {
+                            text: lit.clone(),
+                            quoted: lit_quoted,
+                        });
+                    }
+                    if let Some((name, append)) = array_head(&w) {
+                        self.i += 1;
+                        return self.array(name, append);
+                    }
+                    break;
+                }
+                '\'' => {
+                    self.i += 1;
+                    let start = self.i;
+                    while self.peek(0).is_some_and(|c| c != '\'') {
+                        self.i += 1;
+                    }
+                    if self.peek(0).is_none() {
+                        return Err(Open);
+                    }
+                    let s: String = self.c[start..self.i].iter().collect();
+                    self.i += 1;
+                    push_lit!(&s, true);
+                    // an empty '' still makes a (quoted, empty) word
+                    if s.is_empty() {
+                        flush!();
+                        parts.push(Part::Lit {
+                            text: String::new(),
+                            quoted: true,
+                        });
+                    }
+                }
+                '"' => {
+                    self.i += 1;
+                    let mut any = false;
+                    loop {
+                        match self.peek(0) {
+                            None => return Err(Open),
+                            Some('"') => {
+                                self.i += 1;
+                                break;
+                            }
+                            Some('\\') => {
+                                match self.peek(1) {
+                                    None => return Err(Open),
+                                    Some(n @ ('$' | '`' | '"' | '\\')) => {
+                                        push_lit!(&n.to_string(), true);
+                                    }
+                                    Some('\n') => {} // continuation inside quotes
+                                    Some(n) => {
+                                        push_lit!(&format!("\\{n}"), true);
+                                    }
+                                }
+                                self.i += 2;
+                                any = true;
+                            }
+                            Some('$') => {
+                                flush!();
+                                let p = self.dollar()?;
+                                parts.push(p);
+                                any = true;
+                            }
+                            Some('`') => {
+                                flush!();
+                                self.backquote()?;
+                                parts.push(Part::Dynamic("a backquoted command"));
+                                any = true;
+                            }
+                            Some(n) => {
+                                push_lit!(&n.to_string(), true);
+                                self.i += 1;
+                                any = true;
+                            }
+                        }
+                    }
+                    if !any {
+                        flush!();
+                        parts.push(Part::Lit {
+                            text: String::new(),
+                            quoted: true,
+                        });
+                    }
+                }
+                '\\' => match self.peek(1) {
+                    None => return Err(Open),
+                    Some('\n') => {
+                        // a continuation: the logical line goes on
+                        self.i += 2;
+                    }
+                    Some(n) => {
+                        push_lit!(&n.to_string(), true);
+                        self.i += 2;
+                    }
+                },
+                '$' => {
+                    flush!();
+                    let p = self.dollar()?;
+                    parts.push(p);
+                }
+                '`' => {
+                    flush!();
+                    self.backquote()?;
+                    parts.push(Part::Dynamic("a backquoted command"));
+                }
+                c => {
+                    push_lit!(&c.to_string(), false);
+                    self.i += 1;
+                }
+            }
+        }
+        flush!();
+        Ok(Tok::Word(parts))
+    }
+
+    /// After `name=(`: the elements up to `)`.
+    fn array(&mut self, name: String, append: bool) -> Result<Tok, Open> {
+        let mut elems = Vec::new();
+        loop {
+            match self.peek(0) {
+                None => return Err(Open),
+                Some(' ' | '\t' | '\n') => self.i += 1,
+                Some(')') => {
+                    self.i += 1;
+                    return Ok(Tok::Array {
+                        name,
+                        append,
+                        elems,
+                    });
+                }
+                Some('#') => {
+                    while self.peek(0).is_some_and(|c| c != '\n') {
+                        self.i += 1;
+                    }
+                }
+                Some(c) if ";&|<>(".contains(c) => {
+                    self.i += 1;
+                    elems.push(vec![Part::Dynamic("an operator inside an array")]);
+                }
+                Some(_) => match self.word()? {
+                    Tok::Word(w) => elems.push(w),
+                    _ => elems.push(vec![Part::Dynamic("a nested array")]),
+                },
+            }
+        }
+    }
+
+    /// At `$`: a variable, or something zsh evaluates.
+    fn dollar(&mut self) -> Result<Part, Open> {
+        self.i += 1; // `$`
+        match self.peek(0) {
+            Some('\'') => {
+                self.i += 1;
+                loop {
+                    match self.peek(0) {
+                        None => return Err(Open),
+                        Some('\\') => self.i += 2,
+                        Some('\'') => {
+                            self.i += 1;
+                            return Ok(Part::Dynamic("a $'...' string"));
+                        }
+                        Some(_) => self.i += 1,
+                    }
+                }
+            }
+            Some('(') => {
+                self.balanced('(', ')')?;
+                Ok(Part::Dynamic("a command substitution $(...)"))
+            }
+            Some('[') => {
+                self.balanced('[', ']')?;
+                Ok(Part::Dynamic("arithmetic $[...]"))
+            }
+            Some('{') => {
+                let start = self.i + 1;
+                self.balanced('{', '}')?;
+                let inner: String = self.c[start..self.i - 1].iter().collect();
+                if is_name(&inner) {
+                    Ok(Part::Var(inner))
+                } else {
+                    Ok(Part::Dynamic("a parameter expansion ${...}"))
+                }
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                let start = self.i;
+                while self
+                    .peek(0)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    self.i += 1;
+                }
+                Ok(Part::Var(self.c[start..self.i].iter().collect()))
+            }
+            Some(c) if "?$#@*-!0123456789".contains(c) => {
+                self.i += 1;
+                Ok(Part::Dynamic("a special parameter"))
+            }
+            _ => Ok(Part::Lit {
+                text: "$".into(),
+                quoted: false,
+            }),
+        }
+    }
+
+    /// At `open`: skip to the matching `close`. Quotes, nested `$(..)`,
+    /// `${..}` and backquotes inside are skipped as units, so a `)` or `}` in
+    /// them does not end the substitution early.
+    fn balanced(&mut self, open: char, close: char) -> Result<(), Open> {
+        if self.nest >= MAX_NEST {
+            return Err(Open);
+        }
+        self.nest += 1;
+        let r = self.balanced_inner(open, close);
+        self.nest -= 1;
+        r
+    }
+
+    fn balanced_inner(&mut self, open: char, close: char) -> Result<(), Open> {
+        let mut depth = 0usize;
+        while let Some(ch) = self.peek(0) {
+            match ch {
+                '\\' => self.i += 2,
+                '\'' => {
+                    self.i += 1;
+                    while self.peek(0).is_some_and(|c| c != '\'') {
+                        self.i += 1;
+                    }
+                    if self.peek(0).is_none() {
+                        return Err(Open);
+                    }
+                    self.i += 1;
+                }
+                '"' => self.double_quoted()?,
+                '`' => self.backquote()?,
+                '$' if matches!(self.peek(1), Some('(' | '{' | '[')) => {
+                    self.i += 1;
+                    let o = self.peek(0).unwrap_or('(');
+                    let c = match o {
+                        '(' => ')',
+                        '{' => '}',
+                        _ => ']',
+                    };
+                    self.balanced(o, c)?;
+                }
+                c if c == open => {
+                    self.i += 1;
+                    depth += 1;
+                }
+                c if c == close => {
+                    self.i += 1;
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                _ => self.i += 1,
+            }
+        }
+        Err(Open)
+    }
+
+    /// At `"` inside a substitution: skip to the closing `"`.
+    fn double_quoted(&mut self) -> Result<(), Open> {
+        self.i += 1;
+        loop {
+            match self.peek(0) {
+                None => return Err(Open),
+                Some('\\') => self.i += 2,
+                Some('"') => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                Some('`') => self.backquote()?,
+                Some('$') if matches!(self.peek(1), Some('(' | '{' | '[')) => {
+                    self.i += 1;
+                    let o = self.peek(0).unwrap_or('(');
+                    let c = match o {
+                        '(' => ')',
+                        '{' => '}',
+                        _ => ']',
+                    };
+                    self.balanced(o, c)?;
+                }
+                Some(_) => self.i += 1,
+            }
+        }
+    }
+
+    /// At a backquote: skip to the closing one.
+    fn backquote(&mut self) -> Result<(), Open> {
+        self.i += 1;
+        loop {
+            match self.peek(0) {
+                None => return Err(Open),
+                Some('\\') => self.i += 2,
+                Some('`') => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                Some(_) => self.i += 1,
+            }
+        }
+    }
+}
+
+fn is_name(s: &str) -> bool {
+    let mut it = s.chars();
+    it.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && it.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `NAME=` or `NAME+=` as the whole, unquoted word so far.
+fn array_head(w: &Word) -> Option<(String, bool)> {
+    let [
+        Part::Lit {
+            text,
+            quoted: false,
+        },
+    ] = w.as_slice()
+    else {
+        return None;
+    };
+    let (name, append) = if let Some(n) = text.strip_suffix("+=") {
+        (n, true)
+    } else {
+        (text.strip_suffix('=')?, false)
+    };
+    is_name(name).then(|| (name.to_string(), append))
+}
+
+fn lex(s: &str) -> Result<Vec<Tok>, Open> {
+    let chars: Vec<char> = s.chars().collect();
+    Lexer {
+        c: &chars,
+        i: 0,
+        nest: 0,
+    }
+    .tokens()
+}
+
+// ── literal values ───────────────────────────────────────────────────────
+
+/// Unquoted characters that mean the same in zsh and in oxsh's TOML/alias
+/// bodies (nothing that globs, expands or splits).
+fn safe_unquoted(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "_./:,+@%=-".contains(c)
+}
+
+/// The literal text of a word, or why it is not literal. A leading unquoted
+/// `~` (alone or before `/`) is kept as `~` (zsh and oxsh both expand it there).
+fn literal(w: &Word, what: &str) -> Result<String, String> {
+    let mut out = String::new();
+    for (k, p) in w.iter().enumerate() {
+        match p {
+            Part::Lit { text, quoted: true } => out.push_str(text),
+            Part::Lit {
+                text,
+                quoted: false,
+            } => {
+                for (j, c) in text.chars().enumerate() {
+                    let at_start = k == 0 && j == 0;
+                    if c == '~' && at_start {
+                        let next = text.chars().nth(1);
+                        if next.is_some_and(|n| n != '/') {
+                            return Err(format!("{what} uses `~user`, which is not imported"));
+                        }
+                        out.push(c);
+                    } else if c == '=' && at_start {
+                        return Err(format!(
+                            "{what} starts with `=` (zsh expands it to a command path)"
+                        ));
+                    } else if safe_unquoted(c) {
+                        out.push(c);
+                    } else {
+                        return Err(format!(
+                            "{what} has an unquoted `{}` (zsh would expand or split it)",
+                            esc(&c.to_string())
+                        ));
+                    }
+                }
+            }
+            Part::Var(v) => return Err(format!("{what} uses the variable ${v}")),
+            Part::Dynamic(d) => return Err(format!("{what} uses {d}")),
+        }
+    }
+    Ok(out)
+}
+
+/// `NAME=VALUE` as one word: the name (unquoted) and the value parts.
+fn split_assignment(w: &Word) -> Option<(String, Word)> {
+    let Some(Part::Lit {
+        text,
+        quoted: false,
+    }) = w.first()
+    else {
+        return None;
+    };
+    let eq = text.find('=')?;
+    let name = &text[..eq];
+    if !is_name(name) {
+        return None;
+    }
+    let mut value: Word = Vec::new();
+    let rest = &text[eq + 1..];
+    if !rest.is_empty() {
+        value.push(Part::Lit {
+            text: rest.to_string(),
+            quoted: false,
+        });
+    }
+    value.extend(w[1..].iter().cloned());
+    Some((name.to_string(), value))
+}
+
+/// A value that starts with `$HOME`/`${HOME}` followed by `/` or nothing:
+/// rewritten to start with `~`.
+fn home_to_tilde(v: &Word) -> Word {
+    if let Some(Part::Var(n)) = v.first()
+        && n == "HOME"
+    {
+        let rest_ok = match v.get(1) {
+            None => true,
+            Some(Part::Lit { text, .. }) => text.starts_with('/'),
+            _ => false,
+        };
+        if rest_ok {
+            let mut out = vec![Part::Lit {
+                text: "~".into(),
+                quoted: false,
+            }];
+            out.extend(v[1..].iter().cloned());
+            return out;
+        }
+    }
+    v.clone()
+}
+
+/// A value whose literal text starts with `~` but where zsh did not expand it
+/// (it was quoted): oxsh would expand it, so it is not the same value.
+fn quoted_tilde(v: &Word) -> bool {
+    matches!(v.first(), Some(Part::Lit { text, quoted: true }) if text.starts_with('~'))
+}
+
+// ── translation ──────────────────────────────────────────────────────────
+
+/// What `--import-zsh` found.
+#[derive(Debug, Default, PartialEq)]
+pub struct Import {
+    pub aliases: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub prepend: Vec<String>,
+    pub auto_cd: Option<bool>,
+    pub glob: Option<bool>,
+    pub ignore_dups: Option<bool>,
+    pub vi_mode: Option<bool>,
+    /// `(line, what)` for every translated item, in file order.
+    pub imported: Vec<(usize, String)>,
+    /// `(line, the line's text, why)`.
+    pub skipped: Vec<(usize, String, String)>,
+    /// Lines that run code zsh-side (source, eval, plugin managers).
+    pub runs_code: Vec<usize>,
+    /// The line from which the file was not read any more.
+    pub stopped_at: Option<usize>,
+}
+
+/// What a command sets (to drop an earlier translated value that a later,
+/// untranslated line may change).
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Alias(String),
+    Env(String),
+    Path,
+}
+
+#[derive(Default)]
+struct State {
+    aliases: BTreeMap<String, (String, usize)>,
+    env: BTreeMap<String, (String, usize)>,
+    prepend: Vec<(String, usize)>,
+    opts: BTreeMap<&'static str, (bool, usize)>,
+    imported: Vec<(usize, String)>,
+    skipped: Vec<(usize, String, String)>,
+    runs_code: Vec<usize>,
+    stopped_at: Option<usize>,
+}
+
+const MANAGED_ENV: [&str; 22] = [
+    "HISTFILE", "HISTSIZE", "SAVEHIST", "PS1", "PS2", "PS3", "PS4", "PROMPT", "RPROMPT", "RPS1",
+    "ZDOTDIR", "FPATH", "IFS", "PWD", "OLDPWD", "SHLVL", "SHELL", "HOME", "USER", "LOGNAME",
+    "TERM", "CDPATH",
+];
+
+const RUNS_CODE: [&str; 12] = [
+    "source", ".", "eval", "antigen", "zplug", "zinit", "zi", "zgen", "zgenom", "znap", "sheldon",
+    "zcomet",
+];
+
+const RESERVED: [&str; 24] = [
+    "if",
+    "then",
+    "else",
+    "elif",
+    "fi",
+    "case",
+    "esac",
+    "for",
+    "while",
+    "until",
+    "do",
+    "done",
+    "select",
+    "repeat",
+    "foreach",
+    "end",
+    "function",
+    "time",
+    "coproc",
+    "{",
+    "}",
+    "!",
+    "[[",
+    "nocorrect",
+];
+
+fn short(s: &str) -> String {
+    let e = esc(s.trim());
+    if e.chars().count() > 120 {
+        format!("{}...", e.chars().take(120).collect::<String>())
+    } else {
+        e
+    }
+}
+
+impl State {
+    fn skip(&mut self, line: usize, text: &str, why: impl Into<String>, targets: &[Target]) {
+        self.skipped.push((line, short(text), why.into()));
+        for t in targets {
+            self.invalidate(t, line);
+        }
+    }
+
+    /// A later line that could not be translated changes `t`: an earlier
+    /// translated value for it is not what zsh ends up with.
+    fn invalidate(&mut self, t: &Target, by: usize) {
+        let why = |what: &str| {
+            format!("{what}: dropped, line {by} changes it and could not be translated")
+        };
+        match t {
+            Target::Alias(n) => {
+                if let Some((_, l)) = self.aliases.remove(n) {
+                    self.skipped
+                        .push((l, format!("alias {}", esc(n)), why("alias")));
+                }
+            }
+            Target::Env(n) => {
+                if let Some((_, l)) = self.env.remove(n) {
+                    self.skipped
+                        .push((l, format!("export {}", esc(n)), why("variable")));
+                }
+            }
+            Target::Path => {
+                for (d, l) in std::mem::take(&mut self.prepend) {
+                    self.skipped
+                        .push((l, format!("PATH entry {}", esc(&d)), why("PATH entry")));
+                }
+            }
+        }
+    }
+
+    fn add_prepend(&mut self, dirs: Vec<String>, line: usize) {
+        let mut new: Vec<(String, usize)> = dirs.into_iter().map(|d| (d, line)).collect();
+        new.extend(std::mem::take(&mut self.prepend));
+        let mut seen = std::collections::HashSet::new();
+        new.retain(|(d, _)| seen.insert(d.clone()));
+        self.prepend = new;
+    }
+
+    fn finish(mut self) -> Import {
+        self.skipped.sort_by_key(|s| s.0);
+        Import {
+            aliases: self.aliases.into_iter().map(|(k, v)| (k, v.0)).collect(),
+            env: self.env.into_iter().map(|(k, v)| (k, v.0)).collect(),
+            prepend: self.prepend.into_iter().map(|p| p.0).collect(),
+            auto_cd: self.opts.get("shell.auto_cd").map(|v| v.0),
+            glob: self.opts.get("shell.glob").map(|v| v.0),
+            ignore_dups: self.opts.get("history.ignore_dups").map(|v| v.0),
+            vi_mode: self.opts.get("prompt.vi_mode").map(|v| v.0),
+            imported: self.imported,
+            skipped: self.skipped,
+            runs_code: self.runs_code,
+            stopped_at: self.stopped_at,
+        }
+    }
+}
+
+/// The plain text of a word, if it is unquoted literal text.
+fn plain(w: &Tok) -> Option<&str> {
+    match w {
+        Tok::Word(p) => match p.as_slice() {
+            [
+                Part::Lit {
+                    text,
+                    quoted: false,
+                },
+            ] => Some(text),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Names a command may set, for invalidation (never used to add anything).
+fn targets_of(cmd: &[Tok]) -> Vec<Target> {
+    let mut t = Vec::new();
+    let mut words = cmd;
+    while let Some(first) = words.first()
+        && plain(first).is_some_and(|w| RESERVED.contains(&w))
+    {
+        words = &words[1..];
+    }
+    let name_of = |w: &Tok| -> Option<String> {
+        match w {
+            Tok::Word(p) => split_assignment(p).map(|(n, _)| n),
+            Tok::Array { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    };
+    let env_name = |n: String, t: &mut Vec<Target>| {
+        if n == "PATH" || n == "path" {
+            t.push(Target::Path);
+        } else {
+            t.push(Target::Env(n));
+        }
+    };
+    let first = words.first().and_then(plain);
+    match first {
+        Some("alias") => {
+            for w in &words[1..] {
+                if let Tok::Word(p) = w {
+                    let text: String = p
+                        .iter()
+                        .map(|x| match x {
+                            Part::Lit { text, .. } => text.as_str(),
+                            _ => "\u{0}",
+                        })
+                        .collect();
+                    if let Some(eq) = text.find('=') {
+                        t.push(Target::Alias(text[..eq].to_string()));
+                    }
+                }
+            }
+        }
+        Some("unalias") => {
+            for w in &words[1..] {
+                if let Some(n) = plain(w) {
+                    t.push(Target::Alias(n.to_string()));
+                }
+            }
+        }
+        Some(
+            "export" | "typeset" | "declare" | "local" | "readonly" | "integer" | "float" | "unset",
+        ) => {
+            for w in &words[1..] {
+                if let Some(n) = name_of(w) {
+                    env_name(n, &mut t);
+                } else if let Some(n) = plain(w)
+                    && is_name(n)
+                {
+                    env_name(n.to_string(), &mut t);
+                }
+            }
+        }
+        _ => {
+            for w in words {
+                match name_of(w) {
+                    Some(n) => env_name(n, &mut t),
+                    None => break,
+                }
+            }
+        }
+    }
+    t
+}
+
+/// Split a token list into commands at every separator (for invalidation of
+/// lines that are skipped as a whole).
+fn commands(toks: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out = vec![Vec::new()];
+    let mut skip_next = false;
+    for t in toks {
+        match t {
+            Tok::Op(op) if is_redirection(op) => skip_next = true,
+            Tok::Op(_) | Tok::Newline => out.push(Vec::new()),
+            _ if skip_next => skip_next = false,
+            _ => out.last_mut().unwrap().push(t.clone()),
+        }
+    }
+    out.retain(|c| !c.is_empty());
+    out
+}
+
+/// Block structure for one logical line: returns the new stack or why it
+/// cannot be followed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Block {
+    If,
+    Case,
+    Loop,
+    Foreach,
+    Brace,
+    Paren,
+}
+
+fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<(), String> {
+    let mut at_cmd = true;
+    let mut fn_brace = false;
+    let mut i = 0;
+    while i < toks.len() {
+        let in_case = stack.last() == Some(&Block::Case);
+        match &toks[i] {
+            Tok::Newline => at_cmd = true,
+            Tok::Op("(") => {
+                if at_cmd && !in_case {
+                    stack.push(Block::Paren);
+                }
+                at_cmd = true;
+            }
+            Tok::Op(")") => {
+                if stack.last() == Some(&Block::Paren) {
+                    stack.pop();
+                }
+                at_cmd = true;
+            }
+            Tok::Op(op) if is_redirection(op) => {
+                i += 1; // the file name
+            }
+            Tok::Op(_) => at_cmd = true,
+            Tok::Array { .. } => at_cmd = false,
+            w @ Tok::Word(_) => {
+                let p = plain(w).unwrap_or("\u{0}");
+                let pop = |stack: &mut Vec<Block>, want: Block, kw: &str| {
+                    if stack.last() == Some(&want) {
+                        stack.pop();
+                        Ok(())
+                    } else {
+                        Err(format!("`{kw}` without a matching opening"))
+                    }
+                };
+                if p == "}" && stack.last() == Some(&Block::Brace) {
+                    stack.pop();
+                    at_cmd = false;
+                } else if p == "{" && (at_cmd || fn_brace) {
+                    stack.push(Block::Brace);
+                    fn_brace = false;
+                    at_cmd = true;
+                } else if at_cmd {
+                    match p {
+                        "if" => stack.push(Block::If),
+                        "fi" => pop(stack, Block::If, "fi")?,
+                        "case" => stack.push(Block::Case),
+                        "esac" => pop(stack, Block::Case, "esac")?,
+                        "for" | "while" | "until" | "select" | "repeat" => stack.push(Block::Loop),
+                        "foreach" => stack.push(Block::Foreach),
+                        "done" => pop(stack, Block::Loop, "done")?,
+                        "end" if stack.last() == Some(&Block::Foreach) => {
+                            stack.pop();
+                        }
+                        "}" => return Err("`}` without a matching opening".into()),
+                        "function" => fn_brace = true,
+                        _ => {}
+                    }
+                    at_cmd = matches!(
+                        p,
+                        "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "time"
+                    );
+                    // `name() ...`: a function definition; its `{` opens a block
+                    if matches!(toks.get(i + 1), Some(Tok::Op("(")))
+                        && matches!(toks.get(i + 2), Some(Tok::Op(")")))
+                    {
+                        fn_brace = true;
+                        i += 2;
+                        at_cmd = true;
+                    }
+                } else {
+                    at_cmd = false;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Here-documents started on a line: `(delimiter, strip leading tabs)`.
+fn heredocs(toks: &[Tok]) -> Result<Vec<(String, bool)>, String> {
+    let mut v = Vec::new();
+    for (k, t) in toks.iter().enumerate() {
+        if let Tok::Op(op @ ("<<" | "<<-")) = t {
+            let Some(Tok::Word(w)) = toks.get(k + 1) else {
+                return Err("a here-document without a delimiter".into());
+            };
+            let mut d = String::new();
+            for p in w {
+                match p {
+                    Part::Lit { text, .. } => d.push_str(text),
+                    _ => return Err("a here-document whose delimiter is not literal".into()),
+                }
+            }
+            v.push((d, *op == "<<-"));
+        }
+    }
+    Ok(v)
+}
+
+/// Why a logical line with an empty block stack is not a list of simple
+/// commands, if it is not.
+fn not_simple(toks: &[Tok]) -> Option<String> {
+    for (k, t) in toks.iter().enumerate() {
+        match t {
+            Tok::Op(";") | Tok::Newline => {}
+            Tok::Op("&&" | "||") => return Some("a conditional (`&&`/`||`)".into()),
+            Tok::Op("|" | "|&") => return Some("a pipe".into()),
+            Tok::Op("&" | "&|" | "&!") => return Some("a background command".into()),
+            Tok::Op("<<" | "<<-") => return Some("a here-document".into()),
+            Tok::Op(op) if is_redirection(op) => return Some("a redirection".into()),
+            Tok::Op("(" | ")") => {
+                return Some(if k > 0 {
+                    "a function definition or a subshell".into()
+                } else {
+                    "a subshell".into()
+                });
+            }
+            Tok::Op(op) => return Some(format!("`{op}`")),
+            Tok::Word(_) => {
+                if let Some(p) = plain(t)
+                    && RESERVED.contains(&p)
+                    && (k == 0 || matches!(toks[k - 1], Tok::Op(";") | Tok::Newline))
+                {
+                    return Some(format!("a `{p}` construct"));
+                }
+            }
+            Tok::Array { .. } => {}
+        }
+    }
+    None
+}
+
+/// Translate the text of a zshrc. Pure: no file, no process, no expansion.
+pub fn translate(input: &[u8]) -> Import {
+    let mut st = State::default();
+    let mut stack: Vec<Block> = Vec::new();
+    let mut opened_at: Option<usize> = None;
+    let mut pending_heredocs: std::collections::VecDeque<(String, bool, usize)> =
+        Default::default();
+    let mut buf = String::new();
+    let mut buf_start = 0usize;
+    let mut buf_bad: Option<&'static str> = None;
+    let mut stop: Option<String> = None;
+    // the first and last non-blank line after the translation stopped
+    let mut rest: Option<(usize, usize)> = None;
+
+    let mut lines: Vec<&[u8]> = input.split(|b| *b == b'\n').collect();
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    for (idx, raw) in lines.iter().enumerate() {
+        let n = idx + 1;
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let text = String::from_utf8_lossy(raw);
+        if stop.is_some() {
+            if !text.trim().is_empty() {
+                rest = Some((rest.map_or(n, |r: (usize, usize)| r.0), n));
+                // best effort: what an unread line visibly sets is dropped above
+                if text.len() <= MAX_LOGICAL_BYTES
+                    && let Ok(toks) = lex(&text)
+                {
+                    for c in commands(&toks) {
+                        for t in targets_of(&c) {
+                            st.invalidate(&t, n);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // here-document body: data, never commands
+        if let Some((d, tabs, from)) = pending_heredocs.front().cloned() {
+            let cmp = if tabs {
+                text.trim_start_matches('\t')
+            } else {
+                &text
+            };
+            if cmp == d {
+                pending_heredocs.pop_front();
+            }
+            st.skipped.push((
+                n,
+                short(&text),
+                format!("part of the here-document started on line {from}"),
+            ));
+            continue;
+        }
+        let bad = if std::str::from_utf8(raw).is_err() {
+            Some("not valid UTF-8")
+        } else if raw.contains(&0) {
+            Some("contains a NUL byte")
+        } else {
+            None
+        };
+        if buf.is_empty() {
+            buf_start = n;
+            buf_bad = None;
+        } else {
+            buf.push('\n');
+        }
+        buf_bad = buf_bad.or(bad);
+        buf.push_str(&text);
+        let toks = match lex(&buf) {
+            Ok(t) => t,
+            Err(Open) => {
+                if n + 1 - buf_start >= MAX_LOGICAL_LINES || buf.len() >= MAX_LOGICAL_BYTES {
+                    let why = format!(
+                        "not followed: a quote, substitution or continuation from line {buf_start} is not closed within {MAX_LOGICAL_LINES} lines / {} KiB",
+                        MAX_LOGICAL_BYTES / 1024
+                    );
+                    st.skip(
+                        buf_start,
+                        buf.lines().next().unwrap_or(""),
+                        why.clone(),
+                        &[],
+                    );
+                    st.stopped_at = Some(n);
+                    stop = Some(why);
+                    buf.clear();
+                }
+                continue; // goes on on the next line
+            }
+        };
+        let logical = std::mem::take(&mut buf);
+        let multi = n > buf_start;
+        let first_line_text = logical.lines().next().unwrap_or("").to_string();
+
+        let was_empty = stack.is_empty();
+        if let Err(why) = follow(&toks, &mut stack) {
+            st.stopped_at = Some(n);
+            stop = Some(format!("not followed: line {n} has {why}"));
+            st.skip(buf_start, &first_line_text, stop.clone().unwrap(), &[]);
+            continue;
+        }
+        match heredocs(&toks) {
+            Ok(h) => {
+                for (d, t) in h {
+                    pending_heredocs.push_back((d, t, n));
+                }
+            }
+            Err(why) => {
+                st.stopped_at = Some(n);
+                stop = Some(format!("not followed: line {n} has {why}"));
+                st.skip(buf_start, &first_line_text, stop.clone().unwrap(), &[]);
+                continue;
+            }
+        }
+        let all_targets: Vec<Target> = commands(&toks).iter().flat_map(|c| targets_of(c)).collect();
+        if toks.is_empty() {
+            continue; // blank or comment
+        }
+        if !was_empty {
+            let from = opened_at.unwrap_or(buf_start);
+            st.skip(
+                buf_start,
+                &first_line_text,
+                format!("inside a function, condition or loop (from line {from})"),
+                &all_targets,
+            );
+            if stack.is_empty() {
+                opened_at = None;
+            }
+            continue;
+        }
+        if !stack.is_empty() {
+            opened_at = Some(buf_start);
+            st.skip(
+                buf_start,
+                &first_line_text,
+                "starts a function, condition or loop",
+                &all_targets,
+            );
+            continue;
+        }
+        if let Some(why) = buf_bad {
+            st.skip(buf_start, &first_line_text, why, &all_targets);
+            continue;
+        }
+        if multi {
+            st.skip(
+                buf_start,
+                &first_line_text,
+                format!("spans lines {buf_start}-{n} (a continuation or a multi-line quote)"),
+                &all_targets,
+            );
+            continue;
+        }
+        if let Some(why) = not_simple(&toks) {
+            st.skip(buf_start, &first_line_text, why, &all_targets);
+            continue;
+        }
+        for cmd in commands(&toks) {
+            simple(&mut st, n, &first_line_text, &cmd);
+        }
+    }
+    if let (Some(why), Some((a, b))) = (&stop, rest) {
+        st.skipped.push((
+            a,
+            String::new(),
+            format!("lines {a}-{b}, the rest of the file, are not read ({why})"),
+        ));
+    }
+    if stop.is_none() {
+        if !buf.is_empty() {
+            st.skip(
+                buf_start,
+                buf.lines().next().unwrap_or(""),
+                "not followed: the file ends inside a quote, substitution or continuation",
+                &[],
+            );
+        }
+        if let Some((d, _, from)) = pending_heredocs.front() {
+            st.skip(
+                *from,
+                "",
+                format!(
+                    "the here-document started here never ends (no `{}` line)",
+                    esc(d)
+                ),
+                &[],
+            );
+        }
+        if !stack.is_empty() {
+            let from = opened_at.unwrap_or(0);
+            st.skip(from, "", "a block started here never ends", &[]);
+        }
+    }
+    st.finish()
+}
+
+/// One simple command at the top level.
+fn simple(st: &mut State, n: usize, text: &str, cmd: &[Tok]) {
+    let targets = targets_of(cmd);
+    let Some(first) = cmd.first() else { return };
+    let name = plain(first);
+    match name {
+        Some("alias") => alias(st, n, text, &cmd[1..]),
+        Some("unalias") => {
+            for w in &cmd[1..] {
+                match plain(w) {
+                    Some(a) if !a.starts_with('-') => {
+                        if st.aliases.remove(a).is_some() {
+                            st.imported.push((n, format!("unalias {}", esc(a))));
+                        }
+                    }
+                    _ => st.skip(n, text, "an `unalias` option or pattern", &targets),
+                }
+            }
+        }
+        Some("export") => export(st, n, text, &cmd[1..]),
+        Some("setopt" | "unsetopt") => setopt(st, n, text, name == Some("setopt"), &cmd[1..]),
+        Some("bindkey") => match cmd.get(1).and_then(plain) {
+            Some(m @ ("-v" | "-e")) if cmd.len() == 2 => {
+                st.opts.insert("prompt.vi_mode", (m == "-v", n));
+                st.imported
+                    .push((n, format!("bindkey {m} -> prompt.vi_mode")));
+            }
+            _ => st.skip(
+                n,
+                text,
+                "a key binding (only `bindkey -v`/`-e` is imported)",
+                &[],
+            ),
+        },
+        Some(c) if RUNS_CODE.contains(&c) => {
+            st.runs_code.push(n);
+            st.skip(n, text, format!("`{c}` runs code; it is not followed"), &[]);
+        }
+        _ => {
+            // assignments only?
+            let all_assign = cmd.iter().all(|t| match t {
+                Tok::Word(w) => split_assignment(w).is_some(),
+                Tok::Array { .. } => true,
+                _ => false,
+            });
+            if all_assign {
+                for t in cmd {
+                    assignment(st, n, text, t);
+                }
+            } else {
+                let what = name
+                    .map(|c| format!("the command `{}` is not imported", esc(c)))
+                    .unwrap_or_else(|| "a command that is not plain text".into());
+                st.skip(n, text, what, &targets);
+            }
+        }
+    }
+}
+
+/// A bare `NAME=VALUE` or `name=(...)` (not exported).
+fn assignment(st: &mut State, n: usize, text: &str, t: &Tok) {
+    match t {
+        Tok::Array {
+            name,
+            append,
+            elems,
+        } => {
+            if name != "path" {
+                st.skip(
+                    n,
+                    text,
+                    format!("the array `{}` is not imported", esc(name)),
+                    &[Target::Env(name.clone())],
+                );
+                return;
+            }
+            if *append {
+                st.skip(n, text, "`path+=(...)` appends; oxsh can only prepend", &[]);
+                return;
+            }
+            path_elements(st, n, text, elems, "path");
+        }
+        Tok::Word(w) => {
+            let (name, value) = split_assignment(w).expect("checked");
+            if name == "PATH" {
+                path_value(st, n, text, &value);
+            } else {
+                st.skip(
+                    n,
+                    text,
+                    format!("`{}` is a shell variable here (not exported)", esc(&name)),
+                    &[Target::Env(name)],
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn alias(st: &mut State, n: usize, text: &str, args: &[Tok]) {
+    if args.is_empty() {
+        st.skip(n, text, "`alias` without a definition", &[]);
+        return;
+    }
+    if args
+        .iter()
+        .any(|a| plain(a).is_some_and(|p| p.starts_with('-') || p.starts_with('+')))
+    {
+        st.skip(
+            n,
+            text,
+            "an `alias` option (global, suffix, ...)",
+            &targets_of_alias(args),
+        );
+        return;
+    }
+    for a in args {
+        let Tok::Word(w) = a else {
+            st.skip(n, text, "an array in `alias`", &[]);
+            continue;
+        };
+        // the name: unquoted literal text before the first `=`
+        let Some(Part::Lit {
+            text: head,
+            quoted: false,
+        }) = w.first()
+        else {
+            st.skip(
+                n,
+                text,
+                "an alias name that is quoted or not literal",
+                &targets_of_alias(args),
+            );
+            continue;
+        };
+        let Some(eq) = head.find('=') else {
+            st.skip(n, text, "`alias NAME` without a value", &[]);
+            continue;
+        };
+        let name = head[..eq].to_string();
+        let target = [Target::Alias(name.clone())];
+        let ok_name = !name.is_empty()
+            && !name.starts_with('-')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.,+@%-".contains(c));
+        if !ok_name {
+            st.skip(
+                n,
+                text,
+                format!("the alias name `{}` is not imported", esc(&name)),
+                &target,
+            );
+            continue;
+        }
+        let mut value: Word = Vec::new();
+        if eq + 1 < head.len() {
+            value.push(Part::Lit {
+                text: head[eq + 1..].to_string(),
+                quoted: false,
+            });
+        }
+        value.extend(w[1..].iter().cloned());
+        let body = match literal(&value, "the alias body") {
+            Ok(b) => b,
+            Err(why) => {
+                st.skip(n, text, why, &target);
+                continue;
+            }
+        };
+        if let Err(why) = check_alias_body(&body) {
+            st.skip(n, text, format!("alias {}: {why}", esc(&name)), &target);
+            continue;
+        }
+        st.imported.push((n, format!("alias {}", esc(&name))));
+        st.aliases.insert(name, (body, n));
+    }
+}
+
+fn targets_of_alias(args: &[Tok]) -> Vec<Target> {
+    let mut v = vec![Tok::Word(vec![Part::Lit {
+        text: "alias".into(),
+        quoted: false,
+    }])];
+    v.extend(args.iter().cloned());
+    targets_of(&v)
+}
+
+/// An alias body is parsed as code by zsh and by oxsh: only plain words of
+/// characters that mean the same in both are imported (I1: no text becomes an
+/// operator, a glob, a quote or an expansion).
+fn check_alias_body(body: &str) -> Result<(), String> {
+    if body.is_empty() {
+        return Err("an empty body".into());
+    }
+    if body.ends_with(' ') || body.ends_with('\t') {
+        return Err("a trailing space (zsh then expands the next word as an alias too)".into());
+    }
+    let words: Vec<&str> = body.split(' ').filter(|w| !w.is_empty()).collect();
+    if let Some(m) = words
+        .first()
+        .filter(|w| ["noglob", "nocorrect", "builtin", "command", "exec", "-"].contains(w))
+    {
+        return Err(format!("the zsh precommand `{m}`"));
+    }
+    for w in &words {
+        for (j, c) in w.chars().enumerate() {
+            let ok = safe_unquoted(c) && !(j == 0 && c == '=')
+                || (c == '~' && j == 0 && w.chars().nth(1).is_none_or(|x| x == '/'));
+            if !ok {
+                return Err(format!(
+                    "the body has `{}`, which is shell syntax (copy it by hand if oxsh supports it)",
+                    esc(&c.to_string())
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn export(st: &mut State, n: usize, text: &str, args: &[Tok]) {
+    let all = {
+        let mut v = vec![Tok::Word(vec![Part::Lit {
+            text: "export".into(),
+            quoted: false,
+        }])];
+        v.extend(args.iter().cloned());
+        targets_of(&v)
+    };
+    if args.is_empty() {
+        st.skip(n, text, "`export` without a definition", &[]);
+        return;
+    }
+    if args
+        .iter()
+        .any(|a| plain(a).is_some_and(|p| p.starts_with('-') || p.starts_with('+')))
+    {
+        st.skip(n, text, "an `export` option", &all);
+        return;
+    }
+    for a in args {
+        match a {
+            Tok::Array { name, .. } => {
+                st.skip(
+                    n,
+                    text,
+                    format!("the array `{}` is not imported", esc(name)),
+                    &[Target::Env(name.clone())],
+                );
+            }
+            Tok::Word(w) => {
+                let Some((name, value)) = split_assignment(w) else {
+                    let target = plain(a)
+                        .filter(|p| is_name(p))
+                        .map(|p| vec![Target::Env(p.to_string())])
+                        .unwrap_or_default();
+                    st.skip(
+                        n,
+                        text,
+                        "`export NAME` without a value exports what is already there",
+                        &target,
+                    );
+                    continue;
+                };
+                if name == "PATH" {
+                    path_value(st, n, text, &value);
+                    continue;
+                }
+                let target = [Target::Env(name.clone())];
+                if MANAGED_ENV.contains(&name.as_str()) || name.starts_with("ZSH") {
+                    st.skip(
+                        n,
+                        text,
+                        format!("`{}` is managed by the shell or is zsh-only", esc(&name)),
+                        &target,
+                    );
+                    continue;
+                }
+                if quoted_tilde(&value) {
+                    st.skip(
+                        n,
+                        text,
+                        format!(
+                            "{}: a quoted `~` (zsh keeps it, oxsh would expand it)",
+                            esc(&name)
+                        ),
+                        &target,
+                    );
+                    continue;
+                }
+                match literal(
+                    &home_to_tilde(&value),
+                    &format!("the value of {}", esc(&name)),
+                ) {
+                    Ok(v) => {
+                        st.imported.push((n, format!("export {}", esc(&name))));
+                        st.env.insert(name, (v, n));
+                    }
+                    Err(why) => st.skip(n, text, why, &target),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `PATH=...`: the parts before `$PATH` are prepended.
+fn path_value(st: &mut State, n: usize, text: &str, value: &Word) {
+    // split at `:` into elements (a `:` in quotes is still a separator in PATH)
+    let mut elems: Vec<Word> = vec![Vec::new()];
+    for p in value {
+        match p {
+            Part::Lit { text: t, quoted } => {
+                let mut first = true;
+                for piece in t.split(':') {
+                    if !first {
+                        elems.push(Vec::new());
+                    }
+                    first = false;
+                    if !piece.is_empty() {
+                        elems.last_mut().unwrap().push(Part::Lit {
+                            text: piece.to_string(),
+                            quoted: *quoted,
+                        });
+                    }
+                }
+            }
+            other => elems.last_mut().unwrap().push(other.clone()),
+        }
+    }
+    path_elements(st, n, text, &elems, "PATH");
+}
+
+/// The elements of a PATH value or a `path=(...)` array.
+fn path_elements(st: &mut State, n: usize, text: &str, elems: &[Word], var: &str) {
+    let is_self = |w: &Word| matches!(w.as_slice(), [Part::Var(v)] if v == var);
+    let selves: Vec<usize> = (0..elems.len()).filter(|k| is_self(&elems[*k])).collect();
+    match selves.as_slice() {
+        [] => {
+            // replaces PATH: earlier prepends are not what zsh ends up with
+            st.skip(
+                n,
+                text,
+                format!("replaces {var} entirely (oxsh can only prepend)"),
+                &[Target::Path],
+            );
+            return;
+        }
+        [_] => {}
+        _ => {
+            st.skip(n, text, format!("${var} appears more than once"), &[]);
+            return;
+        }
+    }
+    let k = selves[0];
+    if k + 1 < elems.len() {
+        st.skip(
+            n,
+            text,
+            format!("appends to {var} (oxsh can only prepend)"),
+            &[],
+        );
+        return;
+    }
+    if k == 0 {
+        st.skip(n, text, format!("adds nothing to {var}"), &[]);
+        return;
+    }
+    let mut dirs = Vec::new();
+    for e in &elems[..k] {
+        if e.is_empty() {
+            st.skip(
+                n,
+                text,
+                "an empty PATH entry (it means the current directory)",
+                &[],
+            );
+            return;
+        }
+        if quoted_tilde(e) {
+            st.skip(
+                n,
+                text,
+                "a quoted `~` in PATH (zsh keeps it, oxsh would expand it)",
+                &[],
+            );
+            return;
+        }
+        match literal(&home_to_tilde(e), "a PATH entry") {
+            Ok(d) => dirs.push(d),
+            Err(why) => {
+                st.skip(n, text, why, &[]);
+                return;
+            }
+        }
+    }
+    st.imported.push((
+        n,
+        format!(
+            "{} entr{} prepended to PATH",
+            dirs.len(),
+            if dirs.len() == 1 { "y" } else { "ies" }
+        ),
+    ));
+    st.add_prepend(dirs, n);
+}
+
+fn setopt(st: &mut State, n: usize, text: &str, on: bool, args: &[Tok]) {
+    if args.is_empty() {
+        st.skip(n, text, "`setopt` without an option", &[]);
+        return;
+    }
+    for a in args {
+        let Some(raw) = plain(a) else {
+            st.skip(n, text, "an option name that is not plain text", &[]);
+            continue;
+        };
+        if raw.starts_with('-') || raw.starts_with('+') {
+            st.skip(n, text, format!("the `{}` flag of setopt", esc(raw)), &[]);
+            continue;
+        }
+        let norm: String = raw.to_ascii_lowercase().replace('_', "");
+        let known = |s: &str| match s {
+            "autocd" => Some("shell.auto_cd"),
+            "glob" => Some("shell.glob"),
+            "histignoredups" => Some("history.ignore_dups"),
+            _ => None,
+        };
+        let (key, value) = if let Some(k) = known(&norm) {
+            (k, on)
+        } else if let Some(k) = norm.strip_prefix("no").and_then(known) {
+            (k, !on)
+        } else {
+            st.skip(
+                n,
+                text,
+                format!("the option `{}` has no oxsh equivalent", esc(raw)),
+                &[],
+            );
+            continue;
+        };
+        st.imported.push((
+            n,
+            format!(
+                "{} {} -> {key} = {value}",
+                if on { "setopt" } else { "unsetopt" },
+                esc(raw)
+            ),
+        ));
+        st.opts.insert(key, (value, n));
+    }
+}
+
+// ── output ───────────────────────────────────────────────────────────────
+
+/// At most this many skipped lines are listed (the count is always given).
+pub const MAX_LISTED: usize = 500;
+
+/// A TOML basic string.
+fn toml_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if c.is_control() => o.push_str(&format!("\\u{:04X}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// The file `--import-zsh` writes.
+pub fn render(imp: &Import, source: &str) -> String {
+    let mut s = String::new();
+    s.push_str(&format!(
+        "# Imported from {} by `oxsh --import-zsh` (text only; nothing was run).\n",
+        esc(source).replace('\n', " ")
+    ));
+    s.push_str("# oxsh does not read this file: copy what you want into ~/.oxshrc.\n");
+    if let Some(l) = imp.stopped_at {
+        s.push_str(&format!(
+            "# The file was not read past line {l}; what comes after may change what is here.\n"
+        ));
+    }
+    if !imp.runs_code.is_empty() {
+        s.push_str("# Lines that run code (source, eval, plugin managers) were not followed;\n");
+        s.push_str("# they may set or override more than what is here.\n");
+    }
+    let b = |v: Option<bool>, k: &str| v.map(|x| (k.to_string(), x));
+    let shell: Vec<(String, bool)> = [b(imp.auto_cd, "auto_cd"), b(imp.glob, "glob")]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !shell.is_empty() {
+        s.push_str("\n[shell]\n");
+        for (k, v) in &shell {
+            s.push_str(&format!("{k} = {v}\n"));
+        }
+    }
+    if let Some(v) = imp.ignore_dups {
+        s.push_str(&format!("\n[history]\nignore_dups = {v}\n"));
+    }
+    if let Some(v) = imp.vi_mode {
+        s.push_str(&format!("\n[prompt]\nvi_mode = {v}\n"));
+    }
+    if !imp.prepend.is_empty() {
+        s.push_str("\n[path]\n# oxsh adds an entry only if the directory exists when it starts.\nprepend = [\n");
+        for d in &imp.prepend {
+            s.push_str(&format!("    {},\n", toml_str(d)));
+        }
+        s.push_str("]\n");
+    }
+    if !imp.aliases.is_empty() {
+        s.push_str("\n[aliases]\n");
+        for (k, v) in &imp.aliases {
+            s.push_str(&format!("{} = {}\n", toml_str(k), toml_str(v)));
+        }
+    }
+    if !imp.env.is_empty() {
+        s.push_str("\n[env]\n");
+        for (k, v) in &imp.env {
+            s.push_str(&format!("{} = {}\n", toml_str(k), toml_str(v)));
+        }
+    }
+    if !imp.skipped.is_empty() {
+        s.push_str(&format!(
+            "\n# Skipped ({} lines, not imported):\n",
+            imp.skipped.len()
+        ));
+        for (l, _, why) in imp.skipped.iter().take(MAX_LISTED) {
+            s.push_str(&format!("#   line {l}: {}\n", esc(why).replace('\n', " ")));
+        }
+        if imp.skipped.len() > MAX_LISTED {
+            s.push_str(&format!(
+                "#   ... and {} more\n",
+                imp.skipped.len() - MAX_LISTED
+            ));
+        }
+    }
+    s
+}
+
+/// The rendered text, parsed back with the types oxsh loads, says exactly what
+/// was translated (fail closed on any difference).
+pub fn verify(imp: &Import, toml_text: &str) -> Result<(), String> {
+    let c: crate::config::Config =
+        toml::from_str(toml_text).map_err(|e| format!("the output is not valid TOML: {e}"))?;
+    let aliases: BTreeMap<String, String> = c.aliases.into_iter().collect();
+    let env: BTreeMap<String, String> = c.env.into_iter().collect();
+    let ok = aliases == imp.aliases
+        && env == imp.env
+        && c.path.prepend == imp.prepend
+        && c.path.scan_dirs.is_empty()
+        && c.on_startup.is_empty()
+        && imp.auto_cd.is_none_or(|v| c.shell.auto_cd == v)
+        && imp.glob.is_none_or(|v| c.shell.glob == v)
+        && imp.ignore_dups.is_none_or(|v| c.history.ignore_dups == v)
+        && imp.vi_mode.is_none_or(|v| c.prompt.vi_mode == v);
+    if ok {
+        Ok(())
+    } else {
+        Err("the output does not read back as what was translated".into())
+    }
+}
+
+// ── files ────────────────────────────────────────────────────────────────
+
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+
+fn describe(ft: &std::fs::FileType) -> &'static str {
+    use std::os::unix::fs::FileTypeExt;
+    if ft.is_dir() {
+        "a directory"
+    } else if ft.is_fifo() {
+        "a FIFO"
+    } else if ft.is_socket() {
+        "a socket"
+    } else if ft.is_char_device() || ft.is_block_device() {
+        "a device"
+    } else if ft.is_symlink() {
+        "a symlink"
+    } else {
+        "not a regular file"
+    }
+}
+
+/// Read the rc file: a regular file (a symlink to one is fine) of at most
+/// [`INPUT_LIMIT`] bytes. A FIFO, device or directory is refused without
+/// being opened; the open itself is non-blocking and re-checked on the open
+/// file, so a swap after the check cannot make it hang (I2).
+pub fn read_rc(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!("it is {}", describe(&meta.file_type())));
+    }
+    if meta.len() > INPUT_LIMIT {
+        return Err(format!(
+            "it is larger than {} KiB ({} bytes); nothing is imported from it",
+            INPUT_LIMIT / 1024,
+            meta.len()
+        ));
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if !m.file_type().is_file() {
+        return Err(format!("it is {}", describe(&m.file_type())));
+    }
+    let mut buf = Vec::new();
+    f.take(INPUT_LIMIT + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > INPUT_LIMIT {
+        return Err(format!(
+            "it is larger than {} KiB; nothing is imported from it",
+            INPUT_LIMIT / 1024
+        ));
+    }
+    Ok(buf)
+}
+
+/// Write `text` to `target`: a regular file there is backed up first, anything
+/// else (a symlink, a directory, ...) is refused. The new content goes to a
+/// temporary file in the same directory (created exclusively, mode 0600),
+/// is flushed to disk and then renamed over the target, so an interruption
+/// leaves either the old file or the new one, never a part (I5).
+/// Returns the backup's path, if there was a file to back up.
+pub fn write_target(target: &Path, text: &str, stamp: &str) -> Result<Option<PathBuf>, String> {
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let backup = match std::fs::symlink_metadata(target) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "cannot check {}: {e}",
+                esc(&target.display().to_string())
+            ));
+        }
+        Ok(m) if m.file_type().is_file() => Some(
+            crate::config::backup_existing(target, stamp)
+                .map_err(|e| format!("not written, the backup failed: {e}"))?,
+        ),
+        Ok(m) => {
+            return Err(format!(
+                "{} is {}; it is not replaced",
+                esc(&target.display().to_string()),
+                describe(&m.file_type())
+            ));
+        }
+    };
+    let dir = match target.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| TARGET_NAME.into());
+    let mut tmp = None;
+    for k in 0..100u32 {
+        let p = dir.join(format!(".{name}.tmp.{}.{k}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+        {
+            Ok(f) => {
+                tmp = Some((p, f));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create a temporary file: {e}")),
+        }
+    }
+    let Some((tmp_path, mut f)) = tmp else {
+        return Err("cannot create a temporary file: 100 names are taken".into());
+    };
+    let res = (|| -> std::io::Result<()> {
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        let len = f.metadata()?.len();
+        if len != text.len() as u64 {
+            return Err(std::io::Error::other(format!(
+                "wrote {len} of {} bytes",
+                text.len()
+            )));
+        }
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp_path); // created by this call
+        return Err(format!("writing failed, nothing replaced: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("cannot move the new file into place: {e}"));
+    }
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(backup)
+}
+
+// ── the command ──────────────────────────────────────────────────────────
+
+/// What the command line asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opts {
+    pub from: Option<String>,
+    pub write: bool,
+}
+
+macro_rules! wl {
+    ($w:expr, $($a:tt)*) => {{ let _ = writeln!($w, $($a)*); }};
+}
+
+/// Ask on a terminal; only `y` / `yes` (any case) write.
+fn confirm(input: &mut dyn std::io::BufRead, out: &mut dyn std::io::Write, target: &str) -> bool {
+    use std::io::{BufRead, Read};
+    let _ = write!(out, "Write this to {target}? [y/N] ");
+    let _ = out.flush();
+    let mut line = Vec::new();
+    let mut limited = input.take(256);
+    match limited.read_until(b'\n', &mut line) {
+        Ok(n) if n > 0 => {
+            let a = String::from_utf8_lossy(&line);
+            let a = a.trim();
+            a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")
+        }
+        _ => false,
+    }
+}
+
+/// The whole command with its environment injected. `answer` is `Some` only
+/// when standard input is a terminal.
+pub fn run_with(
+    home: Option<&Path>,
+    opts: &Opts,
+    answer: Option<&mut dyn std::io::BufRead>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+    stamp: &str,
+) -> i32 {
+    let Some(home) = home else {
+        wl!(err, "oxsh: --import-zsh: cannot find the home directory");
+        return 1;
+    };
+    let source = match &opts.from {
+        Some(f) => PathBuf::from(f),
+        None => home.join(".zshrc"),
+    };
+    let target = home.join(TARGET_NAME);
+    let src_s = esc(&source.display().to_string());
+    let tgt_s = esc(&target.display().to_string());
+    let bytes = match read_rc(&source) {
+        Ok(b) => b,
+        Err(why) => {
+            wl!(
+                err,
+                "oxsh: --import-zsh: cannot read {src_s}: {}",
+                esc(&why)
+            );
+            return 1;
+        }
+    };
+    let imp = translate(&bytes);
+    let text = render(&imp, &source.display().to_string());
+    if let Err(why) = verify(&imp, &text) {
+        wl!(err, "oxsh: --import-zsh: {why}; nothing written");
+        return 1;
+    }
+    wl!(out, "Preview of {tgt_s} (from {src_s}; nothing was run):");
+    wl!(out, "");
+    let _ = out.write_all(text.as_bytes());
+    wl!(out, "");
+    wl!(
+        out,
+        "{} item(s) imported, {} line(s) skipped.",
+        imp.imported.len(),
+        imp.skipped.len()
+    );
+    if imp.imported.is_empty() {
+        wl!(out, "Nothing to import; nothing written.");
+        return 0;
+    }
+    let go = if opts.write {
+        true
+    } else if let Some(input) = answer {
+        if confirm(input, out, &tgt_s) {
+            true
+        } else {
+            wl!(out, "Nothing written.");
+            return 0;
+        }
+    } else {
+        wl!(
+            out,
+            "Nothing written (preview). Run `oxsh --import-zsh --write` to write {tgt_s}."
+        );
+        return 0;
+    };
+    debug_assert!(go);
+    match write_target(&target, &text, stamp) {
+        Ok(backup) => {
+            if let Some(b) = backup {
+                wl!(
+                    out,
+                    "Backed up the previous file to {}",
+                    esc(&b.display().to_string())
+                );
+            }
+            wl!(out, "Wrote {tgt_s}.");
+            wl!(
+                out,
+                "oxsh does not read it: copy what you want into ~/.oxshrc (~/.oxshrc was not changed)."
+            );
+            0
+        }
+        Err(why) => {
+            wl!(err, "oxsh: --import-zsh: {why}");
+            1
+        }
+    }
+}
+
+/// `oxsh --import-zsh ...` on the real machine.
+pub fn run_import_zsh(opts: Opts) -> i32 {
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    let tty = stdin.is_terminal();
+    let mut lock = stdin.lock();
+    let answer: Option<&mut dyn std::io::BufRead> = if tty { Some(&mut lock) } else { None };
+    let home = dirs::home_dir();
+    run_with(
+        home.as_deref(),
+        &opts,
+        answer,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        &crate::config::now_stamp(),
+    )
+}

@@ -18,6 +18,11 @@
 //!   modifiers `--dry-run` (with `--setup` or `--uninstall`) and `--purge` /
 //!   `--yes` (with `--uninstall`), each at most once, in any order.
 //! - `--doctor` only reads, but follows the same rule: it is the sole argument.
+//! - `--import-zsh [--from FILE] [--write]` (PR-I5) follows the same rule:
+//!   besides the action flag only `--from FILE` and `--write` are allowed,
+//!   each at most once. `--from` always takes the next argument as the file
+//!   name, whatever it looks like (`--from --init` reads a file named
+//!   `--init`); it never becomes an action.
 //! - An unknown option, a missing `-c` script, or an operand is a usage error
 //!   (exit status 2).
 
@@ -53,6 +58,12 @@ pub enum Action {
     SetLoginShell {
         dry_run: bool,
         yes: bool,
+    },
+    /// `--import-zsh [--from FILE] [--write]`: translate a zshrc (text only)
+    /// into a separate TOML file; a preview unless confirmed or `--write`.
+    ImportZsh {
+        from: Option<String>,
+        write: bool,
     },
 }
 
@@ -95,6 +106,12 @@ fn allowed_modifiers(primary: &str) -> &'static [&'static str] {
 fn flag_action(args: &[String]) -> Result<Action, UsageError> {
     let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
     let nothing = "(nothing was changed)";
+    if rest
+        .iter()
+        .any(|a| matches!(*a, "--import-zsh" | "--from" | "--write"))
+    {
+        return import_action(&rest);
+    }
     let Some(primary) = rest.iter().copied().find(|a| PRIMARY.contains(a)) else {
         // Only modifiers (and whatever else): there is nothing to modify.
         let m = rest
@@ -154,6 +171,46 @@ fn flag_action(args: &[String]) -> Result<Action, UsageError> {
     })
 }
 
+/// `--import-zsh [--from FILE] [--write]`, in any order, each at most once;
+/// `--from` consumes the next argument. Anything else is a usage error.
+fn import_action(rest: &[&str]) -> Result<Action, UsageError> {
+    let nothing = "(nothing was changed)";
+    let (mut primary, mut from, mut write) = (false, None::<String>, false);
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            "--import-zsh" if !primary => primary = true,
+            "--write" if !write => write = true,
+            "--from" if from.is_none() => match rest.get(i + 1) {
+                Some(f) => {
+                    from = Some((*f).to_string());
+                    i += 1;
+                }
+                None => {
+                    return Err(UsageError(format!(
+                        "--from: option requires an argument {nothing}"
+                    )));
+                }
+            },
+            a @ ("--import-zsh" | "--write" | "--from") => {
+                return Err(UsageError(format!("{a} given twice {nothing}")));
+            }
+            _ => {
+                return Err(UsageError(format!(
+                    "--import-zsh accepts only --from FILE and --write {nothing}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    if !primary {
+        return Err(UsageError(format!(
+            "--from and --write need --import-zsh {nothing}"
+        )));
+    }
+    Ok(Action::ImportZsh { from, write })
+}
+
 /// Parse `args` (`args[0]` is the program name).
 pub fn parse(args: &[String]) -> Result<Action, UsageError> {
     let mut want_script = false;
@@ -174,7 +231,9 @@ pub fn parse(args: &[String]) -> Result<Action, UsageError> {
             "--version" | "-v" => return Ok(Action::Version),
             "--help" | "-h" => return Ok(Action::Help),
             "--init" | "--init-force" | "--setup" | "--doctor" | "--uninstall" | "--dry-run"
-            | "--purge" | "--yes" | "--set-login-shell" => return flag_action(args),
+            | "--purge" | "--yes" | "--set-login-shell" | "--import-zsh" | "--from" | "--write" => {
+                return flag_action(args);
+            }
             _ if a.starts_with('-') && a != "-" => {
                 return Err(UsageError(format!("unknown option: {a}")));
             }
@@ -433,6 +492,9 @@ mod tests {
             "-lc",
             "-ic",
             "-cx",
+            "--import-zsh",
+            "--write",
+            "--from",
         ];
         let mut lists: Vec<Vec<&str>> = vec![vec![]];
         let mut frontier = lists.clone();
@@ -450,7 +512,7 @@ mod tests {
         }
         assert_eq!(
             lists.len(),
-            1 + 20 + 20usize.pow(2) + 20usize.pow(3) + 20usize.pow(4)
+            1 + 23 + 23usize.pow(2) + 23usize.pow(3) + 23usize.pow(4)
         );
         for l in &lists {
             let r = parse(&argv(l));
@@ -484,6 +546,29 @@ mod tests {
                         .all(|a| *a == primary || allowed_modifiers(primary).contains(a)),
                     "{l:?}"
                 );
+            }
+            // `--import-zsh`: exactly the flag, `--write` at most once and
+            // `--from` at most once with the argument after it; nothing else.
+            if let Ok(Action::ImportZsh { from, write }) = &r {
+                let (mut prim, mut w, mut f) = (0, 0, None);
+                let mut k = 0;
+                while k < l.len() {
+                    match l[k] {
+                        "--import-zsh" => prim += 1,
+                        "--write" => w += 1,
+                        "--from" => {
+                            assert!(f.is_none(), "{l:?}");
+                            f = Some(l[k + 1].to_string());
+                            k += 1;
+                        }
+                        other => panic!("{other:?} rides along in {l:?}"),
+                    }
+                    k += 1;
+                }
+                assert_eq!(prim, 1, "{l:?}");
+                assert_eq!(*write, w == 1, "{l:?}");
+                assert!(w <= 1, "{l:?}");
+                assert_eq!(*from, f, "{l:?}");
             }
             if let Ok(Action::Command { script, args }) = &r {
                 // The script is followed by exactly the rest of the list.
@@ -710,5 +795,74 @@ mod tests {
                 "{bad:?}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn import_zsh_takes_from_and_write_in_any_order() {
+        let ok = |l: &[&str], from: Option<&str>, write: bool| {
+            assert_eq!(
+                parse(&argv(l)),
+                Ok(Action::ImportZsh {
+                    from: from.map(str::to_string),
+                    write
+                }),
+                "{l:?}"
+            );
+        };
+        ok(&["--import-zsh"], None, false);
+        ok(&["--import-zsh", "--write"], None, true);
+        ok(&["--write", "--import-zsh"], None, true);
+        ok(&["--import-zsh", "--from", "f"], Some("f"), false);
+        ok(&["--from", "f", "--write", "--import-zsh"], Some("f"), true);
+        // `--from` takes the next argument, whatever it looks like: it never
+        // becomes an action or a modifier.
+        ok(&["--import-zsh", "--from", "--init"], Some("--init"), false);
+        ok(
+            &["--import-zsh", "--from", "--write"],
+            Some("--write"),
+            false,
+        );
+        ok(&["--import-zsh", "--from", "-c"], Some("-c"), false);
+        ok(
+            &["--import-zsh", "--from", "--import-zsh"],
+            Some("--import-zsh"),
+            false,
+        );
+        ok(&["--import-zsh", "--from", ""], Some(""), false);
+    }
+
+    #[test]
+    fn import_zsh_rejects_everything_else() {
+        for bad in [
+            vec!["--from", "f"],
+            vec!["--write"],
+            vec!["--import-zsh", "--import-zsh"],
+            vec!["--import-zsh", "--write", "--write"],
+            vec!["--import-zsh", "--from", "a", "--from", "b"],
+            vec!["--import-zsh", "--from"],
+            vec!["--import-zsh", "--yes"],
+            vec!["--import-zsh", "--dry-run"],
+            vec!["--import-zsh", "--init"],
+            vec!["--init", "--import-zsh"],
+            vec!["--uninstall", "--write"],
+            vec!["--import-zsh", "x"],
+            vec!["--import-zsh", "-c", "echo"],
+            vec!["--import-zsh", "--"],
+            vec!["-l", "--import-zsh"],
+        ] {
+            assert!(
+                matches!(parse(&argv(&bad)), Err(UsageError(_))),
+                "{bad:?}: {:?}",
+                parse(&argv(&bad))
+            );
+        }
+        // after `-c SCRIPT` they are data
+        assert_eq!(
+            parse(&argv(&["-c", "echo", "--import-zsh", "--write"])),
+            Ok(Action::Command {
+                script: "echo".into(),
+                args: vec!["--import-zsh".into(), "--write".into()]
+            })
+        );
     }
 }
