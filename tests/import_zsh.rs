@@ -1,0 +1,141 @@
+//! `oxsh --import-zsh` (PR-I5), end to end with a private HOME.
+//!
+//! The zshrc is only ever read as text: every test checks a marker that zsh
+//! code in it would have created, and none may appear. Standard input is
+//! `/dev/null` (not a terminal), so without `--write` nothing is written.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn home(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("oxsh-it-import-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn oxsh(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+const TARGET: &str = ".oxshrc-from-zsh.toml";
+
+fn zshrc(home: &Path) -> PathBuf {
+    let m = home.join("MARKER");
+    let src = format!(
+        "alias ll='ls -la'\n\
+         export EDITOR=vim\n\
+         export PATH=\"$HOME/bin:$PATH\"\n\
+         setopt autocd\n\
+         touch {m}\n\
+         alias x=\"$(touch {m})\"\n\
+         export Y=`touch {m}`\n\
+         eval 'touch {m}'\n\
+         source {m}.sh\n",
+        m = m.display()
+    );
+    std::fs::write(home.join("MARKER.sh"), format!("touch {}\n", m.display())).unwrap();
+    std::fs::write(home.join(".zshrc"), src).unwrap();
+    m
+}
+
+#[test]
+fn preview_writes_nothing_and_runs_nothing() {
+    let h = home("preview");
+    let marker = zshrc(&h);
+    let o = oxsh(&h, &["--import-zsh"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    assert!(out.contains("\"ll\" = \"ls -la\""), "{out}");
+    assert!(out.contains("\"EDITOR\" = \"vim\""));
+    assert!(out.contains("\"~/bin\""));
+    assert!(out.contains("auto_cd = true"));
+    assert!(out.contains("Nothing written"));
+    assert!(!h.join(TARGET).exists());
+    assert!(!h.join(".oxshrc").exists());
+    assert!(!marker.exists(), "zsh code ran");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn write_then_backup_then_load() {
+    let h = home("write");
+    let marker = zshrc(&h);
+    let o = oxsh(&h, &["--import-zsh", "--write"]);
+    assert_eq!(o.status.code(), Some(0));
+    let first = std::fs::read_to_string(h.join(TARGET)).unwrap();
+    let o = oxsh(&h, &["--write", "--import-zsh"]);
+    assert_eq!(o.status.code(), Some(0));
+    let backups: Vec<_> = std::fs::read_dir(&h)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".oxshrc-from-zsh.toml.bak.")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), first);
+    assert!(!marker.exists(), "zsh code ran");
+    // the file works as an oxsh config
+    std::fs::copy(h.join(TARGET), h.join(".oxshrc")).unwrap();
+    let o = oxsh(&h, &["-c", "echo $EDITOR"]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "vim");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn bad_inputs_fail_closed_and_fast() {
+    let h = home("bad");
+    let started = Instant::now();
+    // FIFO: refused without blocking
+    let fifo = h.join("fifo");
+    if Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let o = oxsh(&h, &["--import-zsh", "--from", fifo.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(1));
+    }
+    // too large
+    let big = h.join("big");
+    std::fs::write(&big, vec![b'#'; 2 << 20]).unwrap();
+    let o = oxsh(
+        &h,
+        &["--import-zsh", "--write", "--from", big.to_str().unwrap()],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    // missing
+    let o = oxsh(&h, &["--import-zsh", "--write"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(!h.join(TARGET).exists());
+    // usage errors
+    for bad in [
+        &["--write"][..],
+        &["--import-zsh", "--yes"],
+        &["--import-zsh", "--from"],
+    ] {
+        assert_eq!(oxsh(&h, bad).status.code(), Some(2), "{bad:?}");
+    }
+    // a symlinked target is not followed
+    std::fs::write(h.join(".zshrc"), "alias a=b\n").unwrap();
+    std::fs::write(h.join("victim"), "keep").unwrap();
+    std::os::unix::fs::symlink(h.join("victim"), h.join(TARGET)).unwrap();
+    let o = oxsh(&h, &["--import-zsh", "--write"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(h.join("victim")).unwrap(), "keep");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let _ = std::fs::remove_dir_all(&h);
+}
