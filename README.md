@@ -198,6 +198,17 @@ Afterwards it reads the account database again. Exit status **0** only if it now
 
 Each line starts with `[ok]`, `[..]` (a note: information that never changes the exit status; for example a `cargo install` binary that cannot be a login shell, which is normal) or `[!!]` (a problem). Exit status: **0** no problems, **1** at least one `[!!]`, **2** usage error. It is not an auditing tool for the rest of your system; it only looks at oxsh's own files and `/etc/shells`.
 
+### Bring your zsh settings: `oxsh --import-zsh`
+
+`oxsh --import-zsh [--from FILE] [--write]` reads `~/.zshrc` (or `FILE`) **as text only**: zsh is never started and nothing in the file is run, sourced or expanded. What can be translated without guessing goes into a separate file, `~/.oxshrc-from-zsh.toml`; `~/.oxshrc` itself is never changed, so copy what you want from the new file into it.
+
+- It always shows a preview first. On a terminal it then asks `Write this to ...? [y/N]`; without a terminal it writes only with `--write`. An existing `~/.oxshrc-from-zsh.toml` is backed up first (`.bak.<UTC time>`), and the new file replaces it atomically, so an interrupted run leaves the old file or the new one, never a part of either. A symlink or anything else that is not a regular file at that path is refused.
+- The input must be a regular file (a symlink to one is fine) of at most 1 MiB. A FIFO, device or directory is refused without being opened; a larger file is refused, not cut.
+- **Translated** (top level, unconditional lines only): `alias name='plain words'`; `export NAME=value` with a literal value (`$HOME` at the start becomes `~`); PATH prepends such as `export PATH="$HOME/bin:$PATH"` or `path=(~/bin $path)` (into `path.prepend`); `setopt`/`unsetopt` of `autocd`, `glob` and `histignoredups` (also as `no...`); `bindkey -v` / `-e` (`prompt.vi_mode`).
+- **Skipped, with the line number and the reason**: anything inside functions, `if`/`case`/loops or `{ }`; `source`, `eval` and plugin managers (the preview warns that they may set more); command substitution, backquotes, `${...}`, `$'...'`, variables other than a leading `$HOME`/`$PATH`; globs, `~user`, a `~` after `:`; alias bodies with shell syntax (operators, quotes, `$`, globs), global/suffix aliases and a trailing space; PATH appends or replacements; shell-managed names (`HISTFILE`, `PS1`, `ZSH...`, ...); unexported variables; here-documents (their bodies are data, never commands), lines that are not valid UTF-8 or that continue over several lines. If a later line that cannot be translated may change a name that was translated earlier, the earlier value is dropped too. If the structure of the file cannot be followed (for example a `fi` with no `if`), nothing after that point is translated.
+
+Exit status: **0** previewed, written or declined; **1** the input cannot be read or the file cannot be written (nothing is changed); **2** usage error. Linux and macOS only.
+
 ### Uninstall
 
 The safe way is the built-in command, which does the steps below in order and stops at the first failure:
