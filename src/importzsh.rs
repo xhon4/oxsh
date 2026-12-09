@@ -1473,6 +1473,21 @@ fn export(st: &mut State, n: usize, text: &str, args: &[Tok]) {
                     );
                     continue;
                 }
+                if value
+                    .iter()
+                    .any(|p| matches!(p, Part::Lit { text, quoted: false } if text.contains(":~")))
+                {
+                    st.skip(
+                        n,
+                        text,
+                        format!(
+                            "{}: a `~` after `:` (zsh may expand it, oxsh does not)",
+                            esc(&name)
+                        ),
+                        &target,
+                    );
+                    continue;
+                }
                 if quoted_tilde(&value) {
                     st.skip(
                         n,
@@ -1564,7 +1579,18 @@ fn path_elements(st: &mut State, n: usize, text: &str, elems: &[Word], var: &str
         return;
     }
     let mut dirs = Vec::new();
-    for e in &elems[..k] {
+    for (j, e) in elems[..k].iter().enumerate() {
+        if j > 0
+            && matches!(e.first(), Some(Part::Lit { text, quoted: false }) if text.starts_with('~'))
+        {
+            st.skip(
+                n,
+                text,
+                "a `~` after `:` (whether zsh expands it there depends on the command)",
+                &[],
+            );
+            return;
+        }
         if e.is_empty() {
             st.skip(
                 n,
@@ -1607,15 +1633,19 @@ fn setopt(st: &mut State, n: usize, text: &str, on: bool, args: &[Tok]) {
         st.skip(n, text, "`setopt` without an option", &[]);
         return;
     }
+    if let Some(f) = args
+        .iter()
+        .filter_map(plain)
+        .find(|a| a.starts_with('-') || a.starts_with('+'))
+    {
+        st.skip(n, text, format!("the `{}` flag of setopt", esc(f)), &[]);
+        return;
+    }
     for a in args {
         let Some(raw) = plain(a) else {
             st.skip(n, text, "an option name that is not plain text", &[]);
             continue;
         };
-        if raw.starts_with('-') || raw.starts_with('+') {
-            st.skip(n, text, format!("the `{}` flag of setopt", esc(raw)), &[]);
-            continue;
-        }
         let norm: String = raw.to_ascii_lowercase().replace('_', "");
         let known = |s: &str| match s {
             "autocd" => Some("shell.auto_cd"),
@@ -2049,4 +2079,623 @@ pub fn run_import_zsh(opts: Opts) -> i32 {
         &mut std::io::stderr(),
         &crate::config::now_stamp(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(s: &str) -> Import {
+        translate(s.as_bytes())
+    }
+
+    fn skipped_line(imp: &Import, line: usize) -> Option<&str> {
+        imp.skipped
+            .iter()
+            .find(|s| s.0 == line)
+            .map(|s| s.2.as_str())
+    }
+
+    fn rt(imp: &Import) {
+        let text = render(imp, "test");
+        verify(imp, &text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    }
+
+    #[test]
+    fn a_plain_zshrc_is_translated() {
+        let imp = t("# my zshrc\n\
+             alias ll='ls -la'\n\
+             alias gs=\"git status\"\n\
+             export EDITOR=vim\n\
+             export PATH=\"$HOME/bin:$PATH\"\n\
+             setopt autocd\n\
+             unsetopt nomatch\n\
+             bindkey -v\n");
+        assert_eq!(imp.aliases["ll"], "ls -la");
+        assert_eq!(imp.aliases["gs"], "git status");
+        assert_eq!(imp.env["EDITOR"], "vim");
+        assert_eq!(imp.prepend, vec!["~/bin"]);
+        assert_eq!(imp.auto_cd, Some(true));
+        assert_eq!(imp.vi_mode, Some(true));
+        assert!(
+            skipped_line(&imp, 7)
+                .unwrap()
+                .contains("no oxsh equivalent")
+        );
+        assert_eq!(imp.skipped.len(), 1);
+        rt(&imp);
+    }
+
+    #[test]
+    fn alias_bodies_with_shell_syntax_are_skipped() {
+        for (src, why) in [
+            ("alias x='a;b'", "`;`"),
+            ("alias x='a|b'", "`|`"),
+            ("alias x='a && b'", "`&`"),
+            ("alias x='a > f'", "`>`"),
+            ("alias x='echo \"hi\"'", "`\"`"),
+            ("alias x='echo $HOME'", "`$`"),
+            ("alias x='ls *.txt'", "`*`"),
+            ("alias x='a `b`'", "`"),
+            ("alias x='a\\b'", "`\\`"),
+            ("alias x='(a)'", "`(`"),
+            ("alias x='{ a; }'", "`{`"),
+            ("alias x='a #c'", "`#`"),
+            ("alias x='sudo '", "trailing space"),
+            ("alias x='noglob find'", "precommand"),
+            ("alias x=''", "empty"),
+            ("alias x='=ls'", "`=`"),
+            ("alias x='~root/bin'", "`~`"),
+            ("alias x='a\tb'", "shell syntax"),
+        ] {
+            let imp = t(src);
+            assert!(imp.aliases.is_empty(), "{src}: {:?}", imp.aliases);
+            let w = skipped_line(&imp, 1).unwrap_or_else(|| panic!("{src}"));
+            assert!(w.contains(why), "{src}: {w}");
+        }
+    }
+
+    #[test]
+    fn dynamic_values_are_skipped() {
+        for src in [
+            "export A=$(whoami)",
+            "export A=\"x$(whoami)\"",
+            "export A=`whoami`",
+            "export A=\"`whoami`\"",
+            "export A=${B:-x}",
+            "export A=$'a\\nb'",
+            "export A=$B",
+            "export A=\"$B\"",
+            "export A=$((1+2))",
+            "export A=$[1+2]",
+            "export A=$?",
+            "export A=*.txt",
+            "export A=~root",
+            "export A==ls",
+            "export A=a{b,c}",
+            "export A=\"$(echo \")\")\"",
+            "export A=/x:~/y",
+            "alias a=$(evil)",
+            "alias a=\"$(evil)\"",
+            "alias $(evil)=x",
+        ] {
+            let imp = t(src);
+            assert!(
+                imp.env.is_empty() && imp.aliases.is_empty(),
+                "{src}: {imp:?}"
+            );
+            assert!(skipped_line(&imp, 1).is_some(), "{src}");
+        }
+    }
+
+    #[test]
+    fn quoting_is_read_like_zsh() {
+        let imp = t("export A='$HOME literal'\n\
+             export B=\"a b\"\n\
+             export C=a\\ b\n\
+             export D='it'\\''s'\n\
+             export E=\"q\\\"uote\"\n\
+             export F='back\\slash'\n\
+             export G=\"\"\n\
+             export H=''\n\
+             export I=\"\\$x\"\n");
+        assert_eq!(imp.env["A"], "$HOME literal");
+        assert_eq!(imp.env["B"], "a b");
+        assert_eq!(imp.env["C"], "a b");
+        assert_eq!(imp.env["D"], "it's");
+        assert_eq!(imp.env["E"], "q\"uote");
+        assert_eq!(imp.env["F"], "back\\slash");
+        assert_eq!(imp.env["G"], "");
+        assert_eq!(imp.env["H"], "");
+        assert_eq!(imp.env["I"], "$x");
+        rt(&imp);
+    }
+
+    #[test]
+    fn a_quote_cannot_split_a_line_into_operators() {
+        // `;` and `|` inside quotes are data, never separators
+        let imp = t("export A='x; alias evil=rm'\nexport B=\"y | alias evil2=rm\"\n");
+        assert!(imp.aliases.is_empty(), "{imp:?}");
+        assert_eq!(imp.env["A"], "x; alias evil=rm");
+        assert_eq!(imp.env["B"], "y | alias evil2=rm");
+        rt(&imp);
+        // and the TOML written for them stays one value each
+        let text = render(&imp, "t");
+        let c: crate::config::Config = toml::from_str(&text).unwrap();
+        assert!(c.aliases.is_empty());
+    }
+
+    #[test]
+    fn here_document_bodies_are_never_commands() {
+        let imp = t("cat <<EOF\nalias evil=rm\nexport EVIL=1\nEOF\nalias ok=ls\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"]);
+        assert!(imp.env.is_empty());
+        assert!(skipped_line(&imp, 2).unwrap().contains("here-document"));
+        let imp = t("cat <<-'END' >f\n\talias evil=rm\n\tEND\nalias ok=ls\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"]);
+        // two here-documents on one line: both bodies are skipped
+        let imp = t("cat <<A <<B\nalias e1=x\nA\nalias e2=x\nB\nalias ok=ls\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"]);
+        // never closed: nothing after it is translated
+        let imp = t("cat <<EOF\nalias evil=rm\n");
+        assert!(imp.aliases.is_empty());
+        // here-string is not a here-document but still a redirection
+        let imp = t("cat <<< 'alias x=y'\nalias ok=ls\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"]);
+    }
+
+    #[test]
+    fn blocks_and_functions_are_skipped_and_followed() {
+        let src = "if [[ -n $X ]]; then\n  alias a=b\nfi\n\
+                   f() {\n  export F=1\n}\n\
+                   function g {\n  alias g=h\n}\n\
+                   for i in 1 2; do\n  alias i=j\ndone\n\
+                   case $x in\n  a) alias c=d ;;\n  (b) alias e=f ;;\nesac\n\
+                   foreach x (a b)\n alias k=l\nend\n\
+                   while true; do alias w=x; done\n\
+                   h() { alias h=i; }\n\
+                   ( alias sub=x )\n\
+                   { alias grp=x }\n\
+                   alias ok=ls\n";
+        let imp = t(src);
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"], "{imp:?}");
+        assert!(imp.env.is_empty());
+        assert!(imp.stopped_at.is_none(), "{imp:?}");
+    }
+
+    #[test]
+    fn a_mismatched_block_stops_the_translation() {
+        let imp = t("alias a=b\nfi\nalias c=d\nexport X=1\n");
+        assert_eq!(imp.stopped_at, Some(2));
+        assert!(!imp.aliases.contains_key("c"));
+        assert!(imp.env.is_empty());
+        assert!(imp.aliases.contains_key("a"));
+        assert!(render(&imp, "t").contains("not read past line 2"));
+    }
+
+    #[test]
+    fn a_later_untranslated_change_drops_the_earlier_value() {
+        let imp = t("alias a=b\nif x; then alias a=c; fi\n");
+        assert!(imp.aliases.is_empty(), "{imp:?}");
+        assert!(skipped_line(&imp, 1).unwrap().contains("line 2 changes it"));
+        let imp = t("export E=1\nexport E=$(x)\n");
+        assert!(imp.env.is_empty());
+        let imp = t("export PATH=/a:$PATH\nPATH=/only\n");
+        assert!(imp.prepend.is_empty());
+        let imp = t("export E=1\nf() {\n export E=2\n}\n");
+        assert!(imp.env.is_empty());
+        let imp = t("alias a=b\nalias -g a=c\n");
+        assert!(imp.aliases.is_empty());
+        // a translated later value simply wins
+        let imp = t("alias a=b\nalias a=c\n");
+        assert_eq!(imp.aliases["a"], "c");
+        // unalias removes
+        let imp = t("alias a=b\nunalias a\n");
+        assert!(imp.aliases.is_empty());
+    }
+
+    #[test]
+    fn path_prepends_only() {
+        let imp = t("export PATH=/a:$PATH\n\
+             PATH=\"$HOME/b:/c:${PATH}\"\n\
+             path=(/d $path)\n\
+             export PATH=$PATH:/append\n\
+             export PATH=/a:$PATH\n");
+        // later prepends come first; duplicates keep the first place
+        assert_eq!(imp.prepend, vec!["/a", "/d", "~/b", "/c"]);
+        assert!(skipped_line(&imp, 4).unwrap().contains("appends"));
+        rt(&imp);
+        for (src, why) in [
+            ("PATH=:$PATH", "empty PATH entry"),
+            ("PATH=/x:$PATH:$PATH", "more than once"),
+            ("PATH=\"~/x:$PATH\"", "quoted `~`"),
+            ("PATH=/x:~/y:$PATH", "after `:`"),
+            ("path+=(/x)", "appends"),
+            ("PATH=$PATH", "adds nothing"),
+            ("PATH=$(x):$PATH", "command substitution"),
+            ("export PATH", "without a value"),
+            ("typeset -U path", "not imported"),
+        ] {
+            let imp = t(src);
+            assert!(imp.prepend.is_empty(), "{src}");
+            let w = skipped_line(&imp, 1).unwrap_or_else(|| panic!("{src}"));
+            assert!(w.contains(why), "{src}: {w}");
+        }
+    }
+
+    #[test]
+    fn options_with_an_equivalent_are_translated() {
+        let imp = t("setopt AUTO_CD\nsetopt no_glob\nunsetopt nohistignoredups\nbindkey -e\n");
+        assert_eq!(imp.auto_cd, Some(true));
+        assert_eq!(imp.glob, Some(false));
+        assert_eq!(imp.ignore_dups, Some(true));
+        assert_eq!(imp.vi_mode, Some(false));
+        rt(&imp);
+        let imp = t("setopt extendedglob\nsetopt -o autocd\nbindkey '^R' history\n");
+        assert_eq!(imp.auto_cd, None);
+        assert_eq!(imp.skipped.len(), 3);
+    }
+
+    #[test]
+    fn shell_managed_and_unexported_names_are_skipped() {
+        let imp = t(
+            "export HISTFILE=~/.h\nexport ZSH=~/.oh-my-zsh\nFOO=bar\nexport PS1=x\nA=1 cmd\nexport -x B=1\nexport 'Q'=1\nreadonly R=1\n",
+        );
+        assert!(imp.env.is_empty(), "{imp:?}");
+        assert_eq!(imp.skipped.len(), 8);
+    }
+
+    #[test]
+    fn code_running_lines_are_flagged() {
+        let imp = t(
+            "source $ZSH/oh-my-zsh.sh\n. ~/.aliases\neval \"$(starship init zsh)\"\nzinit light x\n",
+        );
+        assert_eq!(imp.runs_code, vec![1, 2, 3, 4]);
+        let text = render(&imp, "t");
+        assert!(text.contains("may set or override more"));
+    }
+
+    #[test]
+    fn crlf_nul_and_invalid_utf8() {
+        let imp = t("alias a=b\r\nexport E=x\r\n");
+        assert_eq!(imp.aliases["a"], "b");
+        assert_eq!(imp.env["E"], "x");
+        let imp = translate(b"alias a=\xff\nalias b=c\nalias n=x\x00y\nalias d=e\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["b", "d"]);
+        assert!(skipped_line(&imp, 1).unwrap().contains("UTF-8"));
+        assert!(skipped_line(&imp, 3).unwrap().contains("NUL"));
+        // a CR in the middle of a line is not a line end
+        let imp = t("alias a=b\rc\n");
+        assert!(imp.aliases.is_empty());
+        // no trailing newline
+        assert_eq!(t("alias a=b").aliases["a"], "b");
+        assert_eq!(t(""), Import::default());
+    }
+
+    #[test]
+    fn continuations_and_open_constructs() {
+        let imp = t("alias a=b\\\n  c\nalias ok=ls\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"]);
+        assert!(skipped_line(&imp, 1).unwrap().contains("spans lines 1-2"));
+        let imp = t("alias a=b\\");
+        assert!(imp.aliases.is_empty(), "{imp:?}");
+        let imp = t("export A='multi\nline'\nalias ok=ls\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"]);
+        assert!(imp.env.is_empty());
+        for src in [
+            "alias a='open\n",
+            "alias a=\"open\n",
+            "x=$(\n",
+            "a=(\n",
+            "alias a=b\\\n",
+        ] {
+            let imp = t(&format!("{src}alias z=ls\n"));
+            assert!(imp.aliases.is_empty(), "{src:?}: {imp:?}");
+            assert!(!imp.skipped.is_empty(), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_controls_never_reach_the_output_raw() {
+        let imp = translate(b"alias \x1b[2J=x\nfoo \x1b]0;evil\x07\nexport V='\x1b[31m'\n");
+        let text = render(&imp, "\x1b[2J");
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(!text.contains('\x07'));
+        // the value itself is TOML-escaped and reads back
+        assert_eq!(imp.env["V"], "\x1b[31m");
+        rt(&imp);
+    }
+
+    #[test]
+    fn toml_escaping_round_trips() {
+        let imp = t(
+            "export A='a\"b\\\\c'\nexport B='ü ✓ 𝄞'\nexport C='#not a comment'\nexport D='[x]'\nalias 'q'=x\n",
+        );
+        rt(&imp);
+        assert_eq!(imp.env["A"], "a\"b\\\\c");
+    }
+
+    /// Pathological inputs end quickly and never panic (I2).
+    #[test]
+    fn huge_and_nested_inputs_stay_bounded() {
+        let start = std::time::Instant::now();
+        // an open quote at the top of a 1 MiB file: re-lexing stays bounded
+        let mut s = String::from("alias a='\n");
+        while s.len() < INPUT_LIMIT as usize - 8 {
+            s.push_str("x y z\n");
+        }
+        let imp = t(&s);
+        assert!(imp.aliases.is_empty());
+        assert!(imp.stopped_at.is_some());
+        // deep nesting
+        let deep = "export A=".to_string() + &"$(".repeat(200_000) + &")".repeat(200_000);
+        let _ = t(&deep);
+        let deep = "export A=".to_string() + &"\"$(".repeat(100_000);
+        let _ = t(&deep);
+        // one huge line
+        let _ = t(&"a".repeat(INPUT_LIMIT as usize));
+        // many short lines, all translated
+        let many: String = (0..50_000).map(|i| format!("alias a{i}=b\n")).collect();
+        assert_eq!(t(&many).aliases.len(), 50_000);
+        // many blocks
+        let blocks = "if x; then\n".repeat(50_000);
+        let _ = t(&blocks);
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    }
+
+    /// Random input never panics, and nothing imported ever carries shell
+    /// syntax into an alias body (I1) or a value TOML cannot hold.
+    #[test]
+    fn random_input_invariants() {
+        let alphabet: &[u8] = b"aliasexportPATH=$:~/'\"\\`(){}[];|&<>#* \t\n\rsetopt-+!.,0x\xff";
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let words: [&[u8]; 12] = [
+            b"alias ", b"export ", b"PATH=", b"$PATH", b"setopt ", b"a=", b"'", b"\"", b"\n",
+            b"<<E\n", b"E\n", b"if ",
+        ];
+        for _ in 0..30_000 {
+            let len = (next() % 60) as usize;
+            let mut v = Vec::new();
+            for _ in 0..len {
+                if next() % 3 == 0 {
+                    v.extend_from_slice(words[(next() % 12) as usize]);
+                } else {
+                    v.push(alphabet[(next() % alphabet.len() as u64) as usize]);
+                }
+            }
+            let imp = translate(&v);
+            for (name, body) in &imp.aliases {
+                assert!(check_alias_body(body).is_ok(), "{v:?}: {name} = {body:?}");
+                assert!(
+                    body.chars()
+                        .all(|c| safe_unquoted(c) || c == ' ' || c == '~'),
+                    "{v:?}"
+                );
+            }
+            for d in &imp.prepend {
+                assert!(!d.is_empty(), "{v:?}");
+            }
+            let text = render(&imp, "r");
+            verify(&imp, &text).unwrap_or_else(|e| panic!("{v:?}: {e}"));
+        }
+    }
+
+    // ── files ──
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "oxsh-importzsh-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn read_rc_refuses_what_is_not_a_small_regular_file() {
+        let d = tmp("read");
+        let f = d.join("rc");
+        std::fs::write(&f, "alias a=b\n").unwrap();
+        assert_eq!(read_rc(&f).unwrap(), b"alias a=b\n");
+        // a symlink to a regular file is read
+        let l = d.join("link");
+        std::os::unix::fs::symlink(&f, &l).unwrap();
+        assert!(read_rc(&l).is_ok());
+        // a directory, a dangling link, a missing file
+        assert!(read_rc(&d).unwrap_err().contains("directory"));
+        std::os::unix::fs::symlink(d.join("none"), d.join("dangling")).unwrap();
+        assert!(read_rc(&d.join("dangling")).is_err());
+        assert!(read_rc(&d.join("none")).is_err());
+        // a FIFO is refused without blocking
+        let fifo = d.join("fifo");
+        let st = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if st.is_ok_and(|s| s.success()) {
+            assert!(read_rc(&fifo).unwrap_err().contains("FIFO"));
+        }
+        // a device
+        assert!(
+            read_rc(Path::new("/dev/zero"))
+                .unwrap_err()
+                .contains("device")
+        );
+        // larger than the limit: refused, not cut
+        let big = d.join("big");
+        std::fs::write(&big, vec![b'#'; INPUT_LIMIT as usize + 1]).unwrap();
+        assert!(read_rc(&big).unwrap_err().contains("larger"));
+        std::fs::write(&big, vec![b'#'; INPUT_LIMIT as usize]).unwrap();
+        assert!(read_rc(&big).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_target_backs_up_and_refuses_symlinks() {
+        let d = tmp("write");
+        let target = d.join(TARGET_NAME);
+        assert_eq!(write_target(&target, "one\n", "S").unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "one\n");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let b = write_target(&target, "two\n", "S").unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "two\n");
+        // a second backup with the same stamp gets a new name
+        let b2 = write_target(&target, "three\n", "S").unwrap().unwrap();
+        assert_ne!(b, b2);
+        assert_eq!(std::fs::read_to_string(&b2).unwrap(), "two\n");
+        // a symlink target is refused and its destination untouched
+        let victim = d.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = d.join("link.toml");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(
+            write_target(&link, "x", "S")
+                .unwrap_err()
+                .contains("symlink")
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // a directory target is refused
+        let dir_t = d.join("dir.toml");
+        std::fs::create_dir(&dir_t).unwrap();
+        assert!(
+            write_target(&dir_t, "x", "S")
+                .unwrap_err()
+                .contains("directory")
+        );
+        // no temporary file is left behind
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn run(home: &Path, opts: Opts, answer: Option<&str>) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input = answer.map(|a| std::io::Cursor::new(a.as_bytes().to_vec()));
+        let ans = input.as_mut().map(|c| c as &mut dyn std::io::BufRead);
+        let rc = run_with(Some(home), &opts, ans, &mut out, &mut err, "STAMP");
+        (
+            rc,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_command_previews_asks_and_writes() {
+        let home = tmp("cmd");
+        std::fs::write(home.join(".zshrc"), "alias ll='ls -la'\nsource x\n").unwrap();
+        std::fs::write(home.join(".oxshrc"), "# mine\n").unwrap();
+        let target = home.join(TARGET_NAME);
+        let no = |w| Opts {
+            from: None,
+            write: w,
+        };
+        // no terminal, no --write: a preview only
+        let (rc, out, _) = run(&home, no(false), None);
+        assert_eq!(rc, 0);
+        assert!(out.contains("\"ll\" = \"ls -la\""), "{out}");
+        assert!(out.contains("Nothing written"));
+        assert!(!target.exists());
+        // a terminal that says no / nothing / something else
+        for a in ["n\n", "", "yess\n", "\n"] {
+            let (rc, _, _) = run(&home, no(false), Some(a));
+            assert_eq!(rc, 0);
+            assert!(!target.exists(), "{a:?}");
+        }
+        // a terminal that says yes
+        let (rc, out, _) = run(&home, no(false), Some("YES\n"));
+        assert_eq!(rc, 0, "{out}");
+        assert!(target.exists());
+        // --write: the earlier file is backed up first
+        let (rc, out, _) = run(&home, no(true), None);
+        assert_eq!(rc, 0);
+        assert!(out.contains("Backed up"), "{out}");
+        assert!(home.join(format!("{TARGET_NAME}.bak.STAMP")).exists());
+        // ~/.oxshrc is never touched
+        assert_eq!(
+            std::fs::read_to_string(home.join(".oxshrc")).unwrap(),
+            "# mine\n"
+        );
+        // --from, and errors
+        std::fs::write(home.join("other"), "export E=1\n").unwrap();
+        let (rc, out, _) = run(
+            &home,
+            Opts {
+                from: Some(home.join("other").display().to_string()),
+                write: false,
+            },
+            None,
+        );
+        assert_eq!(rc, 0);
+        assert!(out.contains("\"E\" = \"1\""));
+        let (rc, _, err) = run(
+            &home,
+            Opts {
+                from: Some(home.join("missing").display().to_string()),
+                write: true,
+            },
+            None,
+        );
+        assert_eq!(rc, 1);
+        assert!(err.contains("cannot read"));
+        // nothing to import: nothing written even with --write
+        std::fs::write(home.join("empty"), "# nothing\n").unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let (rc, out, _) = run(
+            &home,
+            Opts {
+                from: Some(home.join("empty").display().to_string()),
+                write: true,
+            },
+            None,
+        );
+        assert_eq!(rc, 0);
+        assert!(out.contains("Nothing to import"));
+        assert!(!target.exists());
+        // a symlinked target is refused with exit 1
+        std::os::unix::fs::symlink(home.join(".oxshrc"), &target).unwrap();
+        let (rc, _, err) = run(&home, no(true), None);
+        assert_eq!(rc, 1);
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".oxshrc")).unwrap(),
+            "# mine\n"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn no_home_is_an_error() {
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let rc = run_with(
+            None,
+            &Opts {
+                from: None,
+                write: false,
+            },
+            None,
+            &mut o,
+            &mut e,
+            "S",
+        );
+        assert_eq!(rc, 1);
+    }
 }
