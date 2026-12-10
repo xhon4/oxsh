@@ -1484,7 +1484,7 @@ fn follow(
                 && plain_word(w) != Some("{")
             {
                 // a digit word that is the fd of a redirection ends the names
-                if plain_word(w).is_some_and(|p| at_cmd_fd(p))
+                if plain_word(w).is_some_and(at_cmd_fd)
                     && matches!(toks.get(j + 1), Some(Tok::Op(op)) if is_redirection(op))
                 {
                     break;
@@ -2537,7 +2537,6 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// A TOML basic string.
-
 fn toml_str(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
@@ -3990,8 +3989,8 @@ mod tests {
         assert!(imp.env.is_empty(), "{imp:?}");
     }
 
-    #[test]
     // ── round 2 (PR #50): refuter B1 variant, validator F3, `repeat` ──
+
     #[test]
     fn a_term_after_a_function_header_keeps_the_body_pending() {
         // zsh: `name() [ term ] command`, term = one or more `;` or newlines
@@ -4099,7 +4098,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn environment_variables_that_change_program_loading_are_not_imported() {
         for (src, name) in [
             ("export LD_PRELOAD=/tmp/x.so\n", "LD_PRELOAD"),
@@ -4137,6 +4135,7 @@ mod tests {
         assert!(!text.contains('\u{202e}'), "{text:?}");
     }
 
+    #[test]
     fn stray_block_words_stop_the_translation_like_fi() {
         for (src, at) in [
             ("alias a=b\nthen\nalias c=d\n", 2),
