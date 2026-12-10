@@ -1397,20 +1397,95 @@ enum Block {
     Paren,
 }
 
-/// Follow the block structure of one logical line. `Ok(true)` when the line
-/// ends with a function header (`name()` or `function name`) whose body is on
-/// a later line.
-fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<bool, String> {
+/// What a logical line ends with, when a command on a later line belongs to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Header {
+    /// `name()` or `function name`: the next command is the function body.
+    Function,
+    /// short-form `repeat N`: the next command is the repeated sublist.
+    Repeat,
+}
+
+/// Follow the block structure of one logical line. `pending` is the header a
+/// previous line ended with, if any. `Ok(Some(_))` when the line ends with a
+/// header whose command (function body or repeated sublist) is on a later line.
+///
+/// zsh grammar (Shell Grammar, "Complex commands"):
+/// `function word ... [ () ] [ term ] sublist` and `word ... () [ term ] command`,
+/// where `term` is one or more newline or `;`. So after a header, `;` and
+/// newlines do not end it: the next command is the body, on the same line or a
+/// later one. A command on the same line after the term is the body.
+/// For `function word ...` without `()`, the words are all function names
+/// until a term: `function f alias zz=b` defines `f`, `alias` and `zz=b`, and
+/// the body is the next command (checked with zsh 5.9).
+///
+/// A header followed by something that is not a term (`&`, `&&`, `|`, `||`, a
+/// redirection) is not a form the grammar lists (`&`, `|`, `&&` are parse
+/// errors in zsh; a redirection is stored with the function). Fail closed: it
+/// is treated like a term, so the next command is taken as the body and skipped.
+///
+/// `repeat N sublist` (short form, always accepted by zsh 5.9) is handled the
+/// same way. `repeat N do list done` is the long form and uses the block stack.
+fn follow(
+    toks: &[Tok],
+    stack: &mut Vec<Block>,
+    pending: Option<Header>,
+) -> Result<Option<Header>, String> {
     let mut at_cmd = true;
-    let mut fn_brace = false;
+    // after a function header, before its body
+    let mut fn_pend = false;
+    // after `repeat`: 1 = count expected, 2 = count seen, before the sublist
+    let mut rep = if pending == Some(Header::Repeat) {
+        2u8
+    } else {
+        0
+    };
     // `(` that did not open a subshell (`for ((`, `[[ ( a ) ]]`, `function f()`)
     let mut loose = 0usize;
     let mut i = 0;
     while i < toks.len() {
         let top = stack.last().copied();
         let in_case = top == Some(Block::Case);
+        // `name()` at a command position
+        let paren_header = at_cmd
+            && matches!(toks[i], Tok::Word(_))
+            && matches!(toks.get(i + 1), Some(Tok::Op("(")))
+            && matches!(toks.get(i + 2), Some(Tok::Op(")")));
+        let keyword_header = at_cmd && plain(&toks[i]) == Some("function");
+        if paren_header || keyword_header {
+            // skip the header: `function [-T] name ...`, `name ... ()`, `function name ... ()`
+            let mut j = i;
+            if keyword_header {
+                j += 1;
+                if plain_at(toks, j) == Some("-T") {
+                    j += 1;
+                }
+            }
+            while let Some(Tok::Word(w)) = toks.get(j)
+                && plain_word(w) != Some("{")
+            {
+                // a digit word that is the fd of a redirection ends the names
+                if plain_word(w).is_some_and(|p| at_cmd_fd(p))
+                    && matches!(toks.get(j + 1), Some(Tok::Op(op)) if is_redirection(op))
+                {
+                    break;
+                }
+                j += 1;
+            }
+            if matches!(toks.get(j), Some(Tok::Op("(")))
+                && matches!(toks.get(j + 1), Some(Tok::Op(")")))
+            {
+                j += 2;
+            }
+            fn_pend = true;
+            rep = 0;
+            at_cmd = true;
+            i = j;
+            continue;
+        }
         match &toks[i] {
             Tok::Newline => at_cmd = true,
+            Tok::Op(";") if fn_pend || rep > 0 => {} // a term
             Tok::Op("(") => {
                 if at_cmd && !in_case {
                     stack.push(Block::Paren);
@@ -1418,6 +1493,8 @@ fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<bool, String> {
                     loose += 1;
                 }
                 at_cmd = true;
+                fn_pend = false;
+                rep = 0;
             }
             Tok::Op(")") => {
                 if loose > 0 && top != Some(Block::Paren) {
@@ -1438,10 +1515,18 @@ fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<bool, String> {
             Tok::Op(op) if is_redirection(op) => {
                 i += 1; // the file name
             }
-            Tok::Op(_) => at_cmd = true,
-            Tok::Array { .. } => at_cmd = false,
+            Tok::Op(_) => {
+                // `&`, `&&`, `|`, `||`: fail closed, a pending header stays pending
+                at_cmd = true;
+            }
+            Tok::Array { .. } => {
+                at_cmd = false;
+                fn_pend = false;
+                rep = 0;
+            }
             w @ Tok::Word(_) => {
                 let p = plain(w).unwrap_or("\u{0}");
+                let was_at_cmd = at_cmd;
                 let pop = |stack: &mut Vec<Block>, want: Block, kw: &str| {
                     if stack.last() == Some(&want) {
                         stack.pop();
@@ -1450,12 +1535,16 @@ fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<bool, String> {
                         Err(format!("`{kw}` without a matching opening"))
                     }
                 };
-                if p == "}" && stack.last() == Some(&Block::Brace) {
+                if p == "do" && rep > 0 {
+                    // long form `repeat N do list done` (the `do` may follow the count)
+                    stack.push(Block::Loop);
+                    rep = 0;
+                    at_cmd = true;
+                } else if p == "}" && stack.last() == Some(&Block::Brace) {
                     stack.pop();
                     at_cmd = false;
-                } else if p == "{" && (at_cmd || fn_brace) {
+                } else if p == "{" && (at_cmd || fn_pend) {
                     stack.push(Block::Brace);
-                    fn_brace = false;
                     at_cmd = true;
                 } else if at_cmd {
                     match p {
@@ -1463,7 +1552,9 @@ fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<bool, String> {
                         "fi" => pop(stack, Block::If, "fi")?,
                         "case" => stack.push(Block::Case),
                         "esac" => pop(stack, Block::Case, "esac")?,
-                        "for" | "while" | "until" | "select" | "repeat" => stack.push(Block::Loop),
+                        "for" | "while" | "until" | "select" => stack.push(Block::Loop),
+                        // short form `repeat N sublist`; `do` makes it the long form
+                        "repeat" => rep = 1,
                         "foreach" => stack.push(Block::Foreach),
                         "done" => pop(stack, Block::Loop, "done")?,
                         "end" if top == Some(Block::Foreach) => {
@@ -1481,36 +1572,61 @@ fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<bool, String> {
                             return Err("`end` without a matching `foreach`".into());
                         }
                         "}" => return Err("`}` without a matching opening".into()),
-                        "function" => fn_brace = true,
                         _ => {}
                     }
                     at_cmd = matches!(
                         p,
                         "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "time"
                     );
-                    // `name() ...`: a function definition; its `{` opens a block
-                    if matches!(toks.get(i + 1), Some(Tok::Op("(")))
-                        && matches!(toks.get(i + 2), Some(Tok::Op(")")))
-                    {
-                        fn_brace = true;
-                        i += 2;
-                        at_cmd = true;
-                        // a body on the same line (`f() cmd`): nothing is pending
-                        if let Some(next) = toks.get(i + 1)
-                            && !matches!(next, Tok::Newline)
-                            && plain(next) != Some("{")
-                        {
-                            fn_brace = false;
-                        }
-                    }
                 } else {
                     at_cmd = false;
+                }
+                if p == "repeat" && was_at_cmd {
+                    // handled above
+                } else if rep == 1 {
+                    rep = 2; // the count
+                } else if rep == 2 {
+                    rep = 0; // the sublist on the same line
+                }
+                // a command after the header is its body, unless the word is only
+                // the fd of a redirection (`f() 2>/dev/null`)
+                let fd = at_cmd_fd(p)
+                    && matches!(toks.get(i + 1), Some(Tok::Op(op)) if is_redirection(op));
+                if !fd {
+                    fn_pend = false;
                 }
             }
         }
         i += 1;
     }
-    Ok(fn_brace)
+    Ok(if fn_pend {
+        Some(Header::Function)
+    } else if rep == 2 {
+        Some(Header::Repeat)
+    } else {
+        None
+    })
+}
+
+fn plain_word(w: &Word) -> Option<&str> {
+    match w.as_slice() {
+        [
+            Part::Lit {
+                text,
+                quoted: false,
+            },
+        ] => Some(text),
+        _ => None,
+    }
+}
+
+fn plain_at(toks: &[Tok], i: usize) -> Option<&str> {
+    toks.get(i).and_then(plain)
+}
+
+/// A word of digits only (a possible file-descriptor prefix).
+fn at_cmd_fd(p: &str) -> bool {
+    !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Here-documents started on a line: `(delimiter, strip leading tabs)`.
@@ -1572,8 +1688,9 @@ pub fn translate(input: &[u8]) -> Import {
     let mut st = State::default();
     let mut stack: Vec<Block> = Vec::new();
     let mut opened_at: Option<usize> = None;
-    // a function header (`f()` / `function f`) whose body starts on a later line
-    let mut fn_pending: Option<usize> = None;
+    // a header (`f()` / `function f`, or short-form `repeat N`) whose command
+    // starts on a later line
+    let mut fn_pending: Option<(usize, Header)> = None;
     let mut pending_heredocs: std::collections::VecDeque<(String, bool, usize)> =
         Default::default();
     let mut buf = String::new();
@@ -1665,7 +1782,12 @@ pub fn translate(input: &[u8]) -> Import {
         let first_line_text = logical.lines().next().unwrap_or("").to_string();
 
         let was_empty = stack.is_empty();
-        let header = match follow(&toks, &mut stack) {
+        let carried = if was_empty {
+            fn_pending.map(|(_, h)| h)
+        } else {
+            None
+        };
+        let header = match follow(&toks, &mut stack, carried) {
             Ok(h) => h,
             Err(why) => {
                 st.stopped_at = Some(n);
@@ -1701,10 +1823,21 @@ pub fn translate(input: &[u8]) -> Import {
         if toks.is_empty() {
             continue; // blank or comment
         }
+        // a line of only `;` is a term, not a command: it does not use up a
+        // pending function body or repeated sublist
+        if toks
+            .iter()
+            .all(|t| matches!(t, Tok::Op(";") | Tok::Newline))
+        {
+            st.skip(buf_start, &first_line_text, "an empty command (`;`)", &[]);
+            continue;
+        }
         // The command after a function header is its body, whatever it is.
         let body_of = if was_empty { fn_pending.take() } else { None };
-        if header && was_empty {
-            fn_pending = Some(buf_start);
+        if let Some(h) = header
+            && was_empty
+        {
+            fn_pending = Some((buf_start, h));
         }
         if !was_empty {
             let from = opened_at.unwrap_or(buf_start);
@@ -1719,16 +1852,15 @@ pub fn translate(input: &[u8]) -> Import {
             }
             continue;
         }
-        if let Some(from) = body_of {
+        if let Some((from, h)) = body_of {
             if !stack.is_empty() {
                 opened_at = Some(from);
             }
-            st.skip(
-                buf_start,
-                &first_line_text,
-                format!("the body of the function defined on line {from}"),
-                &all_targets,
-            );
+            let what = match h {
+                Header::Function => format!("the body of the function defined on line {from}"),
+                Header::Repeat => format!("the sublist of the `repeat` on line {from}"),
+            };
+            st.skip(buf_start, &first_line_text, what, &all_targets);
             continue;
         }
         if !stack.is_empty() {
@@ -1789,13 +1921,12 @@ pub fn translate(input: &[u8]) -> Import {
                 &[],
             );
         }
-        if let Some(from) = fn_pending {
-            st.skip(
-                from,
-                "",
-                "a function is defined here but its body never comes",
-                &[],
-            );
+        if let Some((from, h)) = fn_pending {
+            let what = match h {
+                Header::Function => "a function is defined here but its body never comes",
+                Header::Repeat => "a `repeat` is here but its sublist never comes",
+            };
+            st.skip(from, "", what, &[]);
         }
         if !stack.is_empty() {
             let from = opened_at.unwrap_or(0);
@@ -3794,6 +3925,113 @@ mod tests {
     }
 
     #[test]
+    // ── round 2 (PR #50): refuter B1 variant, validator F3, `repeat` ──
+    #[test]
+    fn a_term_after_a_function_header_keeps_the_body_pending() {
+        // zsh: `name() [ term ] command`, term = one or more `;` or newlines
+        for src in [
+            "f();\nalias zz=b\nalias ok=ls\n",
+            "f() ;\nalias zz=b\nalias ok=ls\n",
+            "f() ;\nexport ZZ=1\nalias ok=ls\n",
+            "f();\nPATH=/zz:$PATH\nalias ok=ls\n",
+            "f();\n\n# c\nalias zz=b\nalias ok=ls\n",
+            "f()\n;\nalias zz=b\nalias ok=ls\n",
+            "f();\n;\nalias zz=b\nalias ok=ls\n",
+            "function f;\nalias zz=b\nalias ok=ls\n",
+            "function f ;\nalias zz=b\nalias ok=ls\n",
+            "function f();\nalias zz=b\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert_eq!(
+                imp.aliases.keys().collect::<Vec<_>>(),
+                ["ok"],
+                "{src:?}: {imp:?}"
+            );
+            assert!(
+                imp.env.is_empty() && imp.prepend.is_empty(),
+                "{src:?}: {imp:?}"
+            );
+        }
+        let imp = t("f();\nalias zz=b\n");
+        assert!(
+            skipped_line(&imp, 2)
+                .unwrap()
+                .contains("body of the function defined on line 1"),
+            "{imp:?}"
+        );
+    }
+
+    #[test]
+    fn a_command_on_the_same_line_after_the_header_is_the_body() {
+        // validator F3: the same-line command is the body, the next line is not
+        for src in [
+            "function f; alias zz=b\nalias ok=ls\n",
+            "function f ; alias zz=b\nalias ok=ls\n",
+            "function f() alias zz=b\nalias ok=ls\n",
+            "function f(); alias zz=b\nalias ok=ls\n",
+            "f() alias zz=b\nalias ok=ls\n",
+            "f(); alias zz=b\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert_eq!(
+                imp.aliases.keys().collect::<Vec<_>>(),
+                ["ok"],
+                "{src:?}: {imp:?}"
+            );
+        }
+        // `function f alias zz=b` (no term, no `()`): in zsh the words are all
+        // function names, so the next line is the body (checked with zsh 5.9).
+        // Over-skipping is fail closed.
+        let imp = t("function f alias zz=b\nalias ok=ls\n");
+        assert!(imp.aliases.is_empty(), "{imp:?}");
+    }
+
+    #[test]
+    fn a_header_followed_by_an_operator_fails_closed() {
+        for src in [
+            "f() &\nalias zz=b\nalias ok=ls\n",
+            "f() &&\nalias zz=b\nalias ok=ls\n",
+            "f() |\nalias zz=b\nalias ok=ls\n",
+            "f() > /dev/null\nalias zz=b\nalias ok=ls\n",
+            "f() 2>/dev/null\nalias zz=b\nalias ok=ls\n",
+            "function f > /dev/null\nalias zz=b\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("zz"), "{src:?}: {imp:?}");
+        }
+    }
+
+    #[test]
+    fn short_form_repeat_takes_the_next_command_as_its_sublist() {
+        for src in [
+            "repeat 3\nalias zz=b\nalias ok=ls\n",
+            "repeat 3;\nalias zz=b\nalias ok=ls\n",
+            "repeat 3\n;\nalias zz=b\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert_eq!(
+                imp.aliases.keys().collect::<Vec<_>>(),
+                ["ok"],
+                "{src:?}: {imp:?}"
+            );
+        }
+        // same line, and the long form `do ... done`, do not lose the rest
+        for src in [
+            "repeat 3 alias zz=b\nalias ok=ls\n",
+            "repeat 3 { alias zz=b }\nalias ok=ls\n",
+            "repeat 3 do alias zz=b; done\nalias ok=ls\n",
+            "repeat 3\ndo alias zz=b; done\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert_eq!(
+                imp.aliases.keys().collect::<Vec<_>>(),
+                ["ok"],
+                "{src:?}: {imp:?}"
+            );
+            assert!(imp.stopped_at.is_none(), "{src:?}: {imp:?}");
+        }
+    }
+
     fn stray_block_words_stop_the_translation_like_fi() {
         for (src, at) in [
             ("alias a=b\nthen\nalias c=d\n", 2),
