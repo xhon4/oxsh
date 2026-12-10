@@ -804,7 +804,7 @@ fn exit_code_of(st: &std::process::ExitStatus) -> i32 {
 }
 
 /// While `chsh` runs, SIGINT and SIGQUIT must not kill oxsh.
-mod interrupt_guard {
+pub(crate) mod interrupt_guard {
     unsafe extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
     }
