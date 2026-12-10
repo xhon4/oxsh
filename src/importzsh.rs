@@ -1419,8 +1419,11 @@ enum Block {
 /// What a logical line ends with, when a command on a later line belongs to it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Header {
-    /// `name()` or `function name`: the next command is the function body.
+    /// `name()`: the next command is the function body (one command).
     Function,
+    /// `function name`: the next sublist is the function body; a sublist goes
+    /// on after `&&` or `||` at the end of a line.
+    FunctionList,
     /// short-form `repeat N`: the next command is the repeated sublist.
     Repeat,
 }
@@ -1449,10 +1452,19 @@ fn follow(
     toks: &[Tok],
     stack: &mut Vec<Block>,
     pending: Option<Header>,
+    trail: &mut Trail,
 ) -> Result<Option<Header>, String> {
     let mut at_cmd = true;
     // after a function header, before its body
     let mut fn_pend = false;
+    // the header was the `function` keyword form (its body is a sublist)
+    let mut kw_body = pending == Some(Header::FunctionList);
+    // a body or sublist from an earlier line starts with this line's command
+    let mut pend_in = pending.filter(|_| {
+        !toks
+            .iter()
+            .all(|t| matches!(t, Tok::Op(";") | Tok::Newline))
+    });
     // after `repeat`: 1 = count expected, 2 = count seen, before the sublist
     let mut rep = if pending == Some(Header::Repeat) {
         2u8
@@ -1479,7 +1491,13 @@ fn follow(
             None
         };
         if let Some(end) = header_to {
+            let kw = plain(&toks[i]) == Some("function");
+            if let Some(p) = pend_in.take() {
+                trail.pending_body(matches!(p, Header::FunctionList | Header::Repeat));
+            }
+            trail.header(kw);
             fn_pend = true;
+            kw_body = kw;
             rep = 0;
             at_cmd = true;
             // `header_end` returns past at least the first token, so the loop
@@ -1492,6 +1510,12 @@ fn follow(
             Tok::Newline => at_cmd = true,
             Tok::Op(";") if fn_pend || rep > 0 => {} // a term
             Tok::Op("(") => {
+                if at_cmd
+                    && !(fn_pend || rep > 0)
+                    && let Some(p) = pend_in.take()
+                {
+                    trail.pending_body(matches!(p, Header::FunctionList | Header::Repeat));
+                }
                 if at_cmd && !in_case {
                     stack.push(Block::Paren);
                 } else if !in_case {
@@ -1532,6 +1556,12 @@ fn follow(
             w @ Tok::Word(_) => {
                 let p = plain(w).unwrap_or("\u{0}");
                 let was_at_cmd = at_cmd;
+                if was_at_cmd
+                    && !(fn_pend || rep > 0)
+                    && let Some(p) = pend_in.take()
+                {
+                    trail.pending_body(matches!(p, Header::FunctionList | Header::Repeat));
+                }
                 let pop = |stack: &mut Vec<Block>, want: Block, kw: &str| {
                     if stack.last() == Some(&want) {
                         stack.pop();
@@ -1587,7 +1617,7 @@ fn follow(
                     at_cmd = false;
                 }
                 if p == "repeat" && was_at_cmd {
-                    // handled above
+                    trail.header(true);
                 } else if rep == 1 {
                     rep = 2; // the count
                 } else if rep == 2 {
@@ -1605,7 +1635,11 @@ fn follow(
         i += 1;
     }
     Ok(if fn_pend {
-        Some(Header::Function)
+        Some(if kw_body {
+            Header::FunctionList
+        } else {
+            Header::Function
+        })
     } else if rep == 2 {
         Some(Header::Repeat)
     } else {
@@ -1713,6 +1747,68 @@ fn at_cmd_fd(p: &str) -> bool {
     !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())
 }
 
+/// The command contexts that a trailing `&&` or `||` belongs to, innermost
+/// last. `Cmd` is the body of a `name()` definition: one command, so an
+/// operator after it is outside it. `List` is the body of a `function name`
+/// definition or the sublist of a short `repeat N`: a sublist, so an operator
+/// after it continues it. Empty means the top level.
+#[derive(Debug, Default)]
+struct Trail {
+    ctx: Vec<Ctx>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ctx {
+    Cmd,
+    List,
+}
+
+impl Trail {
+    /// A function header or short `repeat`: the next command is its body.
+    fn header(&mut self, list: bool) {
+        self.ctx.push(if list { Ctx::List } else { Ctx::Cmd });
+    }
+
+    /// A header whose body is not on this line was pending, and the body is
+    /// the command that starts now.
+    fn pending_body(&mut self, list: bool) {
+        self.header(list);
+    }
+
+    /// The logical line is complete. `ends_andor`: its last token (trailing
+    /// `;` and newlines ignored) is `&&` or `||`. Returns true when the next
+    /// command continues this line and has to be skipped.
+    ///
+    /// A trailing operator continues the innermost context that is still open.
+    /// A `name()` body (`Cmd`) is one command and is finished at the end of the
+    /// line, so the operator after it belongs to the enclosing context. When
+    /// that is the top level, the function definition has succeeded, so the
+    /// next command runs: it is not skipped. A continuation of a top-level
+    /// `&&` list is skipped (fail closed: its condition is unknown).
+    fn line_end(&mut self, ends_andor: bool) -> bool {
+        if ends_andor {
+            let after_cmd_body = self.ctx.last() == Some(&Ctx::Cmd);
+            if after_cmd_body {
+                self.ctx.pop();
+            }
+            if self.ctx.iter().any(|c| *c == Ctx::List) {
+                return true;
+            }
+            return !(after_cmd_body && self.ctx.is_empty());
+        }
+        self.ctx.pop();
+        false
+    }
+}
+
+/// The last token of a logical line, ignoring `;` and newlines: is it `&&` or `||`?
+fn ends_with_andor(toks: &[Tok]) -> bool {
+    toks.iter()
+        .rev()
+        .find(|t| !matches!(t, Tok::Op(";") | Tok::Newline))
+        .is_some_and(|t| matches!(t, Tok::Op("&&" | "||")))
+}
+
 /// Here-documents started on a line: `(delimiter, strip leading tabs)`.
 fn heredocs(toks: &[Tok]) -> Result<Vec<(String, bool)>, String> {
     let mut v = Vec::new();
@@ -1775,6 +1871,9 @@ pub fn translate(input: &[u8]) -> Import {
     // a header (`f()` / `function f`, or short-form `repeat N`) whose command
     // starts on a later line
     let mut fn_pending: Option<(usize, Header)> = None;
+    // where a trailing `&&` / `||` of the previous logical line leads
+    let mut trail = Trail::default();
+    let mut cont_from: Option<usize> = None;
     let mut pending_heredocs: std::collections::VecDeque<(String, bool, usize)> =
         Default::default();
     let mut buf = String::new();
@@ -1871,7 +1970,7 @@ pub fn translate(input: &[u8]) -> Import {
         } else {
             None
         };
-        let header = match follow(&toks, &mut stack, carried) {
+        let header = match follow(&toks, &mut stack, carried, &mut trail) {
             Ok(h) => h,
             Err(why) => {
                 st.stopped_at = Some(n);
@@ -1916,6 +2015,11 @@ pub fn translate(input: &[u8]) -> Import {
             st.skip(buf_start, &first_line_text, "an empty command (`;`)", &[]);
             continue;
         }
+        // a previous logical line ended with `&&` or `||`: this command
+        // continues it (blank, comment and `;` lines do not count)
+        let cont_here = cont_from;
+        let continues = trail.line_end(ends_with_andor(&toks));
+        cont_from = continues.then_some(buf_start);
         // The command after a function header is its body, whatever it is.
         let body_of = if was_empty { fn_pending.take() } else { None };
         // (a header inside an open block: that block's lines are skipped as a
@@ -1944,7 +2048,9 @@ pub fn translate(input: &[u8]) -> Import {
                 opened_at = Some(from);
             }
             let what = match h {
-                Header::Function => format!("the body of the function defined on line {from}"),
+                Header::Function | Header::FunctionList => {
+                    format!("the body of the function defined on line {from}")
+                }
                 Header::Repeat => format!("the sublist of the `repeat` on line {from}"),
             };
             st.skip(buf_start, &first_line_text, what, &all_targets);
@@ -1956,6 +2062,15 @@ pub fn translate(input: &[u8]) -> Import {
                 buf_start,
                 &first_line_text,
                 "starts a function, condition or loop",
+                &all_targets,
+            );
+            continue;
+        }
+        if let Some(from) = cont_here {
+            st.skip(
+                buf_start,
+                &first_line_text,
+                format!("continues the `&&`/`||` list on line {from}"),
                 &all_targets,
             );
             continue;
@@ -2010,7 +2125,9 @@ pub fn translate(input: &[u8]) -> Import {
         }
         if let Some((from, h)) = fn_pending {
             let what = match h {
-                Header::Function => "a function is defined here but its body never comes",
+                Header::Function | Header::FunctionList => {
+                    "a function is defined here but its body never comes"
+                }
                 Header::Repeat => "a `repeat` is here but its sublist never comes",
             };
             st.skip(from, "", what, &[]);
