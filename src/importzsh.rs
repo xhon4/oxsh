@@ -1791,7 +1791,7 @@ impl Trail {
             if after_cmd_body {
                 self.ctx.pop();
             }
-            if self.ctx.iter().any(|c| *c == Ctx::List) {
+            if self.ctx.contains(&Ctx::List) {
                 return true;
             }
             return !(after_cmd_body && self.ctx.is_empty());
