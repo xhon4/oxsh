@@ -27,6 +27,9 @@ enum Part {
     Lit { text: String, quoted: bool },
     /// `$NAME` or `${NAME}` (only a plain name).
     Var(String),
+    /// A `${NAME:=x}` / `${NAME=x}` or an arithmetic expansion that assigns:
+    /// evaluated by zsh, and these names may be changed by it.
+    Assigns(Vec<String>),
     /// Anything evaluated by zsh: `$(..)`, backquotes, `${..}` with more than a
     /// name, `$'..'`, special parameters. The text says what.
     Dynamic(&'static str),
@@ -315,11 +318,27 @@ impl Lexer<'_> {
                 }
             }
             Some('(') => {
+                let start = self.i + 1;
                 self.balanced('(', ')')?;
+                let inner: String = self.c[start..self.i - 1].iter().collect();
+                // `$((...))` is arithmetic in this shell, not a subshell
+                if inner.starts_with('(') && inner.ends_with(')') {
+                    let names = arith_assigned(&inner);
+                    if !names.is_empty() {
+                        return Ok(Part::Assigns(names));
+                    }
+                    return Ok(Part::Dynamic("arithmetic $((...))"));
+                }
                 Ok(Part::Dynamic("a command substitution $(...)"))
             }
             Some('[') => {
+                let start = self.i + 1;
                 self.balanced('[', ']')?;
+                let inner: String = self.c[start..self.i - 1].iter().collect();
+                let names = arith_assigned(&inner);
+                if !names.is_empty() {
+                    return Ok(Part::Assigns(names));
+                }
                 Ok(Part::Dynamic("arithmetic $[...]"))
             }
             Some('{') => {
@@ -329,6 +348,10 @@ impl Lexer<'_> {
                 if is_name(&inner) {
                     Ok(Part::Var(inner))
                 } else {
+                    let names = param_assigned(&inner);
+                    if !names.is_empty() {
+                        return Ok(Part::Assigns(names));
+                    }
                     Ok(Part::Dynamic("a parameter expansion ${...}"))
                 }
             }
@@ -454,6 +477,62 @@ impl Lexer<'_> {
     }
 }
 
+/// Every identifier in `s`.
+fn idents(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            cur.push(c);
+        } else {
+            if cur.chars().next().is_some_and(|f| !f.is_ascii_digit()) {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.clear();
+        }
+    }
+    out
+}
+
+/// `${NAME:=x}`, `${NAME=x}`, `${NAME::=x}` (also nested): the names assigned.
+fn param_assigned(inner: &str) -> Vec<String> {
+    let c: Vec<char> = inner.chars().collect();
+    let mut out = Vec::new();
+    for (k, ch) in c.iter().enumerate() {
+        if *ch == '=' {
+            let mut j = k;
+            while j > 0 && c[j - 1] == ':' {
+                j -= 1;
+            }
+            let end = j;
+            while j > 0 && (c[j - 1].is_ascii_alphanumeric() || c[j - 1] == '_') {
+                j -= 1;
+            }
+            let id: String = c[j..end].iter().collect();
+            if is_name(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Arithmetic that assigns (`=`, `+=`, `++`, ...): every name in it (more than
+/// the assigned one: fail closed). Nothing if it only reads.
+fn arith_assigned(inner: &str) -> Vec<String> {
+    let c: Vec<char> = inner.chars().collect();
+    let assigns = c.iter().enumerate().any(|(k, ch)| {
+        let prev = k.checked_sub(1).map(|p| c[p]);
+        let next = c.get(k + 1).copied();
+        match ch {
+            '=' => !matches!(prev, Some('=' | '!' | '<' | '>')) && next != Some('='),
+            '+' | '-' => next == Some(*ch) || prev == Some(*ch),
+            _ => false,
+        }
+    });
+    if assigns { idents(inner) } else { Vec::new() }
+}
+
 fn is_name(s: &str) -> bool {
     let mut it = s.chars();
     it.next()
@@ -533,6 +612,9 @@ fn literal(w: &Word, what: &str) -> Result<String, String> {
             }
             Part::Var(v) => return Err(format!("{what} uses the variable ${v}")),
             Part::Dynamic(d) => return Err(format!("{what} uses {d}")),
+            Part::Assigns(_) => {
+                return Err(format!("{what} uses an expansion that assigns a variable"));
+            }
         }
     }
     Ok(out)
@@ -615,14 +697,31 @@ pub struct Import {
     pub stopped_at: Option<usize>,
 }
 
-/// What a command sets (to drop an earlier translated value that a later,
-/// untranslated line may change).
+/// What a command that could not be translated may change. A translated
+/// value for any of these is dropped (fail closed: when in doubt, drop).
 #[derive(Debug, Clone, PartialEq)]
 enum Target {
     Alias(String),
+    /// A pattern given to `unalias -m`, `unhash`, ...: every alias it may match.
+    AliasGlob(String),
+    AllAliases,
     Env(String),
+    EnvGlob(String),
+    /// Every exported variable and every PATH entry.
+    AllEnv,
     Path,
+    /// One of `shell.auto_cd`, `shell.glob`, `history.ignore_dups`,
+    /// `prompt.vi_mode`.
+    Opt(&'static str),
+    AllOpts,
 }
+
+const OPT_KEYS: [&str; 4] = [
+    "shell.auto_cd",
+    "shell.glob",
+    "history.ignore_dups",
+    "prompt.vi_mode",
+];
 
 #[derive(Default)]
 struct State {
@@ -694,31 +793,107 @@ impl State {
         }
     }
 
-    /// A later line that could not be translated changes `t`: an earlier
-    /// translated value for it is not what zsh ends up with.
+    /// A later line that could not be translated may change `t`: an earlier
+    /// translated value for it is not what zsh ends up with. The reason names
+    /// what was dropped.
     fn invalidate(&mut self, t: &Target, by: usize) {
-        let why = |what: &str| {
-            format!("{what}: dropped, line {by} changes it and could not be translated")
+        let why = |what: &str, bulk: bool| {
+            let more = if bulk {
+                " (a pattern or option that covers it)"
+            } else {
+                ""
+            };
+            format!("{what}: dropped, line {by} changes it{more} and could not be translated")
         };
+        let mut log: Vec<(usize, String, String)> = Vec::new();
         match t {
-            Target::Alias(n) => {
-                if let Some((_, l)) = self.aliases.remove(n) {
-                    self.skipped
-                        .push((l, format!("alias {}", esc(n)), why("alias")));
+            Target::Alias(_) | Target::AliasGlob(_) | Target::AllAliases => {
+                let bulk = !matches!(t, Target::Alias(_));
+                let hit: Vec<String> = self
+                    .aliases
+                    .keys()
+                    .filter(|k| match t {
+                        Target::Alias(n) => *k == n,
+                        Target::AliasGlob(p) => glob_match(p, k),
+                        _ => true,
+                    })
+                    .cloned()
+                    .collect();
+                for k in hit {
+                    if let Some((_, l)) = self.aliases.remove(&k) {
+                        log.push((
+                            l,
+                            format!("alias {}", esc(&k)),
+                            why(&format!("alias {}", esc(&k)), bulk),
+                        ));
+                    }
                 }
             }
-            Target::Env(n) => {
-                if let Some((_, l)) = self.env.remove(n) {
-                    self.skipped
-                        .push((l, format!("export {}", esc(n)), why("variable")));
+            Target::Env(_) | Target::EnvGlob(_) | Target::AllEnv => {
+                let bulk = !matches!(t, Target::Env(_));
+                let hit: Vec<String> = self
+                    .env
+                    .keys()
+                    .filter(|k| match t {
+                        Target::Env(n) => *k == n,
+                        Target::EnvGlob(p) => glob_match(p, k),
+                        _ => true,
+                    })
+                    .cloned()
+                    .collect();
+                for k in hit {
+                    if let Some((_, l)) = self.env.remove(&k) {
+                        log.push((
+                            l,
+                            format!("export {}", esc(&k)),
+                            why(&format!("variable {}", esc(&k)), bulk),
+                        ));
+                    }
+                }
+                let path_hit = match t {
+                    Target::EnvGlob(p) => glob_match(p, "PATH") || glob_match(p, "path"),
+                    Target::AllEnv => true,
+                    _ => false,
+                };
+                if path_hit {
+                    self.drop_path(by, true, &mut log);
                 }
             }
-            Target::Path => {
-                for (d, l) in std::mem::take(&mut self.prepend).into_iter().flatten() {
-                    self.skipped
-                        .push((l, format!("PATH entry {}", esc(&d)), why("PATH entry")));
+            Target::Path => self.drop_path(by, false, &mut log),
+            Target::Opt(_) | Target::AllOpts => {
+                let bulk = matches!(t, Target::AllOpts);
+                for key in OPT_KEYS {
+                    let hit = match t {
+                        Target::Opt(k) => *k == key,
+                        _ => true,
+                    };
+                    if hit && let Some((_, l)) = self.opts.remove(key) {
+                        log.push((
+                            l,
+                            format!("option {key}"),
+                            why(&format!("option {key}"), bulk),
+                        ));
+                    }
                 }
             }
+        }
+        self.skipped.extend(log);
+    }
+
+    fn drop_path(&mut self, by: usize, bulk: bool, log: &mut Vec<(usize, String, String)>) {
+        let more = if bulk {
+            " (a pattern or option that covers it)"
+        } else {
+            ""
+        };
+        for (d, l) in std::mem::take(&mut self.prepend).into_iter().flatten() {
+            log.push((
+                l,
+                format!("PATH entry {}", esc(&d)),
+                format!(
+                    "PATH entry: dropped, line {by} changes it{more} and could not be translated"
+                ),
+            ));
         }
     }
 
@@ -779,73 +954,379 @@ fn plain(w: &Tok) -> Option<&str> {
     }
 }
 
-/// Names a command may set, for invalidation (never used to add anything).
+/// A small matcher for `unalias -m` / `unset -m` patterns: `*` and `?`. A
+/// pattern with any other glob feature matches everything (fail closed).
+fn glob_match(pat: &str, name: &str) -> bool {
+    if pat.chars().any(|c| "[{(|^#~<\\".contains(c)) {
+        return true;
+    }
+    let (p, n): (Vec<char>, Vec<char>) = (pat.chars().collect(), name.chars().collect());
+    let (mut pi, mut ni, mut star, mut mark) = (0, 0, None, 0);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) && p[pi] != '*' {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+/// The target for a variable name (zsh ties the lowercase array to the
+/// uppercase variable: `path`/`PATH`, `manpath`/`MANPATH`, ...).
+fn env_target(name: &str) -> Target {
+    match name {
+        "PATH" | "path" => Target::Path,
+        "manpath" | "cdpath" | "fpath" | "mailpath" | "module_path" => {
+            Target::Env(name.to_ascii_uppercase())
+        }
+        n => Target::Env(n.to_string()),
+    }
+}
+
+/// The text of a word if it has no expansion in it (quotes do not matter).
+fn lit_text(w: &Word) -> Option<String> {
+    let mut s = String::new();
+    for p in w {
+        match p {
+            Part::Lit { text, .. } => s.push_str(text),
+            _ => return None,
+        }
+    }
+    Some(s)
+}
+
+enum WName {
+    /// The word starts with this identifier (a name, `A=1`, `A[1]=2`, `A+=x`).
+    Ident(String),
+    /// A literal that does not start with an identifier (`-r`, `?prompt`, `1`).
+    Plain,
+    /// Starts with an expansion: it can name anything.
+    Unknown,
+}
+
+fn word_name(w: &Word) -> WName {
+    match w.first() {
+        None => WName::Plain,
+        Some(Part::Lit { text, .. }) => {
+            let id: String = text
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if id.chars().next().is_some_and(|c| !c.is_ascii_digit()) {
+                WName::Ident(id)
+            } else {
+                WName::Plain
+            }
+        }
+        Some(_) => WName::Unknown,
+    }
+}
+
+/// `NAME=`, `NAME+=`, `NAME[...]=` (also with a quoted name): the name.
+fn assign_name(w: &Word) -> Option<String> {
+    let mut head = String::new();
+    for p in w {
+        match p {
+            Part::Lit { text, .. } => head.push_str(text),
+            _ => break,
+        }
+    }
+    let eq = head.find('=')?;
+    let mut name = &head[..eq];
+    name = name.strip_suffix('+').unwrap_or(name);
+    if let Some(b) = name.find('[') {
+        name = &name[..b];
+    }
+    is_name(name).then(|| name.to_string())
+}
+
+/// A word like `-r` / `+o` (literal, starts with a sign).
+fn flag_text(w: &Tok) -> Option<String> {
+    let Tok::Word(w) = w else { return None };
+    let t = lit_text(w)?;
+    (t.len() > 1 && (t.starts_with('-') || t.starts_with('+'))).then_some(t)
+}
+
+/// The variables a word assigns through an expansion (`${A:=x}`, `$((A=1))`).
+fn assigns_in(t: &Tok, out: &mut Vec<Target>) {
+    let words: Vec<&Word> = match t {
+        Tok::Word(w) => vec![w],
+        Tok::Array { elems, .. } => elems.iter().collect(),
+        _ => return,
+    };
+    for w in words {
+        for p in w {
+            if let Part::Assigns(names) = p {
+                out.extend(names.iter().map(|n| env_target(n)));
+            }
+        }
+    }
+}
+
+const DECL: [&str; 7] = [
+    "export", "typeset", "declare", "local", "readonly", "integer", "float",
+];
+/// Commands that assign to the variables named by their arguments.
+const SETTERS: [&str; 7] = [
+    "read",
+    "vared",
+    "getopts",
+    "printf",
+    "mapfile",
+    "readarray",
+    "zparseopts",
+];
+
+/// The option an `setopt`/`unsetopt` argument may change.
+fn opt_target(raw: &str) -> Option<Target> {
+    let norm: String = raw.to_ascii_lowercase().replace('_', "");
+    let norm = norm.strip_prefix("no").unwrap_or(&norm);
+    match norm {
+        "autocd" => Some(Target::Opt("shell.auto_cd")),
+        "glob" => Some(Target::Opt("shell.glob")),
+        "histignoredups" => Some(Target::Opt("history.ignore_dups")),
+        // `setopt vi` / `setopt emacs` switch the keymap
+        "vi" | "emacs" => Some(Target::Opt("prompt.vi_mode")),
+        _ => None,
+    }
+}
+
+/// What one command (no separators) may set, for invalidation. Never used to
+/// add anything. Over-approximates on purpose.
 fn targets_of(cmd: &[Tok]) -> Vec<Target> {
     let mut t = Vec::new();
+    for tok in cmd {
+        assigns_in(tok, &mut t);
+    }
     let mut words = cmd;
+    let mut loop_var = false;
     while let Some(first) = words.first()
         && plain(first).is_some_and(|w| RESERVED.contains(&w))
     {
+        loop_var |= matches!(plain(first), Some("for" | "select" | "foreach"));
         words = &words[1..];
     }
-    let name_of = |w: &Tok| -> Option<String> {
-        match w {
-            Tok::Word(p) => split_assignment(p).map(|(n, _)| n),
-            Tok::Array { name, .. } => Some(name.clone()),
+    if loop_var && let Some(Tok::Word(w)) = words.first() {
+        match word_name(w) {
+            WName::Ident(n) => t.push(env_target(&n)),
+            WName::Unknown => t.push(Target::AllEnv),
+            WName::Plain => {}
+        }
+    }
+    // prefix assignments: `A=1 B+=x cmd`, `"A"=2`, `a[1]=x`, `a=(..)`
+    let mut k = 0;
+    while k < words.len() {
+        match &words[k] {
+            Tok::Array { name, .. } => t.push(env_target(name)),
+            Tok::Word(w) => match assign_name(w) {
+                Some(n) => t.push(env_target(&n)),
+                None => break,
+            },
+            _ => break,
+        }
+        k += 1;
+    }
+    let Some(Tok::Word(head)) = words.get(k) else {
+        return t;
+    };
+    let name = lit_text(head).unwrap_or_default();
+    let args = &words[k + 1..];
+    let arg_words = || {
+        args.iter().filter_map(|a| match a {
+            Tok::Word(w) => Some(w),
             _ => None,
-        }
+        })
     };
-    let env_name = |n: String, t: &mut Vec<Target>| {
-        if n == "PATH" || n == "path" {
-            t.push(Target::Path);
-        } else {
-            t.push(Target::Env(n));
-        }
-    };
-    let first = words.first().and_then(plain);
-    match first {
-        Some("alias") => {
-            for w in &words[1..] {
-                if let Tok::Word(p) = w {
-                    let text: String = p
-                        .iter()
-                        .map(|x| match x {
-                            Part::Lit { text, .. } => text.as_str(),
-                            _ => "\u{0}",
-                        })
-                        .collect();
-                    if let Some(eq) = text.find('=') {
-                        t.push(Target::Alias(text[..eq].to_string()));
+    match name.as_str() {
+        n if DECL.contains(&n) || SETTERS.contains(&n) => {
+            for a in args {
+                if let Tok::Array { name, .. } = a {
+                    t.push(env_target(name));
+                    continue;
+                }
+                if flag_text(a).is_some() {
+                    continue;
+                }
+                if let Tok::Word(w) = a {
+                    match word_name(w) {
+                        WName::Ident(n) => t.push(env_target(&n)),
+                        WName::Unknown => t.push(Target::AllEnv),
+                        WName::Plain => {}
                     }
                 }
             }
         }
-        Some("unalias") => {
-            for w in &words[1..] {
-                if let Some(n) = plain(w) {
-                    t.push(Target::Alias(n.to_string()));
+        "unset" => {
+            let mut patterns = false;
+            for a in args {
+                if let Some(f) = flag_text(a) {
+                    patterns |= f.contains('m');
+                    continue;
+                }
+                let Tok::Word(w) = a else { continue };
+                match (patterns, lit_text(w), word_name(w)) {
+                    (true, Some(p), _) => t.push(Target::EnvGlob(p)),
+                    (true, None, _) | (_, _, WName::Unknown) => t.push(Target::AllEnv),
+                    (false, _, WName::Ident(n)) => t.push(env_target(&n)),
+                    _ => {}
                 }
             }
         }
-        Some(
-            "export" | "typeset" | "declare" | "local" | "readonly" | "integer" | "float" | "unset",
-        ) => {
-            for w in &words[1..] {
-                if let Some(n) = name_of(w) {
-                    env_name(n, &mut t);
-                } else if let Some(n) = plain(w)
-                    && is_name(n)
-                {
-                    env_name(n.to_string(), &mut t);
+        "let" => {
+            for w in arg_words() {
+                for p in w {
+                    match p {
+                        Part::Lit { text, .. } => {
+                            t.extend(idents(text).iter().map(|n| env_target(n)));
+                        }
+                        Part::Var(v) => t.push(env_target(v)),
+                        _ => {}
+                    }
+                }
+                if lit_text(w).is_none() && w.iter().any(|p| matches!(p, Part::Dynamic(_))) {
+                    t.push(Target::AllEnv);
                 }
             }
         }
-        _ => {
-            for w in words {
-                match name_of(w) {
-                    Some(n) => env_name(n, &mut t),
-                    None => break,
+        "alias" | "unalias" | "unhash" | "disable" => {
+            let mut patterns = name != "alias";
+            for a in args {
+                if let Some(f) = flag_text(a) {
+                    if f.contains('a') {
+                        t.push(Target::AllAliases);
+                    }
+                    patterns |= f.contains('m');
+                    continue;
                 }
+                let Tok::Word(w) = a else { continue };
+                match lit_text(w) {
+                    None => t.push(Target::AllAliases),
+                    Some(text) => {
+                        let nm = text.split('=').next().unwrap_or("").to_string();
+                        if patterns && nm.chars().any(|c| "*?[".contains(c)) {
+                            t.push(Target::AliasGlob(nm));
+                        } else {
+                            t.push(Target::Alias(nm));
+                        }
+                    }
+                }
+            }
+        }
+        "setopt" | "unsetopt" => {
+            for a in args {
+                match a {
+                    Tok::Word(w) => match lit_text(w) {
+                        Some(text) if !text.starts_with('-') && !text.starts_with('+') => {
+                            t.extend(opt_target(&text));
+                        }
+                        _ => t.push(Target::AllOpts),
+                    },
+                    _ => t.push(Target::AllOpts),
+                }
+            }
+        }
+        "set" => {
+            // flags before `--`; after it the words are positional parameters
+            let flags = args
+                .iter()
+                .take_while(|a| !matches!(a, Tok::Word(w) if lit_text(w).as_deref() == Some("--")))
+                .any(|a| flag_text(a).is_some());
+            if flags {
+                t.push(Target::AllOpts);
+            }
+        }
+        "emulate" => t.push(Target::AllOpts),
+        "bindkey" => {
+            let unknown = arg_words().any(|w| lit_text(w).is_none());
+            let switches = args
+                .iter()
+                .filter_map(flag_text)
+                .any(|f| f.chars().skip(1).any(|c| "veAND".contains(c)));
+            if unknown || switches {
+                t.push(Target::Opt("prompt.vi_mode"));
+            }
+        }
+        _ => {}
+    }
+    t
+}
+
+/// `(( ... ))`: every name inside may be assigned.
+fn arith_targets(toks: &[Tok]) -> Vec<Target> {
+    let mut t = Vec::new();
+    let mut i = 0;
+    while i + 1 < toks.len() {
+        if matches!(toks[i], Tok::Op("(")) && matches!(toks[i + 1], Tok::Op("(")) {
+            let mut depth = 0usize;
+            let mut j = i;
+            while j < toks.len() {
+                match &toks[j] {
+                    Tok::Op("(") => depth += 1,
+                    Tok::Op(")") => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    Tok::Word(w) => {
+                        for p in w {
+                            match p {
+                                Part::Lit { text, .. } => {
+                                    t.extend(idents(text).iter().map(|n| env_target(n)));
+                                }
+                                Part::Var(v) => t.push(env_target(v)),
+                                Part::Dynamic(_) => t.push(Target::AllEnv),
+                                Part::Assigns(ns) => {
+                                    t.extend(ns.iter().map(|n| env_target(n)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    t
+}
+
+/// Everything a logical line that is skipped as a whole may set.
+fn line_targets(toks: &[Tok]) -> Vec<Target> {
+    let mut t: Vec<Target> = commands(toks).iter().flat_map(|c| targets_of(c)).collect();
+    t.extend(arith_targets(toks));
+    t
+}
+
+/// For a line that cannot be lexed: every `name=`/`name+=` in its text.
+fn raw_targets(text: &str) -> Vec<Target> {
+    let c: Vec<char> = text.chars().collect();
+    let mut t = Vec::new();
+    for (k, ch) in c.iter().enumerate() {
+        if *ch == '=' {
+            let mut end = k;
+            if end > 0 && c[end - 1] == '+' {
+                end -= 1;
+            }
+            let mut j = end;
+            while j > 0 && (c[j - 1].is_ascii_alphanumeric() || c[j - 1] == '_') {
+                j -= 1;
+            }
+            let id: String = c[j..end].iter().collect();
+            if is_name(&id) {
+                t.push(env_target(&id));
             }
         }
     }
@@ -1079,13 +1560,13 @@ pub fn translate(input: &[u8]) -> Import {
             if !text.trim().is_empty() {
                 rest = Some((rest.map_or(n, |r: (usize, usize)| r.0), n));
                 // best effort: what an unread line visibly sets is dropped above
-                if text.len() <= MAX_LOGICAL_BYTES
-                    && let Ok(toks) = lex(&text)
-                {
-                    for c in commands(&toks) {
-                        for t in targets_of(&c) {
-                            st.invalidate(&t, n);
-                        }
+                if text.len() <= MAX_LOGICAL_BYTES {
+                    let targets = match lex(&text) {
+                        Ok(toks) => line_targets(&toks),
+                        Err(Open) => raw_targets(&text),
+                    };
+                    for t in targets {
+                        st.invalidate(&t, n);
                     }
                 }
             }
@@ -1135,7 +1616,7 @@ pub fn translate(input: &[u8]) -> Import {
                         buf_start,
                         buf.lines().next().unwrap_or(""),
                         why.clone(),
-                        &[],
+                        &raw_targets(&buf),
                     );
                     st.stopped_at = Some(n);
                     stop = Some(why);
@@ -1154,7 +1635,12 @@ pub fn translate(input: &[u8]) -> Import {
             Err(why) => {
                 st.stopped_at = Some(n);
                 stop = Some(format!("not followed: line {n} has {why}"));
-                st.skip(buf_start, &first_line_text, stop.clone().unwrap(), &[]);
+                st.skip(
+                    buf_start,
+                    &first_line_text,
+                    stop.clone().unwrap(),
+                    &line_targets(&toks),
+                );
                 continue;
             }
         };
@@ -1167,11 +1653,16 @@ pub fn translate(input: &[u8]) -> Import {
             Err(why) => {
                 st.stopped_at = Some(n);
                 stop = Some(format!("not followed: line {n} has {why}"));
-                st.skip(buf_start, &first_line_text, stop.clone().unwrap(), &[]);
+                st.skip(
+                    buf_start,
+                    &first_line_text,
+                    stop.clone().unwrap(),
+                    &line_targets(&toks),
+                );
                 continue;
             }
         }
-        let all_targets: Vec<Target> = commands(&toks).iter().flat_map(|c| targets_of(c)).collect();
+        let all_targets = line_targets(&toks);
         if toks.is_empty() {
             continue; // blank or comment
         }
@@ -1289,12 +1780,19 @@ fn simple(st: &mut State, n: usize, text: &str, cmd: &[Tok]) {
         Some("unalias") => {
             for w in &cmd[1..] {
                 match plain(w) {
-                    Some(a) if !a.starts_with('-') => {
+                    Some(a)
+                        if !a.starts_with('-')
+                            && !a.starts_with('+')
+                            && !a.chars().any(|c| "*?[".contains(c)) =>
+                    {
                         if st.aliases.remove(a).is_some() {
                             st.imported.push((n, format!("unalias {}", esc(a))));
                         }
                     }
-                    _ => st.skip(n, text, "an `unalias` option or pattern", &targets),
+                    _ => {
+                        st.skip(n, text, "an `unalias` option or pattern", &targets);
+                        break;
+                    }
                 }
             }
         }
@@ -1310,7 +1808,7 @@ fn simple(st: &mut State, n: usize, text: &str, cmd: &[Tok]) {
                 n,
                 text,
                 "a key binding (only `bindkey -v`/`-e` is imported)",
-                &[],
+                &targets,
             ),
         },
         Some(c) if RUNS_CODE.contains(&c) => {
@@ -1351,7 +1849,7 @@ fn assignment(st: &mut State, n: usize, text: &str, t: &Tok) {
                     n,
                     text,
                     format!("the array `{}` is not imported", esc(name)),
-                    &[Target::Env(name.clone())],
+                    &[env_target(name)],
                 );
                 return;
             }
@@ -1370,7 +1868,7 @@ fn assignment(st: &mut State, n: usize, text: &str, t: &Tok) {
                     n,
                     text,
                     format!("`{}` is a shell variable here (not exported)", esc(&name)),
-                    &[Target::Env(name)],
+                    &[env_target(&name)],
                 );
             }
         }
@@ -1526,20 +2024,21 @@ fn export(st: &mut State, n: usize, text: &str, args: &[Tok]) {
                     n,
                     text,
                     format!("the array `{}` is not imported", esc(name)),
-                    &[Target::Env(name.clone())],
+                    &[env_target(name)],
                 );
             }
             Tok::Word(w) => {
                 let Some((name, value)) = split_assignment(w) else {
-                    let target = plain(a)
-                        .filter(|p| is_name(p))
-                        .map(|p| vec![Target::Env(p.to_string())])
-                        .unwrap_or_default();
+                    let mut one = vec![Tok::Word(vec![Part::Lit {
+                        text: "export".into(),
+                        quoted: false,
+                    }])];
+                    one.push(a.clone());
                     st.skip(
                         n,
                         text,
                         "`export NAME` without a value exports what is already there",
-                        &target,
+                        &targets_of(&one),
                     );
                     continue;
                 };
@@ -1547,7 +2046,7 @@ fn export(st: &mut State, n: usize, text: &str, args: &[Tok]) {
                     path_value(st, n, text, &value);
                     continue;
                 }
-                let target = [Target::Env(name.clone())];
+                let target = [env_target(&name)];
                 if MANAGED_ENV.contains(&name.as_str()) || name.starts_with("ZSH") {
                     st.skip(
                         n,
@@ -1722,12 +2221,22 @@ fn setopt(st: &mut State, n: usize, text: &str, on: bool, args: &[Tok]) {
         .filter_map(plain)
         .find(|a| a.starts_with('-') || a.starts_with('+'))
     {
-        st.skip(n, text, format!("the `{}` flag of setopt", esc(f)), &[]);
+        st.skip(
+            n,
+            text,
+            format!("the `{}` flag of setopt", esc(f)),
+            &[Target::AllOpts],
+        );
         return;
     }
     for a in args {
         let Some(raw) = plain(a) else {
-            st.skip(n, text, "an option name that is not plain text", &[]);
+            st.skip(
+                n,
+                text,
+                "an option name that is not plain text",
+                &[Target::AllOpts],
+            );
             continue;
         };
         let norm: String = raw.to_ascii_lowercase().replace('_', "");
@@ -1746,7 +2255,7 @@ fn setopt(st: &mut State, n: usize, text: &str, on: bool, args: &[Tok]) {
                 n,
                 text,
                 format!("the option `{}` has no oxsh equivalent", esc(raw)),
-                &[],
+                &opt_target(raw).into_iter().collect::<Vec<_>>(),
             );
             continue;
         };
@@ -3136,5 +3645,329 @@ mod tests {
         let imp = t(src);
         assert!(imp.stopped_at.is_none(), "{imp:?}");
         assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"], "{imp:?}");
+    }
+
+    // ── round 1 (PR #50): refuter B2, validator F2 ──
+
+    #[test]
+    fn a_later_skipped_line_that_may_set_a_variable_drops_it() {
+        for later in [
+            "A+=x",
+            "A+=' x'",
+            "A[1]=x",
+            "A[1]+=x",
+            "\"A\"=2",
+            "'A'+=2",
+            "export \"A\"=2",
+            "export 'A'=$(x)",
+            "export A+=x",
+            "export A[1]=x",
+            "typeset A=$(x)",
+            "typeset -x A",
+            "declare A=2",
+            "local A=2",
+            "readonly A=2",
+            "integer A=2",
+            "float A=2",
+            "(( A = 2 ))",
+            "((A=2))",
+            "(( A += 1 ))",
+            "(( A++ ))",
+            "let A=2",
+            "let 'A = A + 1'",
+            "let B=1 A=2",
+            "read A",
+            "read -r B A",
+            "vared A",
+            "getopts ab A",
+            "printf -v A x",
+            "mapfile A",
+            "unset A",
+            "unset B A",
+            "unset 'A[1]'",
+            "unset -m 'A'",
+            "unset -m 'A*'",
+            "unset -m '?'",
+            "unset -m '*'",
+            "unset -m '[A]'",
+            "unset $x",
+            "unset -m $x",
+            "for A in 1 2; do :; done",
+            "select A in 1 2; do :; done",
+            "foreach A (1 2)\n:\nend",
+            ": ${A:=x}",
+            "echo ${A:=x}",
+            "echo ${A=x}",
+            "echo ${A::=x}",
+            "echo ${B:-${A:=x}}",
+            "echo $((A=2))",
+            "echo $((A+=2))",
+            "echo $((A++))",
+            "echo $[A=2]",
+            "A=2 cmd",
+            "A=2 B=3 cmd",
+            "A=$(x)",
+            "cmd >f; A=2 >g",
+            "A=2 && B=1",
+            "A=2 | cat",
+            "A=2 &",
+            "f() { A=2; }",
+            "if x; then A=2; fi",
+            "eval $x; A=2 &",
+        ] {
+            let imp = t(&format!("export A=1\nexport KEEP=1\n{later}\n"));
+            assert!(!imp.env.contains_key("A"), "{later:?}: {imp:?}");
+            let broad = later.contains(['*', '?', '[', '$']) && later.contains("unset");
+            assert!(broad || imp.env.contains_key("KEEP"), "{later:?}: {imp:?}");
+            // the dropped value is reported, with the name
+            assert!(
+                imp.skipped.iter().any(|s| s.0 == 1
+                    && s.1.contains("export A")
+                    && s.2.contains("changes it")
+                    && s.2.contains("dropped")),
+                "{later:?}: {:?}",
+                imp.skipped
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_skipped_lines_keep_the_value() {
+        for later in [
+            "echo $A",
+            "echo A=1",
+            "B=2 cmd",
+            "A2=2",
+            "export B=$(x)",
+            "unset B",
+            "unset -m 'B*'",
+            "read B",
+            "(( B = 2 ))",
+            "(( B = A ))",
+            "let B=2",
+            "alias A=x",
+            "unalias A",
+            "setopt A",
+            "echo ${B:=x}",
+            "printf -v B x",
+            "for B in 1; do :; done",
+        ] {
+            let imp = t(&format!("export A=1\n{later}\n"));
+            let expect_kept = !matches!(later, "(( B = A ))");
+            assert_eq!(imp.env.contains_key("A"), expect_kept, "{later:?}: {imp:?}");
+        }
+    }
+
+    #[test]
+    fn tied_array_and_variable_drop_each_other() {
+        let imp = t("export PATH=/a:$PATH\npath=(/b)\n");
+        assert!(imp.prepend.is_empty(), "{imp:?}");
+        let imp = t("export PATH=/a:$PATH\npath+=/b\nalias ok=ls\n");
+        assert!(imp.prepend.is_empty(), "{imp:?}");
+        let imp = t("path=(/a $path)\nPATH+=:/b\n");
+        assert!(imp.prepend.is_empty(), "{imp:?}");
+        let imp = t("export MANPATH=/m\nmanpath=(/x)\n");
+        assert!(imp.env.is_empty(), "{imp:?}");
+        let imp = t("export MANPATH=/m\nunset manpath\n");
+        assert!(imp.env.is_empty(), "{imp:?}");
+        let imp = t("export PATH=/a:$PATH\nunset PATH\n");
+        assert!(imp.prepend.is_empty());
+        let imp = t("export PATH=/a:$PATH\nunset -m 'P*'\n");
+        assert!(imp.prepend.is_empty());
+        let imp = t("export PATH=/a:$PATH\nunset -m 'Q*'\n");
+        assert_eq!(imp.prepend, vec!["/a"]);
+        let imp = t("export PATH=/a:$PATH\nread PATH\n");
+        assert!(imp.prepend.is_empty());
+        let imp = t("export PATH=/a:$PATH\nunset $x\n");
+        assert!(imp.prepend.is_empty());
+    }
+
+    #[test]
+    fn aliases_dropped_by_later_skipped_lines() {
+        for later in [
+            "unalias -a",
+            "unalias -m 'g*'",
+            "unalias -m '*'",
+            "unalias -m g?",
+            "unalias -ma",
+            "unalias \"gs\"",
+            "unalias 'gs'",
+            "unalias gs 2>/dev/null",
+            "unalias $x",
+            "unalias \"$x\"",
+            "unalias g*",
+            "unhash -a",
+            "unhash -m 'g*'",
+            "unhash -a gs",
+            "unhash gs",
+            "disable -a gs",
+            "disable -a",
+            "disable gs",
+            "alias gs=$(x)",
+            "alias gs='a;b'",
+            "alias -g gs=x",
+            "alias -s gs=x",
+            "alias \"gs\"=x",
+            "alias gs=x 2>/dev/null",
+            "alias gs='x' && foo",
+            "alias $x=y",
+            "alias \"$x\"=y",
+            "alias -m 'g*'",
+        ] {
+            let imp = t(&format!("alias gs='git status'\nalias keep=ls\n{later}\n"));
+            assert!(!imp.aliases.contains_key("gs"), "{later:?}: {imp:?}");
+            assert!(
+                imp.skipped
+                    .iter()
+                    .any(|s| s.0 == 1 && s.1.contains("alias gs") && s.2.contains("changes it")),
+                "{later:?}: {:?}",
+                imp.skipped
+            );
+        }
+        // a plain `unalias` is translated: the alias is simply gone
+        assert!(t("alias gs=x\nunalias gs x\n").aliases.is_empty());
+        // patterns that do not match keep it; bulk forms drop all that match
+        for later in [
+            "unalias -m 'z*'",
+            "unalias zz",
+            "unhash zz",
+            "alias -g zz=x",
+            "alias zz=$x",
+        ] {
+            let imp = t(&format!("alias gs=x\n{later}\n"));
+            assert!(imp.aliases.contains_key("gs"), "{later:?}: {imp:?}");
+        }
+        let imp = t("alias a1=x\nalias a2=x\nalias b1=x\nunalias -m 'a*'\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["b1"]);
+        let imp = t("alias a1=x\nalias b1=x\nunalias -a\nalias c=d\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["c"]);
+        let reasons: Vec<_> = imp
+            .skipped
+            .iter()
+            .filter(|s| s.2.contains("dropped"))
+            .collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+    }
+
+    #[test]
+    fn options_and_the_keymap_are_dropped_by_later_skipped_lines() {
+        for (first, later, key) in [
+            ("setopt autocd", "unsetopt autocd 2>/dev/null", "auto_cd"),
+            ("setopt autocd", "setopt noautocd 2>/dev/null", "auto_cd"),
+            ("setopt autocd", "set +o autocd", "auto_cd"),
+            ("setopt autocd", "set -o noautocd", "auto_cd"),
+            ("setopt autocd", "setopt -o autocd", "auto_cd"),
+            ("setopt autocd", "unsetopt -o auto_cd", "auto_cd"),
+            ("setopt autocd", "setopt $x", "auto_cd"),
+            ("setopt autocd", "setopt \"$x\" 2>/dev/null", "auto_cd"),
+            (
+                "setopt autocd",
+                "setopt AUTO_CD extendedglob >/dev/null",
+                "auto_cd",
+            ),
+            ("setopt autocd", "setopt auto_cd && foo", "auto_cd"),
+            ("setopt autocd", "emulate -L sh", "auto_cd"),
+            ("setopt autocd", "set -f", "auto_cd"),
+            ("setopt glob", "setopt noglob 2>/dev/null", "glob"),
+            ("setopt glob", "set -f", "glob"),
+            (
+                "unsetopt histignoredups",
+                "setopt histignoredups 2>/dev/null",
+                "ignore_dups",
+            ),
+            (
+                "unsetopt histignoredups",
+                "setopt HIST_IGNORE_DUPS || true",
+                "ignore_dups",
+            ),
+            ("bindkey -v", "bindkey -e 2>/dev/null", "vi_mode"),
+            ("bindkey -e", "bindkey -v >/dev/null", "vi_mode"),
+            ("bindkey -v", "set -o emacs", "vi_mode"),
+            ("bindkey -e", "set -o vi", "vi_mode"),
+            ("bindkey -v", "setopt emacs", "vi_mode"),
+            ("bindkey -e", "setopt vi", "vi_mode"),
+            ("bindkey -e", "unsetopt vi", "vi_mode"),
+            ("bindkey -v", "bindkey -A emacs main", "vi_mode"),
+            ("bindkey -v", "bindkey -N main emacs", "vi_mode"),
+            ("bindkey -v", "bindkey $x", "vi_mode"),
+            ("bindkey -v", "bindkey -e && foo", "vi_mode"),
+        ] {
+            let imp = t(&format!("{first}\n{later}\n"));
+            let v = (imp.auto_cd, imp.glob, imp.ignore_dups, imp.vi_mode);
+            assert_eq!(
+                v,
+                (None, None, None, None),
+                "{first:?} / {later:?}: {imp:?}"
+            );
+            assert!(
+                imp.skipped.iter().any(|s| s.0 == 1
+                    && s.1.contains("option")
+                    && s.2.contains(key)
+                    && s.2.contains("changes it")),
+                "{first:?} / {later:?}: {:?}",
+                imp.skipped
+            );
+        }
+        // lines that cannot affect the value keep it
+        for (first, later) in [
+            (
+                "bindkey -v",
+                "bindkey '^R' history-incremental-search-backward",
+            ),
+            ("bindkey -v", "bindkey -M viins '^A' beginning-of-line"),
+            ("bindkey -v", "bindkey '^R' x 2>/dev/null"),
+            ("bindkey -v", "bindkey -r '^R' 2>/dev/null"),
+            ("setopt autocd", "setopt extendedglob 2>/dev/null"),
+            ("setopt autocd", "setopt noglob 2>/dev/null"),
+            ("setopt autocd", "set -- a b"),
+            ("setopt autocd", "set"),
+        ] {
+            let imp = t(&format!("{first}\n{later}\n"));
+            assert!(
+                imp.auto_cd.is_some() || imp.vi_mode.is_some(),
+                "{first:?} / {later:?}: {imp:?}"
+            );
+        }
+        // a later translated value simply wins
+        let imp = t("bindkey -v\nbindkey -e\n");
+        assert_eq!(imp.vi_mode, Some(false));
+    }
+
+    #[test]
+    fn lines_that_cannot_be_read_still_drop_what_they_visibly_set() {
+        // after a stop, an unreadable (unclosed) line still names A
+        let imp = t("export A=1\nexport B=1\nfi\nA='open\nB+=x\nalias a=b\n");
+        assert!(imp.stopped_at.is_some());
+        assert!(
+            !imp.env.contains_key("A") && !imp.env.contains_key("B"),
+            "{imp:?}"
+        );
+        // a run-away open quote that hits the cap drops what it sets
+        let mut s = String::from("export A=1\nexport K=1\nA='x\n");
+        for _ in 0..300 {
+            s.push_str("B=1\n");
+        }
+        let imp = t(&s);
+        assert!(!imp.env.contains_key("A"), "{imp:?}");
+        assert_eq!(imp.env["K"], "1");
+    }
+
+    #[test]
+    fn dropping_is_linear_in_the_number_of_lines() {
+        let started = std::time::Instant::now();
+        let mut s: String = (0..20_000)
+            .map(|i| format!("alias a{i}=b\nexport E{i}=1\n"))
+            .collect();
+        s.push_str("unalias -a\nunset -m '*'\n");
+        for _ in 0..20_000 {
+            s.push_str("unalias -a\nunset -m '*'\n");
+        }
+        let imp = t(&s);
+        assert!(imp.aliases.is_empty() && imp.env.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
