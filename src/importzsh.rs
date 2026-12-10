@@ -3034,15 +3034,6 @@ fn stdout_is_open() -> bool {
     if unsafe { fcntl(1, F_GETFD) } == -1 {
         return false;
     }
-    // Linux: when fd 1 is closed at exec, the Rust runtime reopens it on
-    // /dev/null, so F_GETFD succeeds but the process has no real standard
-    // output. `1>&-` is then indistinguishable from `1>/dev/null`; both mean
-    // the preview cannot be seen, so both are treated as a failed write. On
-    // macOS there is no /proc and only a closed fd is detected.
-    #[cfg(target_os = "linux")]
-    if std::fs::read_link("/proc/self/fd/1").is_ok_and(|p| p == Path::new("/dev/null")) {
-        return false;
-    }
     true
 }
 
@@ -3057,7 +3048,7 @@ pub fn run_import_zsh(opts: Opts) -> i32 {
     if !stdout_is_open() {
         // `1>&-`: fd 1 is closed, so the next file opened would get it and the
         // preview would be written into that file. Same as a failed write.
-        eprintln!("oxsh: --import-zsh: standard output is closed (or /dev/null); nothing written");
+        eprintln!("oxsh: --import-zsh: standard output is closed; nothing written");
         return 1;
     }
     run_with(
