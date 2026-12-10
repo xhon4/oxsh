@@ -4460,6 +4460,72 @@ mod tests {
         assert!(!imp.aliases.contains_key("zz"), "{imp:?}");
     }
 
+    /// A logical line ending in `&&` or `||` continues on the next line: the
+    /// continuation is conditional (top level) or part of a `function` body.
+    /// Expected alias sets are those of zsh 5.9.2 (checked in bwrap).
+    #[test]
+    fn a_line_ending_in_and_or_continues_on_the_next_line() {
+        let names = |src: &str| {
+            let imp = t(src);
+            let mut v: Vec<String> = imp.aliases.keys().cloned().collect();
+            v.sort();
+            v
+        };
+        // zsh does not define ok
+        for src in [
+            "false &&\nalias ok=ls\n",
+            "[[ -f /nonexistent ]] &&\n  alias ok=ls\n",
+            "true ||\nalias ok=ls\n",
+            "function f\nalias zz=b &&\nalias ok=ls\n",
+            "function f\nalias zz=b ||\nalias ok=ls\n",
+            "false &&\n\nalias ok=ls\n",
+            "false &&\n# c\nalias ok=ls\n",
+            "false && ;\nalias ok=ls\n",
+            "false &&\n;\nalias ok=ls\n",
+            "false &&\nalias zz=b &&\nalias ok=ls\n",
+            "function f\nalias zz=b &&\nalias yy=c &&\nalias ok=ls\n",
+            "function f\nf()\nalias zz=b &&\nalias ok=ls\n",
+            "f()\nfunction g\nalias zz=b &&\nalias ok=ls\n",
+            "repeat 2\nfalse &&\nalias ok=ls\n",
+            "function f; alias zz=b &&\nalias ok=ls\n",
+        ] {
+            assert!(!names(src).iter().any(|n| n == "ok"), "{src:?}");
+        }
+        // zsh defines ok (the `name()` body is one command, so the `&&` after
+        // it is outside the definition, which succeeded)
+        for src in [
+            "f()\nalias zz=b &&\nalias ok=ls\n",
+            "f(); alias zz=b &&\nalias ok=ls\n",
+            "f()\nalias zz=b ||\nalias ok=ls\n",
+            "false &&\nalias zz=b ;\nalias ok=ls\n",
+            "false |\nalias ok=ls\n",
+            "false &\nalias ok=ls\n",
+        ] {
+            assert!(names(src).iter().any(|n| n == "ok"), "{src:?}");
+        }
+    }
+
+    /// Validator test gaps (round 5), both fail closed: a header inside a
+    /// block that closes before a later top-level line, and a redirection
+    /// without a target before `()`.
+    #[test]
+    fn a_header_inside_a_closed_block_and_a_redirection_without_target() {
+        for src in [
+            "{ f()\nalias zz=b\n}\nalias ok=ls\n",
+            "if true; then f()\nfi\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert_eq!(
+                imp.aliases.keys().collect::<Vec<_>>(),
+                ["ok"],
+                "{src:?}: {imp:?}"
+            );
+        }
+        // `f > ()` is a zsh parse error; translation stops, nothing is imported
+        let imp = t("f > ()\nalias zz=b\nalias ok=ls\n");
+        assert!(imp.aliases.is_empty(), "{imp:?}");
+    }
+
     /// The header recognizer on its own: it only accepts words and
     /// redirections before `()` and always moves forward.
     #[test]
