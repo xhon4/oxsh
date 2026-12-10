@@ -2572,6 +2572,12 @@ pub fn read_rc(path: &Path) -> Result<Vec<u8>, String> {
 /// leaves either the old file or the new one, never a part (I5).
 /// Returns the backup's path, if there was a file to back up.
 pub fn write_target(target: &Path, text: &str, stamp: &str) -> Result<Option<PathBuf>, String> {
+    // Signal dispositions are per process: in the unit tests every write takes
+    // its turn with the tests that look at them (see `interrupt_guard`).
+    #[cfg(test)]
+    let _turn = crate::setlogin::interrupt_guard::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     write_target_with(target, text, stamp, &mut || {})
 }
 
@@ -4413,8 +4419,7 @@ mod tests {
     fn an_interrupt_in_the_write_window_is_held() {
         use crate::setlogin::interrupt_guard as ig;
         unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-            fn getpid() -> i32;
+            fn raise(sig: i32) -> i32;
         }
         let _turn = ig::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (old2, old3) = (ig::set(2, 0), ig::set(3, 0));
@@ -4426,8 +4431,10 @@ mod tests {
             saw = (ig::current(2), ig::current(3));
             assert_ne!(saw.0, 0, "SIGINT is still the default in the window");
             assert_ne!(saw.1, 0, "SIGQUIT is still the default in the window");
-            // SAFETY: signals this process; the handler installed by the guard does nothing
-            unsafe { kill(getpid(), 2) };
+            // `raise` delivers to this thread before it returns, so the
+            // signal is handled while the guard is still installed.
+            // SAFETY: the handler installed by the guard does nothing.
+            unsafe { raise(2) };
         });
         let (after2, after3) = (ig::current(2), ig::current(3));
         ig::set(2, old2);
