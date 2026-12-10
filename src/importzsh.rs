@@ -881,23 +881,41 @@ enum Block {
     Paren,
 }
 
-fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<(), String> {
+/// Follow the block structure of one logical line. `Ok(true)` when the line
+/// ends with a function header (`name()` or `function name`) whose body is on
+/// a later line.
+fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<bool, String> {
     let mut at_cmd = true;
     let mut fn_brace = false;
+    // `(` that did not open a subshell (`for ((`, `[[ ( a ) ]]`, `function f()`)
+    let mut loose = 0usize;
     let mut i = 0;
     while i < toks.len() {
-        let in_case = stack.last() == Some(&Block::Case);
+        let top = stack.last().copied();
+        let in_case = top == Some(Block::Case);
         match &toks[i] {
             Tok::Newline => at_cmd = true,
             Tok::Op("(") => {
                 if at_cmd && !in_case {
                     stack.push(Block::Paren);
+                } else if !in_case {
+                    loose += 1;
                 }
                 at_cmd = true;
             }
             Tok::Op(")") => {
-                if stack.last() == Some(&Block::Paren) {
+                if loose > 0 && top != Some(Block::Paren) {
+                    loose -= 1;
+                } else if top == Some(Block::Paren) {
                     stack.pop();
+                } else if !in_case {
+                    return Err("a `)` without a matching `(`".into());
+                }
+                at_cmd = true;
+            }
+            Tok::Op(op @ (";;" | ";&" | ";|")) => {
+                if !in_case {
+                    return Err(format!("a `{op}` outside a `case`"));
                 }
                 at_cmd = true;
             }
@@ -932,8 +950,19 @@ fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<(), String> {
                         "for" | "while" | "until" | "select" | "repeat" => stack.push(Block::Loop),
                         "foreach" => stack.push(Block::Foreach),
                         "done" => pop(stack, Block::Loop, "done")?,
-                        "end" if stack.last() == Some(&Block::Foreach) => {
+                        "end" if top == Some(Block::Foreach) => {
                             stack.pop();
+                        }
+                        // in a `case` these can be patterns; elsewhere they
+                        // must belong to a block that is open
+                        "then" | "else" | "elif" if !in_case && top != Some(Block::If) => {
+                            return Err(format!("`{p}` without a matching `if`"));
+                        }
+                        "do" if !in_case && top != Some(Block::Loop) => {
+                            return Err("`do` without a matching loop".into());
+                        }
+                        "end" if !in_case => {
+                            return Err("`end` without a matching `foreach`".into());
                         }
                         "}" => return Err("`}` without a matching opening".into()),
                         "function" => fn_brace = true,
@@ -950,6 +979,13 @@ fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<(), String> {
                         fn_brace = true;
                         i += 2;
                         at_cmd = true;
+                        // a body on the same line (`f() cmd`): nothing is pending
+                        if let Some(next) = toks.get(i + 1)
+                            && !matches!(next, Tok::Newline)
+                            && plain(next) != Some("{")
+                        {
+                            fn_brace = false;
+                        }
                     }
                 } else {
                     at_cmd = false;
@@ -958,7 +994,7 @@ fn follow(toks: &[Tok], stack: &mut Vec<Block>) -> Result<(), String> {
         }
         i += 1;
     }
-    Ok(())
+    Ok(fn_brace)
 }
 
 /// Here-documents started on a line: `(delimiter, strip leading tabs)`.
@@ -1020,6 +1056,8 @@ pub fn translate(input: &[u8]) -> Import {
     let mut st = State::default();
     let mut stack: Vec<Block> = Vec::new();
     let mut opened_at: Option<usize> = None;
+    // a function header (`f()` / `function f`) whose body starts on a later line
+    let mut fn_pending: Option<usize> = None;
     let mut pending_heredocs: std::collections::VecDeque<(String, bool, usize)> =
         Default::default();
     let mut buf = String::new();
@@ -1111,12 +1149,15 @@ pub fn translate(input: &[u8]) -> Import {
         let first_line_text = logical.lines().next().unwrap_or("").to_string();
 
         let was_empty = stack.is_empty();
-        if let Err(why) = follow(&toks, &mut stack) {
-            st.stopped_at = Some(n);
-            stop = Some(format!("not followed: line {n} has {why}"));
-            st.skip(buf_start, &first_line_text, stop.clone().unwrap(), &[]);
-            continue;
-        }
+        let header = match follow(&toks, &mut stack) {
+            Ok(h) => h,
+            Err(why) => {
+                st.stopped_at = Some(n);
+                stop = Some(format!("not followed: line {n} has {why}"));
+                st.skip(buf_start, &first_line_text, stop.clone().unwrap(), &[]);
+                continue;
+            }
+        };
         match heredocs(&toks) {
             Ok(h) => {
                 for (d, t) in h {
@@ -1134,6 +1175,11 @@ pub fn translate(input: &[u8]) -> Import {
         if toks.is_empty() {
             continue; // blank or comment
         }
+        // The command after a function header is its body, whatever it is.
+        let body_of = if was_empty { fn_pending.take() } else { None };
+        if header && was_empty {
+            fn_pending = Some(buf_start);
+        }
         if !was_empty {
             let from = opened_at.unwrap_or(buf_start);
             st.skip(
@@ -1145,6 +1191,18 @@ pub fn translate(input: &[u8]) -> Import {
             if stack.is_empty() {
                 opened_at = None;
             }
+            continue;
+        }
+        if let Some(from) = body_of {
+            if !stack.is_empty() {
+                opened_at = Some(from);
+            }
+            st.skip(
+                buf_start,
+                &first_line_text,
+                format!("the body of the function defined on line {from}"),
+                &all_targets,
+            );
             continue;
         }
         if !stack.is_empty() {
@@ -1202,6 +1260,14 @@ pub fn translate(input: &[u8]) -> Import {
                     "the here-document started here never ends (no `{}` line)",
                     esc(d)
                 ),
+                &[],
+            );
+        }
+        if let Some(from) = fn_pending {
+            st.skip(
+                from,
+                "",
+                "a function is defined here but its body never comes",
                 &[],
             );
         }
@@ -2970,5 +3036,105 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    // ── round 1 (PR #50): refuter B1 ──
+
+    #[test]
+    fn the_command_after_a_function_header_is_its_body() {
+        for src in [
+            "f()\nalias zz=b\nalias ok=ls\n",
+            "function f\nexport ZZ=1\nalias ok=ls\n",
+            "f()\nPATH=/zz:$PATH\nalias ok=ls\n",
+            "f() \nalias zz=b\nalias ok=ls\n",
+            "function f()\nalias zz=b\nalias ok=ls\n",
+            // blank lines and comments in between
+            "f()\n\n# c\n\nalias zz=b\nalias ok=ls\n",
+            // the body is a block, a subshell or a compound command
+            "f()\n{\n alias zz=b\n}\nalias ok=ls\n",
+            "function f\n{\n alias zz=b\n}\nalias ok=ls\n",
+            "f()\n( alias zz=b )\nalias ok=ls\n",
+            "f()\nif x; then alias zz=b; fi\nalias ok=ls\n",
+            "f()\nif x\nthen\n alias zz=b\nfi\nalias ok=ls\n",
+            "f()\nfor i in 1; do alias zz=b; done\nalias ok=ls\n",
+            "f()\ncase x in a) alias zz=b;; esac\nalias ok=ls\n",
+            // a header whose body is another header: both bodies are skipped
+            "f()\ng()\nalias zz=b\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert_eq!(
+                imp.aliases.keys().collect::<Vec<_>>(),
+                ["ok"],
+                "{src:?}: {imp:?}"
+            );
+            assert!(
+                imp.env.is_empty() && imp.prepend.is_empty(),
+                "{src:?}: {imp:?}"
+            );
+            assert!(imp.stopped_at.is_none(), "{src:?}: {imp:?}");
+        }
+        let imp = t("f()\nalias zz=b\n");
+        assert!(
+            skipped_line(&imp, 2)
+                .unwrap()
+                .contains("body of the function defined on line 1")
+        );
+        // only the one command after the header is the body
+        let imp = t("f()\nalias zz=b\nalias a=c\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["a"]);
+        // a header at the end of the file
+        let imp = t("alias a=c\nf()\n");
+        assert!(
+            imp.skipped.iter().any(|s| s.2.contains("body never comes")),
+            "{imp:?}"
+        );
+        // a header with the body on the same line was already skipped
+        let imp = t("f() alias zz=b\nalias ok=ls\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"]);
+        // a later value for a name set in a body that follows a header drops it
+        let imp = t("export A=1\nf()\nA=2\n");
+        assert!(imp.env.is_empty(), "{imp:?}");
+    }
+
+    #[test]
+    fn stray_block_words_stop_the_translation_like_fi() {
+        for (src, at) in [
+            ("alias a=b\nthen\nalias c=d\n", 2),
+            ("alias a=b\nelse\nalias c=d\n", 2),
+            ("alias a=b\nelif x; then y\nalias c=d\n", 2),
+            ("alias a=b\ndo\nalias c=d\n", 2),
+            ("alias a=b\nend\nalias c=d\n", 2),
+            ("alias a=b\n;;\nalias c=d\n", 2),
+            ("alias a=b\n)\nalias c=d\n", 2),
+            ("alias a=b\nfi\nalias c=d\n", 2),
+            ("alias a=b\nesac\nalias c=d\n", 2),
+            ("alias a=b\ndone\nalias c=d\n", 2),
+            ("alias a=b\nif x; then y; fi; then\nalias c=d\n", 2),
+            ("alias a=b\nfor i in 1; do y; done; do\nalias c=d\n", 2),
+            ("alias a=b\nif x; then y;; fi\nalias c=d\n", 2),
+        ] {
+            let imp = t(src);
+            assert_eq!(imp.stopped_at, Some(at), "{src:?}: {imp:?}");
+            assert!(imp.aliases.contains_key("a"), "{src:?}");
+            assert!(!imp.aliases.contains_key("c"), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn valid_constructs_with_those_words_do_not_stop() {
+        let src = "for ((i=0;i<3;i++)) do echo $i; done\n\
+                   if (( x > 1 )); then :; fi\n\
+                   [[ ( -n a ) && ( -n b ) ]] && echo hi\n\
+                   case x in\n then) y;;\n else) z;;\n esac\n\
+                   case $x in (a|b) y;; (*) z;; esac\n\
+                   foreach x (a b)\n echo $x\nend\n\
+                   while x\ndo\n y\ndone\n\
+                   if x\nthen\n y\nelif z\nthen\n w\nelse\n v\nfi\n\
+                   select x in a b; do y; done\n\
+                   repeat 3 do y; done\n\
+                   alias ok=ls\n";
+        let imp = t(src);
+        assert!(imp.stopped_at.is_none(), "{imp:?}");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"], "{imp:?}");
     }
 }
