@@ -672,7 +672,24 @@ fn home_to_tilde(v: &Word) -> Word {
 /// A value whose literal text starts with `~` but where zsh did not expand it
 /// (it was quoted): oxsh would expand it, so it is not the same value.
 fn quoted_tilde(v: &Word) -> bool {
-    matches!(v.first(), Some(Part::Lit { text, quoted: true }) if text.starts_with('~'))
+    let mut it = v.iter().peekable();
+    let mut skipped_empty = false;
+    // `''~/x`: an empty quoted prefix keeps the `~` from expanding in zsh
+    while let Some(Part::Lit { text, quoted: true }) = it.peek() {
+        if !text.is_empty() {
+            break;
+        }
+        skipped_empty = true;
+        it.next();
+    }
+    match it.next() {
+        Some(Part::Lit { text, quoted: true }) => text.starts_with('~'),
+        Some(Part::Lit {
+            text,
+            quoted: false,
+        }) => skipped_empty && text.starts_with('~'),
+        _ => false,
+    }
 }
 
 // ── translation ──────────────────────────────────────────────────────────
@@ -695,6 +712,22 @@ pub struct Import {
     pub runs_code: Vec<usize>,
     /// The line from which the file was not read any more.
     pub stopped_at: Option<usize>,
+    /// `source`, `ZSH...=` or `plugins=` at the top level: an oh-my-zsh style
+    /// setup, whose plugins and themes are not translated.
+    pub framework: bool,
+}
+
+impl Import {
+    /// How many settings the output holds.
+    pub fn count(&self) -> usize {
+        self.aliases.len()
+            + self.env.len()
+            + self.prepend.len()
+            + [self.auto_cd, self.glob, self.ignore_dups, self.vi_mode]
+                .iter()
+                .flatten()
+                .count()
+    }
 }
 
 /// What a command that could not be translated may change. A translated
@@ -736,6 +769,7 @@ struct State {
     skipped: Vec<(usize, String, String)>,
     runs_code: Vec<usize>,
     stopped_at: Option<usize>,
+    framework: bool,
 }
 
 const MANAGED_ENV: [&str; 22] = [
@@ -934,6 +968,7 @@ impl State {
             skipped: self.skipped,
             runs_code: self.runs_code,
             stopped_at: self.stopped_at,
+            framework: self.framework,
         }
     }
 }
@@ -1812,6 +1847,7 @@ fn simple(st: &mut State, n: usize, text: &str, cmd: &[Tok]) {
             ),
         },
         Some(c) if RUNS_CODE.contains(&c) => {
+            st.framework |= matches!(c, "source" | ".");
             st.runs_code.push(n);
             st.skip(n, text, format!("`{c}` runs code; it is not followed"), &[]);
         }
@@ -1844,6 +1880,7 @@ fn assignment(st: &mut State, n: usize, text: &str, t: &Tok) {
             append,
             elems,
         } => {
+            st.framework |= name == "plugins";
             if name != "path" {
                 st.skip(
                     n,
@@ -1861,6 +1898,7 @@ fn assignment(st: &mut State, n: usize, text: &str, t: &Tok) {
         }
         Tok::Word(w) => {
             let (name, value) = split_assignment(w).expect("checked");
+            st.framework |= name.starts_with("ZSH");
             if name == "PATH" {
                 path_value(st, n, text, &value);
             } else {
@@ -1976,6 +2014,15 @@ fn check_alias_body(body: &str) -> Result<(), String> {
         return Err("a trailing space (zsh then expands the next word as an alias too)".into());
     }
     let words: Vec<&str> = body.split(' ').filter(|w| !w.is_empty()).collect();
+    if let Some(w) = words.first()
+        && let Some(eq) = w.find('=')
+        && is_name(&w[..eq])
+    {
+        return Err(format!(
+            "the body starts with an assignment (`{}`)",
+            esc(&w[..=eq])
+        ));
+    }
     if let Some(m) = words
         .first()
         .filter(|w| ["noglob", "nocorrect", "builtin", "command", "exec", "-"].contains(w))
@@ -1984,6 +2031,9 @@ fn check_alias_body(body: &str) -> Result<(), String> {
     }
     for w in &words {
         for (j, c) in w.chars().enumerate() {
+            if c == '%' {
+                return Err("the body has `%` (job or prompt syntax in zsh)".into());
+            }
             let ok = safe_unquoted(c) && !(j == 0 && c == '=')
                 || (c == '~' && j == 0 && w.chars().nth(1).is_none_or(|x| x == '/'));
             if !ok {
@@ -2029,24 +2079,53 @@ fn export(st: &mut State, n: usize, text: &str, args: &[Tok]) {
             }
             Tok::Word(w) => {
                 let Some((name, value)) = split_assignment(w) else {
+                    let why = match lit_text(w).as_deref() {
+                        Some(t) if t.contains('=') => {
+                            let head = t.split('=').next().unwrap_or("");
+                            let base = head.strip_suffix('+').unwrap_or(head);
+                            let base = base.split('[').next().unwrap_or(base);
+                            if is_name(base) {
+                                format!(
+                                    "`{}` is an append or an element assignment (not imported)",
+                                    esc(head)
+                                )
+                            } else {
+                                format!("`{}` is not a valid variable name", esc(head))
+                            }
+                        }
+                        _ => "`export NAME` without a value exports what is already there"
+                            .to_string(),
+                    };
                     let mut one = vec![Tok::Word(vec![Part::Lit {
                         text: "export".into(),
                         quoted: false,
                     }])];
                     one.push(a.clone());
-                    st.skip(
-                        n,
-                        text,
-                        "`export NAME` without a value exports what is already there",
-                        &targets_of(&one),
-                    );
+                    st.skip(n, text, why, &targets_of(&one));
                     continue;
                 };
                 if name == "PATH" {
                     path_value(st, n, text, &value);
                     continue;
                 }
+                st.framework |= name.starts_with("ZSH");
                 let target = [env_target(&name)];
+                if matches!(
+                    name.as_str(),
+                    "path" | "manpath" | "cdpath" | "fpath" | "mailpath" | "module_path"
+                ) {
+                    st.skip(
+                        n,
+                        text,
+                        format!(
+                            "`{}` is tied to `{}` by zsh (set that one; arrays are not imported)",
+                            esc(&name),
+                            name.to_ascii_uppercase()
+                        ),
+                        &target,
+                    );
+                    continue;
+                }
                 if MANAGED_ENV.contains(&name.as_str()) || name.starts_with("ZSH") {
                     st.skip(
                         n,
@@ -2112,7 +2191,8 @@ fn path_value(st: &mut State, n: usize, text: &str, value: &Word) {
                         elems.push(Vec::new());
                     }
                     first = false;
-                    if !piece.is_empty() {
+                    // an empty quoted piece is kept: `''~/x` is not a tilde word
+                    if !piece.is_empty() || (t.is_empty() && *quoted) {
                         elems.last_mut().unwrap().push(Part::Lit {
                             text: piece.to_string(),
                             quoted: *quoted,
@@ -2193,6 +2273,18 @@ fn path_elements(st: &mut State, n: usize, text: &str, elems: &[Word], var: &str
             return;
         }
         match literal(&home_to_tilde(e), "a PATH entry") {
+            Ok(d) if !(d.starts_with('/') || d == "~" || d.starts_with("~/")) => {
+                st.skip(
+                    n,
+                    text,
+                    format!(
+                        "the relative PATH entry `{}` depends on the current directory",
+                        esc(&d)
+                    ),
+                    &[],
+                );
+                return;
+            }
             Ok(d) => dirs.push(d),
             Err(why) => {
                 st.skip(n, text, why, &[]);
@@ -2276,6 +2368,14 @@ fn setopt(st: &mut State, n: usize, text: &str, on: bool, args: &[Tok]) {
 /// At most this many skipped lines are listed (the count is always given).
 pub const MAX_LISTED: usize = 500;
 
+/// How much of a skipped line is shown next to the reason.
+const SNIPPET: usize = 60;
+
+/// "1 entry", "2 entries".
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 /// A TOML basic string.
 fn toml_str(s: &str) -> String {
     let mut o = String::from("\"");
@@ -2299,6 +2399,11 @@ pub fn render(imp: &Import, source: &str) -> String {
         esc(source).replace('\n', " ")
     ));
     s.push_str("# oxsh does not read this file: copy what you want into ~/.oxshrc.\n");
+    if imp.framework {
+        s.push_str(
+            "# This looks like an oh-my-zsh style setup: plugins, themes and what they define are not translated.\n",
+        );
+    }
     if let Some(l) = imp.stopped_at {
         s.push_str(&format!(
             "# The file was not read past line {l}; what comes after may change what is here.\n"
@@ -2346,11 +2451,22 @@ pub fn render(imp: &Import, source: &str) -> String {
     }
     if !imp.skipped.is_empty() {
         s.push_str(&format!(
-            "\n# Skipped ({} lines, not imported):\n",
-            imp.skipped.len()
+            "\n# Skipped ({}, not imported):\n",
+            plural(imp.skipped.len(), "entry", "entries")
         ));
-        for (l, _, why) in imp.skipped.iter().take(MAX_LISTED) {
-            s.push_str(&format!("#   line {l}: {}\n", esc(why).replace('\n', " ")));
+        for (l, text, why) in imp.skipped.iter().take(MAX_LISTED) {
+            let why = esc(why).replace('\n', " ");
+            if text.is_empty() {
+                s.push_str(&format!("#   line {l}: {why}\n"));
+            } else {
+                let snippet: String = text.chars().take(SNIPPET).collect();
+                let more = if text.chars().count() > SNIPPET {
+                    "..."
+                } else {
+                    ""
+                };
+                s.push_str(&format!("#   line {l}: {why} | {snippet}{more}\n"));
+            }
         }
         if imp.skipped.len() > MAX_LISTED {
             s.push_str(&format!(
@@ -2456,7 +2572,23 @@ pub fn read_rc(path: &Path) -> Result<Vec<u8>, String> {
 /// leaves either the old file or the new one, never a part (I5).
 /// Returns the backup's path, if there was a file to back up.
 pub fn write_target(target: &Path, text: &str, stamp: &str) -> Result<Option<PathBuf>, String> {
+    write_target_with(target, text, stamp, &mut || {})
+}
+
+/// [`write_target`] with a hook that runs after the temporary file is complete
+/// and before it is renamed (the window an interrupt must not leave a file in).
+/// SIGINT and SIGQUIT are held for the whole call, as in `--set-login-shell`
+/// (the same guard): Ctrl-C then waits for the rename instead of leaving a
+/// `.tmp.` file behind. SIGTERM, SIGHUP and SIGKILL are not held; they can
+/// leave the temporary file, never a partial target.
+fn write_target_with(
+    target: &Path,
+    text: &str,
+    stamp: &str,
+    between: &mut dyn FnMut(),
+) -> Result<Option<PathBuf>, String> {
     use std::io::{ErrorKind, Write};
+    let _hold = crate::setlogin::interrupt_guard::Guard::new();
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let backup = match std::fs::symlink_metadata(target) {
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -2524,6 +2656,7 @@ pub fn write_target(target: &Path, text: &str, stamp: &str) -> Result<Option<Pat
         let _ = std::fs::remove_file(&tmp_path); // created by this call
         return Err(format!("writing failed, nothing replaced: {e}"));
     }
+    between();
     if let Err(e) = std::fs::rename(&tmp_path, target) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("cannot move the new file into place: {e}"));
@@ -2564,8 +2697,24 @@ fn confirm(input: &mut dyn std::io::BufRead, out: &mut dyn std::io::Write, targe
     }
 }
 
+/// Remembers whether any write failed (a closed pipe, a full disk).
+struct Tracked<'a> {
+    inner: &'a mut dyn std::io::Write,
+    failed: bool,
+}
+
+impl std::io::Write for Tracked<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf).inspect_err(|_| self.failed = true)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush().inspect_err(|_| self.failed = true)
+    }
+}
+
 /// The whole command with its environment injected. `answer` is `Some` only
-/// when standard input is a terminal.
+/// when standard input is a terminal. If standard output cannot be written the
+/// preview was not seen: nothing is written to disk and the exit status is 1.
 pub fn run_with(
     home: Option<&Path>,
     opts: &Opts,
@@ -2574,6 +2723,30 @@ pub fn run_with(
     err: &mut dyn std::io::Write,
     stamp: &str,
 ) -> i32 {
+    let mut out = Tracked {
+        inner: out,
+        failed: false,
+    };
+    let rc = run_steps(home, opts, answer, &mut out, err, stamp);
+    if rc == 0 && out.failed {
+        wl!(
+            err,
+            "oxsh: --import-zsh: standard output could not be written; the result may be incomplete"
+        );
+        return 1;
+    }
+    rc
+}
+
+fn run_steps(
+    home: Option<&Path>,
+    opts: &Opts,
+    answer: Option<&mut dyn std::io::BufRead>,
+    out: &mut Tracked,
+    err: &mut dyn std::io::Write,
+    stamp: &str,
+) -> i32 {
+    use std::io::Write as _;
     let Some(home) = home else {
         wl!(err, "oxsh: --import-zsh: cannot find the home directory");
         return 1;
@@ -2608,13 +2781,22 @@ pub fn run_with(
     wl!(out, "");
     wl!(
         out,
-        "{} item(s) imported, {} line(s) skipped.",
-        imp.imported.len(),
-        imp.skipped.len()
+        "{} imported, {} skipped.",
+        plural(imp.count(), "item", "items"),
+        plural(imp.skipped.len(), "entry", "entries")
     );
-    if imp.imported.is_empty() {
+    if imp.count() == 0 {
         wl!(out, "Nothing to import; nothing written.");
         return 0;
+    }
+    // a preview that could not be shown is not a preview: write nothing
+    let _ = out.flush();
+    if out.failed {
+        wl!(
+            err,
+            "oxsh: --import-zsh: standard output could not be written; nothing written"
+        );
+        return 1;
     }
     let go = if opts.write {
         true
@@ -3495,7 +3677,7 @@ mod tests {
             "{}",
             &text[text.len() - 200..]
         );
-        assert!(text.contains(&format!("# Skipped ({n} lines")));
+        assert!(text.contains(&format!("# Skipped ({n} entries")));
     }
 
     #[test]
@@ -3969,5 +4151,297 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    // ── round 1 (PR #50): the cheap non-blockers ──
+
+    #[test]
+    fn a_quoted_prefix_does_not_hide_a_tilde() {
+        for src in [
+            "PATH=''~/x:$PATH",
+            "PATH=\"\"~/x:$PATH",
+            "PATH='~/x':$PATH",
+            "PATH=\"~/x\":$PATH",
+            "export PATH=''~/x:$PATH",
+            "path=(''~/x $path)",
+        ] {
+            let imp = t(src);
+            assert!(imp.prepend.is_empty(), "{src}: {imp:?}");
+            assert!(
+                skipped_line(&imp, 1).unwrap().contains("`~`"),
+                "{src}: {imp:?}"
+            );
+        }
+        for src in ["export A=''~/x", "export A='~/x'", "export A=\"\"~"] {
+            let imp = t(src);
+            assert!(imp.env.is_empty(), "{src}: {imp:?}");
+            assert!(
+                skipped_line(&imp, 1).unwrap().contains("`~`"),
+                "{src}: {imp:?}"
+            );
+        }
+        // an unquoted leading `~` is still fine
+        assert_eq!(t("PATH=~/x:$PATH").prepend, vec!["~/x"]);
+        assert_eq!(t("export A=~/x").env["A"], "~/x");
+    }
+
+    #[test]
+    fn relative_path_entries_are_skipped() {
+        for src in [
+            "PATH=.:$PATH",
+            "PATH=./bin:$PATH",
+            "PATH=bin:$PATH",
+            "PATH=..:$PATH",
+            "PATH=../x:$PATH",
+            "PATH=/a:bin:$PATH",
+            "path=(. $path)",
+            "export PATH=\"bin:$PATH\"",
+        ] {
+            let imp = t(src);
+            assert!(imp.prepend.is_empty(), "{src}: {imp:?}");
+            assert!(
+                skipped_line(&imp, 1)
+                    .unwrap()
+                    .contains("relative PATH entry"),
+                "{src}"
+            );
+        }
+        assert_eq!(t("PATH=~:/a:$PATH").prepend, vec!["~", "/a"]);
+        assert_eq!(t("PATH=$HOME:$PATH").prepend, vec!["~"]);
+    }
+
+    #[test]
+    fn lowercase_tied_names_are_not_exported() {
+        for name in [
+            "path",
+            "manpath",
+            "cdpath",
+            "fpath",
+            "mailpath",
+            "module_path",
+        ] {
+            let imp = t(&format!("export {name}=/x\n"));
+            assert!(imp.env.is_empty(), "{name}: {imp:?}");
+            assert!(skipped_line(&imp, 1).unwrap().contains("tied"), "{name}");
+        }
+        // and they drop the variable they are tied to
+        let imp = t("export MANPATH=/m\nexport manpath=/x\n");
+        assert!(imp.env.is_empty(), "{imp:?}");
+        assert_eq!(t("export Path=/x\n").env["Path"], "/x");
+    }
+
+    #[test]
+    fn alias_bodies_with_an_assignment_or_a_percent_are_skipped() {
+        for (src, why) in [
+            ("alias a='FOO=bar cmd'", "assignment"),
+            ("alias a='X=1'", "assignment"),
+            ("alias a='_x1=y z'", "assignment"),
+            ("alias a='date +%Y'", "`%`"),
+            ("alias a='fg %1'", "`%`"),
+            ("alias a=%1", "`%`"),
+        ] {
+            let imp = t(src);
+            assert!(imp.aliases.is_empty(), "{src}: {imp:?}");
+            assert!(skipped_line(&imp, 1).unwrap().contains(why), "{src}");
+        }
+        // an `=` after the first word is fine
+        assert_eq!(
+            t("alias a='ls --color=auto'").aliases["a"],
+            "ls --color=auto"
+        );
+        assert_eq!(t("alias a='cmd A=1'").aliases["a"], "cmd A=1");
+        assert_eq!(t("alias a='=x'\n").aliases.len(), 0);
+    }
+
+    #[test]
+    fn every_skipped_entry_shows_a_short_escaped_snippet() {
+        let imp = translate(
+            b"alias bad='rm -rf $(pwd)'\nexport T=\x1b[31m$(x)\nalias long='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa $x'\n",
+        );
+        let text = render(&imp, "t");
+        assert!(text.contains("#   line 1: "), "{text}");
+        assert!(text.contains("| alias bad='rm -rf $(pwd)'"), "{text}");
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(
+            text.contains("| export T=\\x1b") || text.contains("| export T=\\u{1b}"),
+            "{text}"
+        );
+        // cut at 60 characters
+        assert!(text.contains("aaaaaaaaaaa..."), "{text}");
+        assert!(!text.contains("aaaa $x"), "{text}");
+        // every skipped line of the file ends in the comment block, one line each
+        let block = text.split("# Skipped").nth(1).unwrap();
+        assert_eq!(
+            block.lines().filter(|l| l.starts_with("#   line ")).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn counts_are_worded_right() {
+        let one = render(&t("alias a=$x\n"), "t");
+        assert!(one.contains("# Skipped (1 entry, not imported)"), "{one}");
+        let two = render(&t("alias a=$x\nalias b=$x\n"), "t");
+        assert!(two.contains("# Skipped (2 entries, not imported)"), "{two}");
+        assert_eq!(plural(1, "item", "items"), "1 item");
+        assert_eq!(plural(0, "item", "items"), "0 items");
+        assert_eq!(plural(2, "entry", "entries"), "2 entries");
+        // the command's summary counts what is in the output, not what was
+        // translated and dropped later
+        let home = tmp("count");
+        std::fs::write(
+            home.join(".zshrc"),
+            "alias a=b\nalias a=$x\nexport B=1\nalias c=d\n",
+        )
+        .unwrap();
+        let (rc, out, _) = run(
+            &home,
+            Opts {
+                from: None,
+                write: false,
+            },
+            None,
+        );
+        assert_eq!(rc, 0);
+        assert!(
+            out.contains("2 items imported, 2 entries skipped."),
+            "{out}"
+        );
+        std::fs::write(home.join(".zshrc"), "alias a=b\n").unwrap();
+        let (_, out, _) = run(
+            &home,
+            Opts {
+                from: None,
+                write: false,
+            },
+            None,
+        );
+        assert!(out.contains("1 item imported, 0 entries skipped."), "{out}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_bad_exported_name_gets_its_own_reason() {
+        for (src, why) in [
+            ("export 1BAD=x", "not a valid variable name"),
+            ("export A-B=x", "not a valid variable name"),
+            ("export A.B=x", "not a valid variable name"),
+            ("export 9=1", "not a valid variable name"),
+            ("export A+=x", "append"),
+            ("export A[1]=x", "element assignment"),
+            ("export A", "without a value"),
+            ("export \"A\"", "without a value"),
+        ] {
+            let imp = t(src);
+            assert!(imp.env.is_empty(), "{src}");
+            let w = skipped_line(&imp, 1).unwrap();
+            assert!(w.contains(why), "{src}: {w}");
+        }
+    }
+
+    #[test]
+    fn an_oh_my_zsh_style_file_gets_a_hint() {
+        for src in [
+            "source $ZSH/oh-my-zsh.sh\n",
+            ". ~/.x\n",
+            "export ZSH=\"$HOME/.oh-my-zsh\"\n",
+            "ZSH_THEME=robbyrussell\n",
+            "plugins=(git z)\nalias a=b\n",
+        ] {
+            let imp = t(src);
+            assert!(imp.framework, "{src}");
+            assert!(render(&imp, "t").contains("oh-my-zsh style setup"), "{src}");
+        }
+        for src in ["alias a=b\n", "eval x\n", "export Z=1\n"] {
+            assert!(!t(src).framework, "{src}");
+            assert!(!render(&t(src), "t").contains("oh-my-zsh"), "{src}");
+        }
+    }
+
+    /// Standard output that cannot be written means the preview was not seen:
+    /// nothing is written and the status is 1.
+    #[test]
+    fn a_failing_standard_output_is_an_error_and_writes_nothing() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+        }
+        let home = tmp("broken");
+        std::fs::write(home.join(".zshrc"), "alias a=b\n").unwrap();
+        for write in [true, false] {
+            let mut err = Vec::new();
+            let mut yes = std::io::Cursor::new(b"y\n".to_vec());
+            let ans: Option<&mut dyn std::io::BufRead> = if write { None } else { Some(&mut yes) };
+            let rc = run_with(
+                Some(&home),
+                &Opts { from: None, write },
+                ans,
+                &mut Broken,
+                &mut err,
+                "S",
+            );
+            assert_eq!(rc, 1, "write={write}");
+            assert!(String::from_utf8_lossy(&err).contains("standard output"));
+            assert!(!home.join(TARGET_NAME).exists(), "write={write}");
+        }
+        // a preview with nothing to import also reports the failure
+        std::fs::write(home.join(".zshrc"), "# nothing\n").unwrap();
+        let rc = run_with(
+            Some(&home),
+            &Opts {
+                from: None,
+                write: true,
+            },
+            None,
+            &mut Broken,
+            &mut Vec::new(),
+            "S",
+        );
+        assert_eq!(rc, 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Ctrl-C during the temp-create-to-rename window must not leave a
+    /// temporary file or a partial target: the signal is held until the
+    /// rename is done.
+    #[test]
+    fn an_interrupt_in_the_write_window_is_held() {
+        use crate::setlogin::interrupt_guard as ig;
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+            fn getpid() -> i32;
+        }
+        let _turn = ig::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (old2, old3) = (ig::set(2, 0), ig::set(3, 0));
+        let d = tmp("sigint");
+        let target = d.join(TARGET_NAME);
+        std::fs::write(&target, "old\n").unwrap();
+        let mut saw = (0usize, 0usize);
+        let r = write_target_with(&target, "new\n", "S", &mut || {
+            saw = (ig::current(2), ig::current(3));
+            assert_ne!(saw.0, 0, "SIGINT is still the default in the window");
+            assert_ne!(saw.1, 0, "SIGQUIT is still the default in the window");
+            // SAFETY: signals this process; the handler installed by the guard does nothing
+            unsafe { kill(getpid(), 2) };
+        });
+        let (after2, after3) = (ig::current(2), ig::current(3));
+        ig::set(2, old2);
+        ig::set(3, old3);
+        assert!(r.is_ok(), "{r:?}");
+        // the guard is gone afterwards
+        assert_eq!((after2, after3), (0, 0));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains(".tmp.")), "{names:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

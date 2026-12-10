@@ -173,3 +173,54 @@ fn from_and_write_alone_name_the_missing_import_zsh() {
     assert!(!h.join(TARGET).exists());
     let _ = std::fs::remove_dir_all(&h);
 }
+
+/// Round 1 (PR #50): a function body on the line after its header is code that
+/// only runs when the function is called, and a skipped later line that may
+/// change a name drops the earlier value; both end to end, nothing is run.
+#[test]
+fn function_bodies_and_later_changes_are_not_imported() {
+    let h = home("fnbody");
+    std::fs::write(
+        h.join(".zshrc"),
+        "f()\nalias zz=b\nfunction g\nexport ZZ=1\nh()\nPATH=/zz:$PATH\n\
+         alias gs='git status'\nunalias -a\nexport A=1\n(( A = 2 ))\nalias ok=ls\n",
+    )
+    .unwrap();
+    let o = oxsh(&h, &["--import-zsh", "--write"]);
+    assert_eq!(o.status.code(), Some(0));
+    let w = std::fs::read_to_string(h.join(TARGET)).unwrap();
+    assert!(w.contains("\"ok\" = \"ls\""), "{w}");
+    for gone in ["\"zz\" =", "\"ZZ\" =", "\"/zz\"", "\"gs\" =", "\"A\" ="] {
+        assert!(!w.contains(gone), "{gone}: {w}");
+    }
+    assert!(w.contains("alias gs: dropped, line 8 changes it"), "{w}");
+    assert!(w.contains("| alias zz=b"), "{w}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// Standard output that cannot be written (a full disk) means the preview was
+/// not seen: exit 1 and nothing written, even with `--write`.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unwritable_standard_output_writes_nothing() {
+    let h = home("devfull");
+    std::fs::write(h.join(".zshrc"), "alias a=b\n").unwrap();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .args(["--import-zsh", "--write"])
+        .env_clear()
+        .env("HOME", &h)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(&h)
+        .stdin(Stdio::null())
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("standard output"));
+    assert!(!h.join(TARGET).exists());
+    let _ = std::fs::remove_dir_all(&h);
+}
