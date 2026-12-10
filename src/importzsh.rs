@@ -1466,10 +1466,22 @@ fn follow(
         let top = stack.last().copied();
         let in_case = top == Some(Block::Case);
         // `name()` at a command position
-        let paren_header = at_cmd
-            && matches!(toks[i], Tok::Word(_))
-            && matches!(toks.get(i + 1), Some(Tok::Op("(")))
-            && matches!(toks.get(i + 2), Some(Tok::Op(")")));
+        // `()` right after this word, or after later words of the same simple
+        // command (`f g()`, `f g h ()`, `'f' g()`, `noglob f()`)
+        let paren_header = at_cmd && matches!(toks[i], Tok::Word(_)) && {
+            let mut j = i;
+            let mut found = false;
+            while matches!(toks.get(j), Some(Tok::Word(_))) {
+                if matches!(toks.get(j + 1), Some(Tok::Op("(")))
+                    && matches!(toks.get(j + 2), Some(Tok::Op(")")))
+                {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            found
+        };
         let keyword_header = at_cmd && plain(&toks[i]) == Some("function");
         if paren_header || keyword_header {
             // skip the header: `function [-T] name ...`, `name ... ()`, `function name ... ()`
@@ -4133,6 +4145,46 @@ mod tests {
         let imp = t("f() \u{202e}x\n");
         let text = render(&imp, "t");
         assert!(!text.contains('\u{202e}'), "{text:?}");
+    }
+
+    #[test]
+    fn multi_name_and_precommand_function_headers_take_the_next_command_as_body() {
+        // checked against zsh 5.9.2: only `ok` is defined at top level
+        for src in [
+            "f g()\nalias zz=b\nalias ok=ls\n",
+            "f g ()\nalias zz=b\nalias ok=ls\n",
+            "f g ();\nalias zz=b\nalias ok=ls\n",
+            "f g h ()\nalias zz=b\nalias ok=ls\n",
+            "'f' g()\nalias zz=b\nalias ok=ls\n",
+            "noglob f()\nalias zz=b\nalias ok=ls\n",
+            "nocorrect f()\nalias zz=b\nalias ok=ls\n",
+            "noglob f g()\nalias zz=b\nalias ok=ls\n",
+            "command f()\nalias zz=b\nalias ok=ls\n",
+            "exec f()\nalias zz=b\nalias ok=ls\n",
+            // a `;` after `()` is a term
+            "f g();\nalias zz=b\nalias ok=ls\n",
+            "f g () ;\n;\nalias zz=b\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert_eq!(
+                imp.aliases.keys().collect::<Vec<_>>(),
+                ["ok"],
+                "{src:?}: {imp:?}"
+            );
+        }
+        // the body on the same line: the next line is top level
+        for src in [
+            "f g() alias zz=b\nalias ok=ls\n",
+            "f g () ; alias zz=b\nalias ok=ls\n",
+            "noglob f() alias zz=b\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert_eq!(
+                imp.aliases.keys().collect::<Vec<_>>(),
+                ["ok"],
+                "{src:?}: {imp:?}"
+            );
+        }
     }
 
     #[test]
