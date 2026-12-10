@@ -4139,6 +4139,51 @@ mod tests {
     }
 
     #[test]
+    fn line_separators_and_tag_characters_are_escaped_everywhere() {
+        // U+2028 LINE SEPARATOR, U+2029 PARAGRAPH SEPARATOR
+        let imp = t("export T='a\u{2028}b\u{2029}c'\n");
+        let text = render(&imp, "t");
+        assert!(
+            !text.contains('\u{2028}') && !text.contains('\u{2029}'),
+            "{text:?}"
+        );
+        assert!(
+            text.contains("\\u2028") && text.contains("\\u2029"),
+            "{text}"
+        );
+        rt(&imp);
+        // tag characters U+E0020..U+E007F (in a TOML value)
+        let imp = t("export T='a\u{e0041}b\u{e007f}c'\n");
+        let text = render(&imp, "t");
+        assert!(
+            !text.contains('\u{e0041}') && !text.contains('\u{e007f}'),
+            "{text:?}"
+        );
+        assert!(text.contains("\\U000E0041"), "{text}");
+        rt(&imp);
+        // `doctor::esc` covers them in the preview header and in skipped-line snippets
+        for c in ['\u{2028}', '\u{2029}', '\u{e0041}', '\u{200b}', '\u{feff}'] {
+            let e = crate::doctor::esc(&format!("x{c}y"));
+            assert!(!e.contains(c), "{c:?}: {e:?}");
+            assert!(e.contains("\\u{"), "{c:?}: {e:?}");
+        }
+        // skipped-line snippet
+        let imp = t("f() \u{2028}x\u{e0041}\n");
+        let text = render(&imp, "t");
+        assert!(
+            !text.contains('\u{2028}') && !text.contains('\u{e0041}'),
+            "{text:?}"
+        );
+        assert!(text.contains("| f() \\u{2028}x\\u{e0041}"), "{text}");
+        // source name in the preview header
+        let text = render(&t("alias a=b\n"), "a\u{2029}b\u{e0041}");
+        assert!(
+            !text.contains('\u{2029}') && !text.contains('\u{e0041}'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
     fn multi_name_and_precommand_function_headers_take_the_next_command_as_body() {
         // checked against zsh 5.9.2: only `ok` is defined at top level
         for src in [
