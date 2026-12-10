@@ -263,3 +263,105 @@ fn standard_output_to_dev_null_still_writes() {
         let _ = std::fs::remove_dir_all(&h);
     }
 }
+
+/// I3: no input makes `--import-zsh` run forever. Function headers after a
+/// `{` (and other odd headers) once looped; each input runs in its own process
+/// and the test fails if one takes more than 5 seconds.
+#[test]
+fn odd_function_headers_never_hang() {
+    let inputs: &[&str] = &[
+        "{ f()\n}\n",
+        "{ f()\nalias zz=b\n}\n",
+        "{ f() { :; }\n}\n",
+        "{ f g()\n}\n",
+        "{ f g() { :; }\n}\n",
+        "{\nf()\n}\nalias ok=ls\n",
+        "( f()\n)\n",
+        "} f()\n",
+        "{ function f\n}\n",
+        "{ f >x g()\n}\n",
+        "f >x g()\nalias zz=b\nalias ok=ls\n",
+        "f <(x) g()\nalias ok=ls\n",
+        "function\n",
+        "function {\n",
+        "f ()\n",
+        "()\n",
+        "f (\n",
+        "repeat\n",
+        "repeat 3\n",
+    ];
+    for (n, src) in inputs.iter().enumerate() {
+        let h = home(&format!("hang{n}"));
+        let rc = h.join("z");
+        std::fs::write(&rc, src).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+            .args(["--import-zsh", "--from"])
+            .arg(&rc)
+            .env_clear()
+            .env("HOME", &h)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&h)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let status = status.unwrap_or_else(|| panic!("hang (more than 5 s) on {src:?}"));
+        assert_eq!(status.code(), Some(0), "{src:?}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}
+
+/// The body on the next line is never imported as top-level code, whatever
+/// sits between the names and `()` (checked against zsh 5.9.2 by hand).
+#[test]
+fn function_headers_with_redirections_do_not_leak_the_body() {
+    for (n, header) in [
+        "f >x g()",
+        "f 2>/dev/null g()",
+        "f <x g()",
+        "f >>x g()",
+        "f >| x g()",
+        "f <<<x g()",
+        "f {v}>x g()",
+        "f <>x g()",
+        "f >x g h()",
+        "f >x ()",
+        "noglob f()",
+        "f g h ()",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let h = home(&format!("leak{n}"));
+        let rc = h.join("z");
+        std::fs::write(&rc, format!("{header}\nalias zz=b\nalias ok=ls\n")).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+            .args(["--import-zsh", "--from"])
+            .arg(&rc)
+            .env_clear()
+            .env("HOME", &h)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&h)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{header}");
+        assert!(out.contains("\"ok\" = \"ls\""), "{header}: {out}");
+        assert!(!out.contains("\"zz\" = "), "{header}: {out}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}

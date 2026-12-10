@@ -1466,52 +1466,26 @@ fn follow(
         let top = stack.last().copied();
         let in_case = top == Some(Block::Case);
         // `name()` at a command position
-        // `()` right after this word, or after later words of the same simple
-        // command (`f g()`, `f g h ()`, `'f' g()`, `noglob f()`)
-        let paren_header = at_cmd && matches!(toks[i], Tok::Word(_)) && {
-            let mut j = i;
-            let mut found = false;
-            while matches!(toks.get(j), Some(Tok::Word(_))) {
-                if matches!(toks.get(j + 1), Some(Tok::Op("(")))
-                    && matches!(toks.get(j + 2), Some(Tok::Op(")")))
-                {
-                    found = true;
-                    break;
-                }
-                j += 1;
+        // A function header, recognised in one pass by `header_end`.
+        let header_to = if at_cmd && matches!(toks[i], Tok::Word(_)) {
+            if plain(&toks[i]) == Some("function") {
+                header_end(toks, i + 1, true)
+            } else if starts_block_or_brace(&toks[i]) {
+                None
+            } else {
+                header_end(toks, i, false)
             }
-            found
+        } else {
+            None
         };
-        let keyword_header = at_cmd && plain(&toks[i]) == Some("function");
-        if paren_header || keyword_header {
-            // skip the header: `function [-T] name ...`, `name ... ()`, `function name ... ()`
-            let mut j = i;
-            if keyword_header {
-                j += 1;
-                if plain_at(toks, j) == Some("-T") {
-                    j += 1;
-                }
-            }
-            while let Some(Tok::Word(w)) = toks.get(j)
-                && plain_word(w) != Some("{")
-            {
-                // a digit word that is the fd of a redirection ends the names
-                if plain_word(w).is_some_and(at_cmd_fd)
-                    && matches!(toks.get(j + 1), Some(Tok::Op(op)) if is_redirection(op))
-                {
-                    break;
-                }
-                j += 1;
-            }
-            if matches!(toks.get(j), Some(Tok::Op("(")))
-                && matches!(toks.get(j + 1), Some(Tok::Op(")")))
-            {
-                j += 2;
-            }
+        if let Some(end) = header_to {
             fn_pend = true;
             rep = 0;
             at_cmd = true;
-            i = j;
+            // `header_end` returns past at least the first token, so the loop
+            // always moves forward; the guard keeps it so if that ever breaks.
+            debug_assert!(end > i, "function header made no progress at token {i}");
+            i = end.max(i + 1);
             continue;
         }
         match &toks[i] {
@@ -1639,6 +1613,89 @@ fn follow(
     })
 }
 
+/// A word that opens or closes block structure, or starts a compound command,
+/// is never part of a function header (precommands such as `time`, `!`,
+/// `nocorrect`, `noglob` and `command` are not in this list: `time f()` defines `f`).
+fn starts_block_or_brace(t: &Tok) -> bool {
+    matches!(
+        plain(t),
+        Some(
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "case"
+                | "esac"
+                | "for"
+                | "while"
+                | "until"
+                | "do"
+                | "done"
+                | "select"
+                | "repeat"
+                | "foreach"
+                | "end"
+                | "{"
+                | "}"
+                | "[["
+        )
+    )
+}
+
+/// One pass over the tokens of a simple command that may be a function header:
+/// `name ... () `, or, for `function` (`keyword`), `[-T] name ...`, with
+/// redirections (an operator and its target word) allowed between the words
+/// (`f >x g()`, `f 2>/dev/null g()`, `function f >x`).
+///
+/// Returns the index just past the header (past the `()` if there is one), or
+/// `None` if this is not a header. Only words and redirections are accepted
+/// before `()`; any other token (an operator, a newline, an array assignment, a
+/// `(` that is not `()`) ends the scan. Structural guarantee: every iteration
+/// consumes at least one token (`j` grows) or leaves the loop, and a returned
+/// `Some(end)` always has `end > from`, except for `function` without names
+/// (`end == from`, and the caller's `from` is already past `function`).
+///
+/// Fail closed: a `{` inside the names is taken as a name (over-skips); for
+/// `function`, a `{` word is the body's opening brace and ends the names.
+/// Process substitution (`<(`, `>(`) is not a redirection target here: it ends
+/// the scan, so no header is found (residual: the next line is then not
+/// recognised as a body).
+fn header_end(toks: &[Tok], from: usize, keyword: bool) -> Option<usize> {
+    let mut j = from;
+    if keyword && matches!(toks.get(j).and_then(plain), Some("-T")) {
+        j += 1;
+    }
+    while j < toks.len() {
+        let before = j;
+        match &toks[j] {
+            Tok::Word(w) => {
+                if keyword && plain_word(w) == Some("{") {
+                    break;
+                }
+                j += 1;
+            }
+            Tok::Op(op) if is_redirection(op) && !matches!(*op, "<(" | ">(") => {
+                // the operator and its target word
+                j += 1;
+                if matches!(toks.get(j), Some(Tok::Word(_))) {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            Tok::Op("(") if matches!(toks.get(j + 1), Some(Tok::Op(")"))) => {
+                return Some(j + 2);
+            }
+            _ => break,
+        }
+        debug_assert!(j > before, "header scan made no progress");
+        if j <= before {
+            break;
+        }
+    }
+    if keyword { Some(j) } else { None }
+}
+
 fn plain_word(w: &Word) -> Option<&str> {
     match w.as_slice() {
         [
@@ -1649,10 +1706,6 @@ fn plain_word(w: &Word) -> Option<&str> {
         ] => Some(text),
         _ => None,
     }
-}
-
-fn plain_at(toks: &[Tok], i: usize) -> Option<&str> {
-    toks.get(i).and_then(plain)
 }
 
 /// A word of digits only (a possible file-descriptor prefix).
@@ -1865,8 +1918,11 @@ pub fn translate(input: &[u8]) -> Import {
         }
         // The command after a function header is its body, whatever it is.
         let body_of = if was_empty { fn_pending.take() } else { None };
+        // (a header inside an open block: that block's lines are skipped as a
+        // whole, so nothing is pending afterwards)
         if let Some(h) = header
             && was_empty
+            && stack.is_empty()
         {
             fn_pending = Some((buf_start, h));
         }
@@ -4217,6 +4273,131 @@ mod tests {
                 ["ok"],
                 "{src:?}: {imp:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_redirection_between_the_names_and_the_parens_keeps_the_body_pending() {
+        // zsh 5.9.2 (bwrap): `functions` shows these define functions whose
+        // body is the next line; only `ok` is an alias at top level
+        for h in [
+            "f >x g()",
+            "f 2>/dev/null g()",
+            "f <x g()",
+            "f >>x g()",
+            "f >| x g()",
+            "f <<<x g()",
+            "f {v}>x g()",
+            "f <>x g()",
+            "f >x g h()",
+            "f >x ()",
+            "f g >x ()",
+            "f >x g ();",
+        ] {
+            let src = format!("{h}\nalias zz=b\nalias ok=ls\n");
+            let imp = t(&src);
+            assert_eq!(
+                imp.aliases.keys().collect::<Vec<_>>(),
+                ["ok"],
+                "{src:?}: {imp:?}"
+            );
+            assert!(imp.stopped_at.is_none(), "{src:?}: {imp:?}");
+        }
+        // a plain command with a redirection is not a header
+        let imp = t("f >x\nalias ok=ls\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"]);
+        // `function` with a redirection: the next line is skipped (fail closed;
+        // zsh runs it at top level)
+        for h in ["function f >x", "function f 2>/dev/null g"] {
+            let imp = t(&format!("{h}\nalias zz=b\nalias ok=ls\n"));
+            assert!(!imp.aliases.contains_key("zz"), "{h}: {imp:?}");
+        }
+    }
+
+    #[test]
+    fn a_brace_or_block_word_before_a_header_neither_hangs_nor_leaks() {
+        // each of these used to loop forever (round 3); the call returning is
+        // the test. In zsh the first two are parse errors; the rest run `ok`.
+        for src in [
+            "{ f()\n}\nalias ok=ls\n",
+            "{ f()\nalias zz=b\n}\nalias ok=ls\n",
+            "{ f() { :; }\n}\nalias ok=ls\n",
+            "{ f g()\n}\nalias ok=ls\n",
+            "{ f g() { :; }\n}\nalias ok=ls\n",
+            "{\nf()\n}\nalias ok=ls\n",
+            "( f()\n)\nalias ok=ls\n",
+            "if true; then f()\nfi\nalias ok=ls\n",
+            "} f()\nalias ok=ls\n",
+            "{ function f\n}\nalias ok=ls\n",
+            "{ f >x g()\n}\nalias ok=ls\n",
+            "{ { f()\n} }\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("zz"), "{src:?}: {imp:?}");
+        }
+        // a header inside a block that is closed properly: the line after the
+        // block is top level again
+        let imp = t("{ f() { :; }\n}\nalias ok=ls\n");
+        assert_eq!(imp.aliases.keys().collect::<Vec<_>>(), ["ok"], "{imp:?}");
+        let imp = t("{ f()\nalias zz=b\n}\nalias ok=ls\n");
+        assert!(!imp.aliases.contains_key("zz"), "{imp:?}");
+    }
+
+    /// The header recognizer on its own: it only accepts words and
+    /// redirections before `()` and always moves forward.
+    #[test]
+    fn header_end_accepts_only_words_and_redirections_and_moves_forward() {
+        let lx = |s: &str| lex(s).ok().unwrap();
+        let end = |s: &str, kw: bool| {
+            let toks = lx(s);
+            header_end(&toks, if kw { 1 } else { 0 }, kw).map(|e| (e, toks.len()))
+        };
+        // found: the index is past the `()` and past the start
+        assert_eq!(end("f()", false), Some((3, 3)));
+        assert_eq!(end("f g h ()", false), Some((5, 5)));
+        assert_eq!(end("f >x g()", false), Some((6, 6)));
+        assert_eq!(end("f 2>/dev/null g()", false), Some((7, 7)));
+        assert_eq!(end("f() alias a=b", false), Some((3, 5)));
+        // `( )` with a space is a syntax error in zsh; here it is a header
+        // (the lexer does not tell them apart): fail closed
+        assert_eq!(end("f ( )", false), Some((3, 3)));
+        // not a header
+        for s in [
+            "f",
+            "f g",
+            "f >x",
+            "f > ",
+            "f;g()",
+            "f && g()",
+            "f | g()",
+            "f (g)",
+            "f <(x) g()",
+            "f a=(1) g()",
+            "f\ng()",
+        ] {
+            assert_eq!(end(s, false), None, "{s}");
+        }
+        // `function`: names and redirections up to a term or `{`
+        assert_eq!(end("function f", true), Some((2, 2)));
+        assert_eq!(end("function f g", true), Some((3, 3)));
+        assert_eq!(end("function f >x", true), Some((4, 4)));
+        assert_eq!(end("function -T f", true), Some((3, 3)));
+        assert_eq!(end("function f { :; }", true), Some((2, 6)));
+        assert_eq!(end("function f; g", true), Some((2, 4)));
+        assert_eq!(end("function", true), Some((1, 1)));
+        // every prefix of an adversarial token stream terminates and, if it
+        // finds a header, ends past `from`
+        let nasty = "f >x <<<y {v}>z g ( ) h () && ; ( ( ) ) <(a) >(b) function {";
+        let toks = lx(nasty);
+        for from in 0..=toks.len() {
+            for kw in [false, true] {
+                if let Some(e) = header_end(&toks, from, kw) {
+                    assert!(e >= from && e <= toks.len(), "{from} {kw} -> {e}");
+                    if !kw {
+                        assert!(e > from, "{from} -> {e}");
+                    }
+                }
+            }
         }
     }
 
