@@ -628,7 +628,10 @@ enum Target {
 struct State {
     aliases: BTreeMap<String, (String, usize)>,
     env: BTreeMap<String, (String, usize)>,
-    prepend: Vec<(String, usize)>,
+    /// One block per translated line, in file order; the last block goes first.
+    /// Kept as a log and flattened (with one set) in `finish`, so N lines cost
+    /// O(N), not O(N^2).
+    prepend: Vec<Vec<(String, usize)>>,
     opts: BTreeMap<&'static str, (bool, usize)>,
     imported: Vec<(usize, String)>,
     skipped: Vec<(usize, String, String)>,
@@ -711,7 +714,7 @@ impl State {
                 }
             }
             Target::Path => {
-                for (d, l) in std::mem::take(&mut self.prepend) {
+                for (d, l) in std::mem::take(&mut self.prepend).into_iter().flatten() {
                     self.skipped
                         .push((l, format!("PATH entry {}", esc(&d)), why("PATH entry")));
                 }
@@ -720,19 +723,34 @@ impl State {
     }
 
     fn add_prepend(&mut self, dirs: Vec<String>, line: usize) {
-        let mut new: Vec<(String, usize)> = dirs.into_iter().map(|d| (d, line)).collect();
-        new.extend(std::mem::take(&mut self.prepend));
+        self.prepend
+            .push(dirs.into_iter().map(|d| (d, line)).collect());
+    }
+
+    /// The directories, later lines first, each at its first (= latest) place.
+    fn flat_prepend(&mut self) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
-        new.retain(|(d, _)| seen.insert(d.clone()));
-        self.prepend = new;
+        let mut out = Vec::new();
+        for (d, _) in std::mem::take(&mut self.prepend)
+            .into_iter()
+            .rev()
+            .flatten()
+        {
+            if !seen.contains(&d) {
+                seen.insert(d.clone());
+                out.push(d);
+            }
+        }
+        out
     }
 
     fn finish(mut self) -> Import {
         self.skipped.sort_by_key(|s| s.0);
+        let prepend = self.flat_prepend();
         Import {
             aliases: self.aliases.into_iter().map(|(k, v)| (k, v.0)).collect(),
             env: self.env.into_iter().map(|(k, v)| (k, v.0)).collect(),
-            prepend: self.prepend.into_iter().map(|p| p.0).collect(),
+            prepend,
             auto_cd: self.opts.get("shell.auto_cd").map(|v| v.0),
             glob: self.opts.get("shell.glob").map(|v| v.0),
             ignore_dups: self.opts.get("history.ignore_dups").map(|v| v.0),
@@ -2697,5 +2715,260 @@ mod tests {
             "S",
         );
         assert_eq!(rc, 1);
+    }
+
+    // ── validator extra tests (PR #50 round 1; see reviews/validator-pr50-r1.md) ──
+
+    #[test]
+    fn v1_unsetopt_of_a_plain_name_turns_it_off() {
+        let imp = t("setopt autocd glob histignoredups\nunsetopt autocd glob histignoredups\n");
+        assert_eq!(
+            (imp.auto_cd, imp.glob, imp.ignore_dups),
+            (Some(false), Some(false), Some(false))
+        );
+        let imp = t("unsetopt autocd\nunsetopt glob\nunsetopt histignoredups\n");
+        assert_eq!(
+            (imp.auto_cd, imp.glob, imp.ignore_dups),
+            (Some(false), Some(false), Some(false))
+        );
+        // `no` prefix: negates once, twice cancels
+        let imp = t("setopt noautocd\nsetopt noglob\nsetopt nohistignoredups\n");
+        assert_eq!(
+            (imp.auto_cd, imp.glob, imp.ignore_dups),
+            (Some(false), Some(false), Some(false))
+        );
+        let imp = t("unsetopt noautocd\nunsetopt noglob\nunsetopt nohistignoredups\n");
+        assert_eq!(
+            (imp.auto_cd, imp.glob, imp.ignore_dups),
+            (Some(true), Some(true), Some(true))
+        );
+        rt(&imp);
+    }
+
+    #[test]
+    fn v2_bindkey_with_anything_else_is_not_the_mode_switch() {
+        for src in [
+            "bindkey -v x",
+            "bindkey -e -v",
+            "bindkey -v -v",
+            "bindkey -e '^R' foo",
+        ] {
+            let imp = t(src);
+            assert_eq!(imp.vi_mode, None, "{src}");
+            assert!(skipped_line(&imp, 1).is_some(), "{src}");
+        }
+        assert_eq!(t("bindkey -v").vi_mode, Some(true));
+        assert_eq!(t("bindkey -e").vi_mode, Some(false));
+    }
+
+    #[test]
+    fn v3_exported_names_follow_the_spec_pattern() {
+        for src in [
+            "export 1BAD=x",
+            "export A.B=x",
+            "export A-B=x",
+            "export A/B=x",
+            "export A+=x",
+            "export 9=1",
+        ] {
+            let imp = t(src);
+            assert!(imp.env.is_empty(), "{src}: {:?}", imp.env);
+            assert!(skipped_line(&imp, 1).is_some(), "{src}");
+        }
+        let imp = t("export _ok1=x\nexport a=1\nexport Z9_=2\n");
+        assert_eq!(imp.env.len(), 3, "{imp:?}");
+    }
+
+    #[test]
+    fn v4_alias_names_follow_the_spec_set() {
+        for src in [
+            "alias a/b=x",
+            "alias a:b=x",
+            "alias a^b=x",
+            "alias a=b c=d e/f=g",
+        ] {
+            let imp = t(src);
+            assert!(
+                !imp.aliases.contains_key("a/b")
+                    && !imp.aliases.contains_key("a:b")
+                    && !imp.aliases.contains_key("a^b")
+                    && !imp.aliases.contains_key("e/f"),
+                "{src}: {:?}",
+                imp.aliases
+            );
+            assert!(skipped_line(&imp, 1).is_some(), "{src}");
+        }
+        let imp = t("alias a.b,c+d@e%f-g=x\n");
+        assert_eq!(imp.aliases["a.b,c+d@e%f-g"], "x");
+    }
+
+    #[test]
+    fn v5_home_is_rewritten_only_at_the_start_and_before_a_slash() {
+        for src in [
+            "export A=${HOME}x",
+            "export A=\"${HOME}x\"",
+            "export A=x${HOME}",
+            "export A=${HOME}:/x",
+            "export A=\"$HOME\"x",
+        ] {
+            let imp = t(src);
+            assert!(imp.env.is_empty(), "{src}: {:?}", imp.env);
+        }
+        assert_eq!(t("export A=$HOME").env["A"], "~");
+        assert_eq!(t("export A=${HOME}/x").env["A"], "~/x");
+        assert_eq!(t("export A=\"$HOME/x\"").env["A"], "~/x");
+    }
+
+    #[test]
+    fn v6_a_tilde_inside_a_word_is_skipped() {
+        for src in ["export A=a~", "export A=a~/x", "alias a=b~", "alias a=b~/x"] {
+            let imp = t(src);
+            assert!(imp.env.is_empty() && imp.aliases.is_empty(), "{src}");
+            assert!(
+                skipped_line(&imp, 1).unwrap().contains("`~`"),
+                "{src}: {:?}",
+                imp.skipped
+            );
+        }
+    }
+
+    #[test]
+    fn v7_verify_rejects_text_that_does_not_read_back_as_the_translation() {
+        let imp = t(
+            "alias a=b\nexport E=1\nexport PATH=/p:$PATH\nsetopt autocd\nunsetopt glob\n\
+             unsetopt histignoredups\nbindkey -v\n",
+        );
+        let good = render(&imp, "x");
+        assert!(verify(&imp, &good).is_ok(), "{good}");
+        for (from, to) in [
+            ("\"a\" = \"b\"", "\"a\" = \"c\""),
+            ("\"E\" = \"1\"", "\"E\" = \"2\""),
+            ("\"/p\"", "\"/q\""),
+            ("auto_cd = true", "auto_cd = false"),
+            ("glob = false", "glob = true"),
+            ("ignore_dups = false", "ignore_dups = true"),
+            ("vi_mode = true", "vi_mode = false"),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good, "{from}");
+            assert!(verify(&imp, &bad).is_err(), "{from} -> {to}");
+        }
+        // an extra entry, and text that is not TOML
+        let extra = good.replacen("[aliases]\n", "[aliases]\n\"zz\" = \"1\"\n", 1);
+        assert!(verify(&imp, &extra).is_err());
+        let extra = good.replacen("[env]\n", "[env]\n\"ZZ\" = \"1\"\n", 1);
+        assert!(verify(&imp, &extra).is_err());
+        assert!(verify(&imp, "[[[").is_err());
+    }
+
+    #[test]
+    fn v8_a_precreated_temporary_name_is_never_followed_or_reused() {
+        use std::os::unix::fs::symlink;
+        let d = tmp("v8");
+        let target = d.join(TARGET_NAME);
+        let victim = d.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let first = d.join(format!(".{TARGET_NAME}.tmp.{}.0", std::process::id()));
+        symlink(&victim, &first).unwrap();
+        write_target(&target, "new\n", "S").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        assert!(
+            !std::fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v9_a_previous_file_that_cannot_be_backed_up_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("v9");
+        let target = d.join(TARGET_NAME);
+        std::fs::write(&target, "old\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&target).is_ok() {
+            // running as root: permissions do not stop the copy; nothing to test
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let e = write_target(&target, "new\n", "S").unwrap_err();
+        assert!(e.contains("backup"), "{e}");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old\n");
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![TARGET_NAME.to_string()], "{names:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v10_the_skipped_list_is_capped_but_counted() {
+        let n = MAX_LISTED + 100;
+        let src: String = (0..n).map(|i| format!("alias a{i}=$X\n")).collect();
+        let imp = t(&src);
+        assert_eq!(imp.skipped.len(), n);
+        let text = render(&imp, "s");
+        assert_eq!(text.matches("#   line ").count(), MAX_LISTED);
+        assert!(
+            text.contains("#   ... and 100 more"),
+            "{}",
+            &text[text.len() - 200..]
+        );
+        assert!(text.contains(&format!("# Skipped ({n} lines")));
+    }
+
+    #[test]
+    fn v11_lines_after_a_stop_still_drop_earlier_values() {
+        // the stray `}` stops the translation; the later lines are not read,
+        // but they visibly set `a` and `E`
+        let imp = t("alias a=b\nexport E=1\nalias keep=1\n}\nalias a=c\nexport E=2\nPATH=/x\n");
+        assert!(imp.stopped_at.is_some());
+        assert!(!imp.aliases.contains_key("a"), "{imp:?}");
+        assert!(!imp.env.contains_key("E"), "{imp:?}");
+        assert_eq!(imp.aliases["keep"], "1");
+        let imp = t("export PATH=/p:$PATH\n}\nexport PATH=/q\n");
+        assert!(imp.prepend.is_empty(), "{imp:?}");
+    }
+
+    #[test]
+    fn v12_a_dropped_path_entry_is_reported() {
+        let imp = t("export PATH=/a:$PATH\nPATH=/only\n");
+        assert!(imp.prepend.is_empty());
+        assert!(
+            imp.skipped
+                .iter()
+                .any(|s| s.0 == 1 && s.2.contains("line 2 changes it")),
+            "{:?}",
+            imp.skipped
+        );
+    }
+
+    /// I3 (validator, PR #50 round 1): thousands of PATH lines must not cost
+    /// quadratic time. On f1732ca this takes ~25 s (debug, 10 000 lines) and
+    /// 43 000 lines (the 1 MiB limit) do not finish in two minutes.
+    #[test]
+    fn many_path_lines_stay_fast() {
+        let n = 10_000;
+        let src: String = (0..n)
+            .map(|i| format!("export PATH=/p{i}:$PATH\n"))
+            .collect();
+        let started = std::time::Instant::now();
+        let imp = t(&src);
+        assert_eq!(imp.prepend.len(), n);
+        assert_eq!(imp.prepend[0], format!("/p{}", n - 1));
+        let src: String = (0..n).map(|i| format!("path=(/q{i} $path)\n")).collect();
+        let imp = t(&src);
+        assert_eq!(imp.prepend.len(), n);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

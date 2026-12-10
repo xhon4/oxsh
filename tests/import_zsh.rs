@@ -139,3 +139,37 @@ fn bad_inputs_fail_closed_and_fast() {
     assert!(started.elapsed() < Duration::from_secs(30));
     let _ = std::fs::remove_dir_all(&h);
 }
+
+#[test]
+fn from_reads_the_named_file_and_not_the_default() {
+    let h = home("from");
+    std::fs::write(h.join(".zshrc"), "alias fromdefault=1\n").unwrap();
+    std::fs::write(h.join("other"), "alias fromother=1\n").unwrap();
+    let o = oxsh(&h, &["--import-zsh", "--from", "other"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    assert!(out.contains("\"fromother\" = \"1\""), "{out}");
+    assert!(!out.contains("fromdefault"), "{out}");
+    // an option-looking file name is data, and no .zshrc is needed
+    std::fs::remove_file(h.join(".zshrc")).unwrap();
+    std::fs::write(h.join("--init"), "alias dashed=1\n").unwrap();
+    let o = oxsh(&h, &["--import-zsh", "--from", "--init", "--write"]);
+    assert_eq!(o.status.code(), Some(0));
+    let w = std::fs::read_to_string(h.join(TARGET)).unwrap();
+    assert!(w.contains("\"dashed\" = \"1\""), "{w}");
+    assert!(!h.join(".oxshrc").exists());
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn from_and_write_alone_name_the_missing_import_zsh() {
+    let h = home("alone");
+    for args in [&["--write"][..], &["--from", "x"][..]] {
+        let o = oxsh(&h, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("need --import-zsh"), "{args:?}: {err}");
+    }
+    assert!(!h.join(TARGET).exists());
+    let _ = std::fs::remove_dir_all(&h);
+}
