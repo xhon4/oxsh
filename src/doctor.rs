@@ -41,7 +41,7 @@ fn f(level: Level, text: impl Into<String>, fix: &[String]) -> Finding {
 /// Invisible or direction-changing format characters: bidi controls and
 /// isolates, zero-width characters, word joiners, soft hyphen, BOM, Arabic and
 /// shorthand format marks, interlinear annotation, musical format controls and
-/// the deprecated language tags. They can make text look different from what it
+/// the deprecated language tags, and the line and paragraph separators U+2028 and U+2029. They can make text look different from what it
 /// is, so the preview and the TOML show them as escapes.
 pub(crate) fn is_invisible_format(c: char) -> bool {
     matches!(
@@ -55,6 +55,7 @@ pub(crate) fn is_invisible_format(c: char) -> bool {
             | '\u{08e2}'
             | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{2029}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206f}'
