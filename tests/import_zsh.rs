@@ -224,3 +224,36 @@ fn an_unwritable_standard_output_writes_nothing() {
     assert!(!h.join(TARGET).exists());
     let _ = std::fs::remove_dir_all(&h);
 }
+
+/// `1>&-`: standard output closed. The Rust runtime reopens a closed fd 1 on
+/// /dev/null (Linux), so this is detected through /proc; exit 1, nothing written.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closed_standard_output_writes_nothing() {
+    use std::os::unix::process::CommandExt;
+    let h = home("closedout");
+    std::fs::write(h.join(".zshrc"), "alias a=b\n").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxsh"));
+    cmd.args(["--import-zsh", "--write"])
+        .env_clear()
+        .env("HOME", &h)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(&h)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: close(1) is async-signal-safe and runs in the child before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            unsafe extern "C" {
+                fn close(fd: i32) -> i32;
+            }
+            close(1);
+            Ok(())
+        });
+    }
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("standard output"));
+    assert!(!h.join(TARGET).exists());
+    let _ = std::fs::remove_dir_all(&h);
+}

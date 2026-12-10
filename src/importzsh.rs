@@ -778,6 +778,25 @@ const MANAGED_ENV: [&str; 22] = [
     "TERM", "CDPATH",
 ];
 
+/// Environment variables that change how other programs are loaded or run:
+/// the dynamic loader (`LD_*`, `DYLD_*`), startup files of other shells
+/// (`BASH_ENV`, `ENV`), a command run before each prompt (`PROMPT_COMMAND`),
+/// and word splitting (`IFS`). Not imported, for security.
+fn loader_env(name: &str) -> Option<String> {
+    let why = if name.starts_with("LD_") || name.starts_with("DYLD_") {
+        "changes how programs are loaded (dynamic loader)"
+    } else if matches!(name, "BASH_ENV" | "ENV") {
+        "names a startup file that other shells run"
+    } else if name == "PROMPT_COMMAND" {
+        "runs a command before each prompt in bash"
+    } else if name == "IFS" {
+        "changes how shells split words"
+    } else {
+        return None;
+    };
+    Some(format!("`{}` {why}; not imported (security)", esc(name)))
+}
+
 const RUNS_CODE: [&str; 12] = [
     "source", ".", "eval", "antigen", "zplug", "zinit", "zi", "zgen", "zgenom", "znap", "sheldon",
     "zcomet",
@@ -1978,7 +1997,13 @@ fn simple(st: &mut State, n: usize, text: &str, cmd: &[Tok]) {
             ),
         },
         Some(c) if RUNS_CODE.contains(&c) => {
-            st.framework |= matches!(c, "source" | ".");
+            if matches!(c, "source" | ".") {
+                st.framework |= cmd.iter().any(|t| {
+                    matches!(t, Tok::Word(w) if w.iter().any(|p| {
+                        matches!(p, Part::Lit { text, .. } if text.contains("oh-my-zsh"))
+                    }))
+                });
+            }
             st.runs_code.push(n);
             st.skip(n, text, format!("`{c}` runs code; it is not followed"), &[]);
         }
@@ -2241,6 +2266,10 @@ fn export(st: &mut State, n: usize, text: &str, args: &[Tok]) {
                 }
                 st.framework |= name.starts_with("ZSH");
                 let target = [env_target(&name)];
+                if let Some(why) = loader_env(&name) {
+                    st.skip(n, text, why, &target);
+                    continue;
+                }
                 if matches!(
                     name.as_str(),
                     "path" | "manpath" | "cdpath" | "fpath" | "mailpath" | "module_path"
@@ -2508,13 +2537,20 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// A TOML basic string.
+
 fn toml_str(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
         match c {
             '"' => o.push_str("\\\""),
             '\\' => o.push_str("\\\\"),
-            c if c.is_control() => o.push_str(&format!("\\u{:04X}", c as u32)),
+            c if c.is_control() || crate::doctor::is_invisible_format(c) => {
+                if (c as u32) <= 0xFFFF {
+                    o.push_str(&format!("\\u{:04X}", c as u32));
+                } else {
+                    o.push_str(&format!("\\U{:08X}", c as u32));
+                }
+            }
             c => o.push(c),
         }
     }
@@ -2715,7 +2751,8 @@ pub fn write_target(target: &Path, text: &str, stamp: &str) -> Result<Option<Pat
 /// [`write_target`] with a hook that runs after the temporary file is complete
 /// and before it is renamed (the window an interrupt must not leave a file in).
 /// SIGINT and SIGQUIT are held for the whole call, as in `--set-login-shell`
-/// (the same guard): Ctrl-C then waits for the rename instead of leaving a
+/// (the same guard): the no-op handler drops a Ctrl-C (or SIGQUIT) that
+/// arrives in the window, so it neither stops the process nor leaves a
 /// `.tmp.` file behind. SIGTERM, SIGHUP and SIGKILL are not held; they can
 /// leave the temporary file, never a partial target.
 fn write_target_with(
@@ -2975,6 +3012,29 @@ fn run_steps(
     }
 }
 
+/// Whether file descriptor 1 is open. Checked before any file is opened: if
+/// standard output was closed (`1>&-`), the next `open` would reuse fd 1.
+fn stdout_is_open() -> bool {
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_GETFD: i32 = 1;
+    // SAFETY: F_GETFD takes no further argument and only reads the flags.
+    if unsafe { fcntl(1, F_GETFD) } == -1 {
+        return false;
+    }
+    // Linux: when fd 1 is closed at exec, the Rust runtime reopens it on
+    // /dev/null, so F_GETFD succeeds but the process has no real standard
+    // output. `1>&-` is then indistinguishable from `1>/dev/null`; both mean
+    // the preview cannot be seen, so both are treated as a failed write. On
+    // macOS there is no /proc and only a closed fd is detected.
+    #[cfg(target_os = "linux")]
+    if std::fs::read_link("/proc/self/fd/1").is_ok_and(|p| p == Path::new("/dev/null")) {
+        return false;
+    }
+    true
+}
+
 /// `oxsh --import-zsh ...` on the real machine.
 pub fn run_import_zsh(opts: Opts) -> i32 {
     use std::io::IsTerminal;
@@ -2983,6 +3043,12 @@ pub fn run_import_zsh(opts: Opts) -> i32 {
     let mut lock = stdin.lock();
     let answer: Option<&mut dyn std::io::BufRead> = if tty { Some(&mut lock) } else { None };
     let home = dirs::home_dir();
+    if !stdout_is_open() {
+        // `1>&-`: fd 1 is closed, so the next file opened would get it and the
+        // preview would be written into that file. Same as a failed write.
+        eprintln!("oxsh: --import-zsh: standard output is closed (or /dev/null); nothing written");
+        return 1;
+    }
     run_with(
         home.as_deref(),
         &opts,
@@ -4032,6 +4098,45 @@ mod tests {
         }
     }
 
+    #[test]
+    #[test]
+    fn environment_variables_that_change_program_loading_are_not_imported() {
+        for (src, name) in [
+            ("export LD_PRELOAD=/tmp/x.so\n", "LD_PRELOAD"),
+            ("export LD_LIBRARY_PATH=/tmp\n", "LD_LIBRARY_PATH"),
+            (
+                "export DYLD_INSERT_LIBRARIES=/tmp/x.dylib\n",
+                "DYLD_INSERT_LIBRARIES",
+            ),
+            ("export BASH_ENV=/tmp/e\n", "BASH_ENV"),
+            ("export ENV=/tmp/e\n", "ENV"),
+            ("export PROMPT_COMMAND=id\n", "PROMPT_COMMAND"),
+            ("export IFS=:\n", "IFS"),
+        ] {
+            let imp = t(src);
+            assert!(imp.env.is_empty(), "{src}: {imp:?}");
+            let w = skipped_line(&imp, 1).unwrap();
+            assert!(w.contains("(security)") && w.contains(name), "{src}: {w}");
+        }
+        let imp = t("export EDITOR=vim\nexport LANG=C\n");
+        assert_eq!(imp.env.len(), 2, "{imp:?}");
+    }
+
+    #[test]
+    fn bidi_and_invisible_format_characters_are_escaped_in_the_output() {
+        let imp = t("export T='a\u{202e}b\u{2066}c\u{200b}d\u{feff}e'\nalias q='x\u{202d}y'\n");
+        let text = render(&imp, "t");
+        for c in ['\u{202e}', '\u{2066}', '\u{200b}', '\u{feff}', '\u{202d}'] {
+            assert!(!text.contains(c), "{c:?} raw in {text:?}");
+        }
+        assert!(text.contains("\\u202E"), "{text}");
+        rt(&imp);
+        // skipped-line snippets too
+        let imp = t("f() \u{202e}x\n");
+        let text = render(&imp, "t");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+    }
+
     fn stray_block_words_stop_the_translation_like_fi() {
         for (src, at) in [
             ("alias a=b\nthen\nalias c=d\n", 2),
@@ -4587,7 +4692,6 @@ mod tests {
     fn an_oh_my_zsh_style_file_gets_a_hint() {
         for src in [
             "source $ZSH/oh-my-zsh.sh\n",
-            ". ~/.x\n",
             "export ZSH=\"$HOME/.oh-my-zsh\"\n",
             "ZSH_THEME=robbyrussell\n",
             "plugins=(git z)\nalias a=b\n",
@@ -4596,10 +4700,19 @@ mod tests {
             assert!(imp.framework, "{src}");
             assert!(render(&imp, "t").contains("oh-my-zsh style setup"), "{src}");
         }
-        for src in ["alias a=b\n", "eval x\n", "export Z=1\n"] {
+        for src in [
+            "alias a=b\n",
+            "eval x\n",
+            "export Z=1\n",
+            // a plain `source` keeps the generic "runs code" warning only
+            ". ~/.x\n",
+            "source ~/.aliases.zsh\n",
+        ] {
             assert!(!t(src).framework, "{src}");
             assert!(!render(&t(src), "t").contains("oh-my-zsh"), "{src}");
         }
+        let plain = render(&t("source ~/.aliases.zsh\n"), "t");
+        assert!(plain.contains("Lines that run code"), "{plain}");
     }
 
     /// Standard output that cannot be written means the preview was not seen:

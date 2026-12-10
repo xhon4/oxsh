@@ -38,12 +38,45 @@ fn f(level: Level, text: impl Into<String>, fix: &[String]) -> Finding {
 /// Make anything that came from a file or the environment safe to print:
 /// control characters (a terminal escape sequence, a newline that fakes a
 /// second finding) and bidi overrides are shown as `\x..` / `\u{..}`.
+/// Invisible or direction-changing format characters: bidi controls and
+/// isolates, zero-width characters, word joiners, soft hyphen, BOM, Arabic and
+/// shorthand format marks, interlinear annotation, musical format controls and
+/// the deprecated language tags. They can make text look different from what it
+/// is, so the preview and the TOML show them as escapes.
+pub(crate) fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
 pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c.is_control()
             || ('\u{202a}'..='\u{202e}').contains(&c)
             || ('\u{2066}'..='\u{2069}').contains(&c)
+            || is_invisible_format(c)
         {
             if (c as u32) < 0x100 {
                 out.push_str(&format!("\\x{:02x}", c as u32));
