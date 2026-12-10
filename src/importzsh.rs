@@ -3031,10 +3031,7 @@ fn stdout_is_open() -> bool {
     }
     const F_GETFD: i32 = 1;
     // SAFETY: F_GETFD takes no further argument and only reads the flags.
-    if unsafe { fcntl(1, F_GETFD) } == -1 {
-        return false;
-    }
-    true
+    unsafe { fcntl(1, F_GETFD) != -1 }
 }
 
 /// `oxsh --import-zsh ...` on the real machine.
