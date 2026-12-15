@@ -6004,4 +6004,20 @@ mod tests {
         let text = render(&imp, "t");
         assert!(text.contains("starts with a separator"), "{text}");
     }
+
+    /// Round 10 (differential fuzz): a multi-line substitution swallowed by a
+    /// continuation or by a function body. zsh 5.9.2 reports a parse error.
+    #[test]
+    fn round10_multiline_substitution_inside_continuation_or_body() {
+        for src in [
+            "bindkey -v &&\nx=$(\nfi\n)\n>x\nalias ok=ls\n",
+            "function f >x\necho `\n&\n`\nalias ok=ls\n",
+            "alias a1=b\n{ f()\necho `\n&\n`\nalias ok=ls\n",
+            "f() >x\ncat <<EOF &&\nx\nEOF\nx=$(\nfi\n)\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+            assert!(imp.stopped_at.is_some(), "{src:?}: {imp:?}");
+        }
+    }
 }
