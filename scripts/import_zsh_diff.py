@@ -13,15 +13,21 @@ An OVERSKIP is an alias zsh defines that oxsh does not import.
 RUN ONLY IN A SANDBOX without network (for example oxsh-notes/sandbox.sh): the
 script executes generated shell code with zsh.
 
-Usage (inside the sandbox, with a writable current directory):
+Usage (inside the sandbox):
   python3 scripts/import_zsh_diff.py --zsh /path/to/zsh --oxsh target/debug/oxsh \
-      --seeds 61,62,63,64,65 --cases 500 [--out DIR]
+      --seeds 61,62,63,64,65 --cases 500 [--out DIR] [--no-zsh-check | --oxsh-zsh PATH]
+
+By default the case files go to a fresh temporary directory, and zsh runs with
+that directory as its current directory, so files created by generated
+redirections (`>x`) stay there. oxsh's own zsh syntax check (spec v2.0) uses
+the same zsh as --zsh, unless --oxsh-zsh or --no-zsh-check is given.
 
 Nothing runs unless --zsh is given. Exit status: 0 = no leak, 1 = leaks found,
 2 = usage error.
 """
 import argparse
 import os
+import tempfile
 import random
 import re
 import subprocess
@@ -39,7 +45,19 @@ HDR = ["x=1 &", "x=1 &|", ">x &", "2>x &", "echo }", "x=$(\n&\n)", "x=$(\nfi\n)"
        "f <<<x g()", "f {v}>x ()", "function f", "function f g", "function f;", "f();", "f() ;",
        "f() ; ;", "function -T f", "time f()", "command f()", "f g() ;", "f >x ()",
        # round 10 families
-       "if f()\n:\nfi", "if f() { :; }", "echo } }", "x=(1) &", ">x & echo a", "x=$(\n}\n)"]
+       "if f()\n:\nfi", "if f() { :; }", "echo } }", "x=(1) &", ">x & echo a", "x=$(\n}\n)",
+       # round 10 refuter families: attached `}`, assignment + non-command word + `&`,
+       # `$((` / `$[` / `${` spans, here-document substitutions
+       "echo x}", "echo ${x}}", "cat <<<}", "echo $}", "echo $(echo })", "echo `echo }`",
+       "a=( } )", "a=(x})", "x=(\n}\n)", "{ echo x} ; }", "for i in 1; do echo x}; done",
+       "case x in a) echo x};; esac", "( echo x} )", "function f() { echo x} }", "a[${x}]}=1",
+       "x=1 ! &", "x=1 time &", "x=1 coproc &", "x=1 repeat 2 &", "x=1 do &", "x=1 then &",
+       "x=1 [[ a ]] &", "x=1 (( 1 )) &", "x=1 ( : ) &", "1=2 &", "x[1]=(2) &",
+       "if x=1 &\nthen :; fi", "time x=1 &", "! >x &",
+       "x=$((\n&\n))", "x=$((\n}\n))", "echo $[\n&\n]", "echo ${\n}\n", "echo ${\n(j:,:)a}\n",
+       "x=\"${(f)\n}\"",
+       "cat <<EOF\n$(\n&\n)\nEOF", "cat <<EOF\n$(echo\n})\nEOF", "cat <<-EOF\n`\n&\n`\nEOF",
+       "cat <<'EOF'\n$(\n&\n)\nEOF"]
 SIMPLE = ["alias {n}=b", "export {N}=1", "alias {n}='x y'", "PATH=/{n}:$PATH", "echo hi", "true",
           "setopt autocd", "bindkey -v"]
 BLOCKS_ONE = ["{ :; }", "( : )", "if true; then :; fi", "for i in 1; do :; done",
@@ -64,12 +82,14 @@ MULTI = [["cat <<EOF &&", "x", "EOF"], ["false && cat <<EOF", "x", "EOF"],
          ["if true; then f()", "fi"]]
 
 PARSE_ERR = re.compile(r"parse error|unknown file attr|no matches|bad pattern|maximum nested|"
-                       r"defining function|error in flags|condition expected")
+                       r"defining function|error in flags|condition expected|"
+                       r"bad substitution|bad math expression|unmatched|closing brace expected")
 
 
-def run(cmd, timeout):
+def run(cmd, timeout, cwd=None):
     try:
-        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                              cwd=cwd)
     except subprocess.TimeoutExpired:
         return None
 
@@ -114,14 +134,28 @@ def main():
     ap.add_argument("--seeds", default="61,62,63", help="comma-separated seeds")
     ap.add_argument("--cases", type=int, default=500, help="cases per seed")
     ap.add_argument("--timeout", type=float, default=10, help="seconds per zsh/oxsh run")
-    ap.add_argument("--out", default=".", help="directory for leak case files")
+    ap.add_argument("--out", default=None,
+                    help="directory for case files (default: a fresh temporary directory)")
+    ap.add_argument("--no-zsh-check", action="store_true",
+                    help="run oxsh with --no-zsh-check (built-in checks only)")
+    ap.add_argument("--oxsh-zsh", default=None,
+                    help="zsh passed to oxsh as --zsh (default: the --zsh path)")
     a = ap.parse_args()
     if not a.zsh:
         ap.print_usage()
         print("skipped: --zsh PATH is required (run inside a sandbox without network)")
         return 2
-    work = os.path.abspath(a.out)
-    os.makedirs(work, exist_ok=True)
+    if a.out is None:
+        work = tempfile.mkdtemp(prefix="oxsh-import-zsh-diff-")
+    else:
+        work = os.path.abspath(a.out)
+        os.makedirs(work, exist_ok=True)
+    print("case files in %s" % work)
+    oxsh_flags = []
+    if a.no_zsh_check:
+        oxsh_flags = ["--no-zsh-check"]
+    else:
+        oxsh_flags = ["--zsh", os.path.abspath(a.oxsh_zsh or a.zsh)]
     total_leaks = 0
     for seed in [int(s) for s in a.seeds.split(",") if s.strip()]:
         rng = random.Random(seed)
@@ -132,7 +166,7 @@ def main():
             zf = os.path.join(work, "dz-%d.zsh" % seed)
             with open(zf, "w") as f:
                 f.write(src + "builtin alias -L\n")
-            z = run([a.zsh, "-f", zf], a.timeout)
+            z = run([a.zsh, "-f", zf], a.timeout, cwd=work)
             if z is None or z.returncode in (124, 137) or z.returncode < 0:
                 skipped += 1
                 continue
@@ -143,7 +177,7 @@ def main():
             of = os.path.join(work, "drc-%d" % seed)
             with open(of, "w") as f:
                 f.write(src)
-            o = run([a.oxsh, "--import-zsh", "--from", of], a.timeout)
+            o = run([a.oxsh, "--import-zsh", "--from", of] + oxsh_flags, a.timeout)
             if o is None:
                 print("TIMEOUT oxsh", repr(src))
                 skipped += 1
@@ -182,7 +216,10 @@ def main():
                     print("LEAK", sorted(oa - za), repr(src))
                     with open(os.path.join(work, "leak-%d-%d.txt" % (seed, it)), "w") as f:
                         f.write(src)
-            if za - oa:
+            # only aliases zsh really defined count: if zsh defines none
+            # (za empty), nothing can be over-skipped (advocate r10: the
+            # round-10 evidence counted such a case once for seed 1010)
+            if za and za - oa:
                 lost += 1
                 print("OVERSKIP", sorted(za - oa), repr(src))
         total_leaks += leaks
