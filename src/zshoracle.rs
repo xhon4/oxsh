@@ -712,7 +712,7 @@ pub fn check_with_timeout(
     if run.signal {
         return Outcome::Unclear {
             why: format!(
-                "{zsh_s} -n -f was killed by a signal; use --no-zsh-check to import with the built-in checks only"
+                "{zsh_s} -n -f was killed by a signal; use --no-zsh-check to import with the weaker built-in checks only"
             ),
             zsh: zsh_s,
         };

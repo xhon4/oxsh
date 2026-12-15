@@ -843,8 +843,11 @@ fn round11_fallback_when_the_zsh_check_cannot_be_done() {
     // a file the built-in checks import to the end
     std::fs::write(h.join("z"), "echo x}\nalias ok=ls\n").unwrap();
     let base = ["--import-zsh", "--from", "z"];
-    // no zsh on PATH
-    let o = oxsh_env(&h, &os(&base), &[]);
+    // no zsh on PATH: an empty private directory, so an installed
+    // /usr/bin/zsh (as in CI) cannot be found either
+    let empty = h.join("empty-path");
+    std::fs::create_dir_all(&empty).unwrap();
+    let o = oxsh_env(&h, &os(&base), &[("PATH", empty.as_os_str())]);
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
         out.contains("The zsh syntax check was not performed (zsh `zsh` was not found on PATH)"),
@@ -1878,5 +1881,108 @@ fn round13_alias_bodies_that_are_syntax_stop_at_their_use() {
     let out = run("alias before=1\nalias ll='ls -l'\nll\nalias ok=ls\n");
     assert!(out.contains("\"ok\" = \"ls\""), "{out}");
     assert!(out.contains("\"ll\" = \"ls -l\""), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+// ── round 14: fail-closed alias rule ─────────────────────────────────────
+
+#[test]
+fn round14_alias_definitions_in_other_forms_and_heredoc_bodies_do_not_leak() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r14-alias");
+    let run = |src: &str| -> String {
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let tail = "ob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n";
+    // B1: definitions the v2.4 scan did not see
+    for def in [
+        "builtin alias ob='{'",
+        "noglob alias ob='{'",
+        "nocorrect alias ob='{'",
+        "true && \\\nalias ob='{'",
+        ": \\\n; alias ob='{'",
+        "alias \\\nob='{'",
+    ] {
+        let src = format!("alias before=1\n{def}\n{tail}");
+        let out = run(&src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    for src in [
+        // alias of alias
+        "alias before=1\nalias al=alias\nal alias ob='{'\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        // a body that names an earlier alias with a syntax body
+        "alias before=1\nalias ob='{'\nalias x=ob\nx\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        // B2: heredoc bodies
+        "alias before=1\nalias c='cat <<EOF'\nc\nalias mid=1\nEOF\n[[ a =~ ( ]]\nalias ok=ls\n",
+        "alias before=1\nalias c='cat <<'\"'\"'EOF'\"'\"''\nc\nalias mid=1\nEOF\n{{{ : }}}\nalias ok=ls\n",
+        "alias before=1\nalias c='cat <<EOF'\nc\nalias ok=ls\nEOF\necho x}\n",
+        // an unbalanced backquote in a body
+        "alias before=1\nalias b='`'\nb\nalias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    // `command alias` defines nothing in zsh: later aliases stay
+    let out = run(&format!("alias before=1\ncommand alias ob='{{'\n{tail}"));
+    assert!(out.contains("\"mid\" = \"1\""), "{out}");
+    // forms that were already handled stay handled
+    for def in [
+        "\\alias ob='{'",
+        "alias -- ob='{'",
+        "alias 'ob'='{'",
+        "alias -g ob='{'",
+        "alias x=1 ob='{'",
+        "'alias' ob='{'",
+    ] {
+        let src = format!("alias before=1\n{def}\n{tail}");
+        let out = run(&src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+    }
+    // advocate follow-up: a non-global syntax alias named only as an
+    // argument is not a use
+    for src in [
+        "alias before=1\nalias ob='{'\necho ob\nalias ok=ls\n",
+        "alias before=1\nalias p='echo {x}'\necho p\nalias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    // simple bodies keep working, `<<<` included
+    for src in [
+        "alias before=1\nalias ll='ls -l'\nll\nalias ok=ls\n",
+        "alias before=1\nalias g='cmd | grep x'\ng\nalias ok=ls\n",
+        "alias before=1\nalias x='cat <<<EOF'\nx\nalias ok=ls\n",
+        "alias before=1\nalias x='ls > /dev/null'\nx\nalias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    // the hint says the built-in checks are weaker
+    let out = run("alias before=1\nalias ob='{'\nob\nalias ok=ls\n");
+    assert!(
+        out.contains("--no-zsh-check to import with the weaker built-in checks only"),
+        "{out}"
+    );
     let _ = std::fs::remove_dir_all(&h);
 }
