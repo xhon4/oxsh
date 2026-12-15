@@ -264,7 +264,49 @@ fn read_capped<R: std::io::Read>(mut r: R) -> (Vec<u8>, bool) {
     (kept, cut)
 }
 
-fn run_zsh(zsh: &Path, file: &Path, timeout: Duration) -> Result<Run, String> {
+/// A fresh private directory (mode 0700) that zsh uses as its current
+/// directory and as the place for `=(...)` temporary files. It is removed
+/// when dropped, also after an error or a timeout.
+struct PrivateDir {
+    path: PathBuf,
+}
+
+impl PrivateDir {
+    fn create() -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for attempt in 0..16u32 {
+            let path = base.join(format!(
+                "oxsh-zsh-check-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
+            // create_dir fails if the name exists (including a symlink), so
+            // an existing entry is never reused
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "cannot create a private temporary directory in {}: {e}",
+                        base.display()
+                    ));
+                }
+            }
+        }
+        Err("cannot create a private temporary directory: names taken".into())
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_zsh(zsh: &Path, file: &Path, timeout: Duration, work: &Path) -> Result<Run, String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let mut child = Command::new(zsh)
@@ -272,10 +314,14 @@ fn run_zsh(zsh: &Path, file: &Path, timeout: Duration) -> Result<Run, String> {
         .arg("-f")
         .arg("--")
         .arg(file)
-        .current_dir("/")
+        // `=(...)` makes zsh create a temporary file while parsing, even
+        // under -n; it is created relative to the current directory, so the
+        // cwd must be writable (a private directory), not `/`.
+        .current_dir(work)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
+        .env("TMPPREFIX", work.join("zsh"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -322,13 +368,15 @@ fn run_zsh(zsh: &Path, file: &Path, timeout: Duration) -> Result<Run, String> {
 }
 
 /// Run the syntax check on `file` (the zshrc that was read).
-pub fn check(choice: &Choice, file: &Path, path_env: Option<&OsStr>) -> Outcome {
-    check_with_timeout(choice, file, path_env, TIMEOUT)
+/// `parsed` is the content of `file` that oxsh read and translates.
+pub fn check(choice: &Choice, file: &Path, parsed: &[u8], path_env: Option<&OsStr>) -> Outcome {
+    check_with_timeout(choice, file, parsed, path_env, TIMEOUT)
 }
 
 pub fn check_with_timeout(
     choice: &Choice,
     file: &Path,
+    parsed: &[u8],
     path_env: Option<&OsStr>,
     timeout: Duration,
 ) -> Outcome {
@@ -351,7 +399,39 @@ pub fn check_with_timeout(
             };
         }
     };
-    let run = match run_zsh(&zsh, &abs, timeout) {
+    let work = match PrivateDir::create() {
+        Ok(w) => w,
+        Err(why) => return Outcome::NotPerformed { why },
+    };
+    // zsh checks a copy of the input under a fixed ASCII name inside the
+    // private directory. Under LC_ALL=C zsh prints a non-ASCII byte of a
+    // file name as `\M-...`, so a diagnostic for a file such as `uni-é`
+    // would not be recognised and the import would fail closed, losing the
+    // aliases before the error. The copy holds the bytes that are on disk
+    // now; if they differ from what oxsh parsed (`parsed`), the file changed
+    // in between and the check is not used.
+    let checked = work.path.join("input.zsh");
+    let copy = std::fs::read(&abs).and_then(|now| {
+        use std::os::unix::fs::OpenOptionsExt;
+        if now != parsed {
+            return Err(std::io::Error::other("the file changed after oxsh read it"));
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&checked)?;
+        std::io::Write::write_all(&mut f, &now)
+    });
+    if let Err(e) = copy {
+        return Outcome::NotPerformed {
+            why: format!(
+                "cannot copy {} for the zsh syntax check: {e}",
+                abs.display()
+            ),
+        };
+    }
+    let run = match run_zsh(&zsh, &checked, timeout, &work.path) {
         Ok(r) => r,
         Err(why) => return Outcome::NotPerformed { why },
     };
@@ -363,9 +443,14 @@ pub fn check_with_timeout(
             ),
         };
     }
+    // a crash (not our own timeout kill, handled above) is not "no error"
+    // and not a reason to trust the weaker built-in checks alone: fail closed
     if run.signal {
-        return Outcome::NotPerformed {
-            why: format!("{zsh_s} -n -f was killed by a signal"),
+        return Outcome::Unclear {
+            why: format!(
+                "{zsh_s} -n -f was killed by a signal; use --no-zsh-check to import with the built-in checks only"
+            ),
+            zsh: zsh_s,
         };
     }
     if run.stderr_cut || run.stdout_cut {
@@ -389,7 +474,7 @@ pub fn check_with_timeout(
         };
     }
     let stdout_blank = run.stdout.iter().all(u8::is_ascii_whitespace);
-    match parse_stderr(&run.stderr, abs.as_os_str()) {
+    match parse_stderr(&run.stderr, checked.as_os_str()) {
         // exit 0: zsh found no syntax error, whatever it printed (a missing
         // module, for example). Never a stop.
         Ok(diags) if code == 0 && stdout_blank => Outcome::Clean {
@@ -416,7 +501,7 @@ pub fn check_with_timeout(
         Err(_) if code == 0 => Outcome::NotPerformed {
             why: format!(
                 "{zsh_s} -n -f wrote output that is not a zsh diagnostic: {}",
-                parse_stderr(&run.stderr, abs.as_os_str()).unwrap_err()
+                parse_stderr(&run.stderr, checked.as_os_str()).unwrap_err()
             ),
         },
         Err(other) => Outcome::Unclear {
@@ -582,11 +667,11 @@ mod tests {
         let d = tmp("fake");
         let rc = d.join("rc");
         std::fs::write(&rc, "alias a=b\n").unwrap();
-        let abs = std::path::absolute(&rc).unwrap();
         let run = |z: PathBuf| {
             check_with_timeout(
                 &Choice::Explicit(z.into_os_string()),
                 &rc,
+                b"alias a=b\n",
                 None,
                 Duration::from_millis(700),
             )
@@ -615,7 +700,7 @@ mod tests {
         let z = fake(
             &d,
             "err",
-            &format!("echo '{}:1: parse error near x' >&2; exit 1", abs.display()),
+            "printf '%s\\n' \"$4:1: parse error near x\" >&2; exit 1",
         );
         assert!(matches!(run(z), Outcome::Error { line: 1, .. }));
         // floods output: capped, not performed
@@ -629,10 +714,8 @@ mod tests {
         let z = fake(
             &d,
             "args",
-            &format!(
-                "[ \"$1\" = -n ] && [ \"$2\" = -f ] && [ \"$3\" = -- ] && [ \"$4\" = '{}' ] && [ $# = 4 ] || {{ echo bad args >&2; exit 3; }}",
-                abs.display()
-            ),
+            // v2.2: the path is the copy `<private dir>/input.zsh`
+            "[ \"$1\" = -n ] && [ \"$2\" = -f ] && [ \"$3\" = -- ] && case \"$4\" in /*/oxsh-zsh-check-*/input.zsh) true;; *) false;; esac && [ $# = 4 ] || { echo bad args >&2; exit 3; }",
         );
         assert!(matches!(run(z), Outcome::Clean { .. }));
         // cannot open the file (exit 127): not performed
@@ -649,7 +732,7 @@ mod tests {
         ));
         // disabled
         assert_eq!(
-            check(&Choice::Disabled, &rc, None),
+            check(&Choice::Disabled, &rc, b"alias a=b\n", None),
             Outcome::NotPerformed {
                 why: "disabled by --no-zsh-check".into()
             }
@@ -690,14 +773,20 @@ mod exit_status_tests {
         std::fs::create_dir_all(&d).unwrap();
         let rc = d.join("rc");
         std::fs::write(&rc, "alias before=1\nbindkey -e\nalias after=1\n").unwrap();
-        let abs = std::path::absolute(&rc).unwrap();
-        let run = |z: PathBuf| check(&Choice::Explicit(z.into_os_string()), &rc, None);
+        let run = |z: PathBuf| {
+            check(
+                &Choice::Explicit(z.into_os_string()),
+                &rc,
+                b"alias before=1\nbindkey -e\nalias after=1\n",
+                None,
+            )
+        };
         let module = "failed to load module zsh/zle: cannot open shared object file";
         // advocate r11 B1: diagnostic, exit 0
         let z = fake(
             &d,
             "module0",
-            &format!("echo '{}:2: {module}' >&2; exit 0", abs.display()),
+            &format!("printf '%s\\n' \"$4:2: {module}\" >&2; exit 0"),
         );
         assert_eq!(
             run(z),
@@ -711,9 +800,7 @@ mod exit_status_tests {
             &d,
             "module1",
             &format!(
-                "echo '{}:2: {module}' >&2; echo '{}:3: parse error near brace' >&2; exit 1",
-                abs.display(),
-                abs.display()
+                "printf '%s\\n' \"$4:2: {module}\" >&2; printf '%s\\n' \"$4:3: parse error near brace\" >&2; exit 1"
             ),
         );
         assert!(matches!(run(z), Outcome::Error { line: 3, .. }));
@@ -721,12 +808,101 @@ mod exit_status_tests {
         let z = fake(
             &d,
             "moduleonly1",
-            &format!("echo '{}:2: {module}' >&2; exit 1", abs.display()),
+            &format!("printf '%s\\n' \"$4:2: {module}\" >&2; exit 1"),
         );
         assert!(matches!(run(z), Outcome::Unclear { .. }));
         // exit 0 with output that is not a diagnostic: not performed
         let z = fake(&d, "garbage0", "echo nonsense >&2; exit 0");
         assert!(matches!(run(z), Outcome::NotPerformed { .. }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod private_dir_tests {
+    use super::*;
+
+    #[test]
+    fn the_private_directory_is_0700_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let path;
+        {
+            let d = PrivateDir::create().unwrap();
+            path = d.path.clone();
+            let m = std::fs::metadata(&path).unwrap();
+            assert!(m.is_dir());
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+            std::fs::write(path.join("zshXXXX"), "x").unwrap();
+        }
+        assert!(!path.exists(), "{} was not removed", path.display());
+    }
+
+    #[test]
+    fn the_private_directory_is_removed_after_a_timeout_and_zsh_runs_in_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("oxsh-zshoracle-pd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let rc = d.join("rc");
+        std::fs::write(&rc, "alias a=b\n").unwrap();
+        // the fake zsh records its cwd, TMPPREFIX and environment
+        let log = d.join("log");
+        let z = d.join("rec-zsh");
+        std::fs::write(
+            &z,
+            format!(
+                "#!/bin/sh\n{{ pwd; echo \"TMPPREFIX=$TMPPREFIX\"; env | cut -d= -f1 | sort | tr '\\n' ' '; echo; }} > '{}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&z, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = check(
+            &Choice::Explicit(z.into_os_string()),
+            &rc,
+            b"alias a=b\n",
+            None,
+        );
+        assert!(matches!(out, Outcome::Clean { .. }), "{out:?}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let mut lines = text.lines();
+        let cwd = lines.next().unwrap().to_string();
+        let tmpprefix = lines.next().unwrap().to_string();
+        let vars = lines.next().unwrap().to_string();
+        assert!(cwd.contains("oxsh-zsh-check-"), "{cwd}");
+        assert_eq!(tmpprefix, format!("TMPPREFIX={cwd}/zsh"));
+        assert!(
+            !std::path::Path::new(&cwd).exists(),
+            "cwd {cwd} not removed"
+        );
+        for v in vars.split_whitespace() {
+            assert!(
+                ["PATH", "LC_ALL", "TMPPREFIX", "PWD", "OLDPWD", "SHLVL", "_"].contains(&v),
+                "unexpected variable {v} in {vars}"
+            );
+        }
+        // timeout: the directory is removed too
+        let hang = d.join("hang-zsh");
+        std::fs::write(
+            &hang,
+            format!("#!/bin/sh\npwd > '{}'\nsleep 30\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = check_with_timeout(
+            &Choice::Explicit(hang.into_os_string()),
+            &rc,
+            b"alias a=b\n",
+            None,
+            Duration::from_millis(500),
+        );
+        assert!(matches!(out, Outcome::NotPerformed { .. }), "{out:?}");
+        let cwd = std::fs::read_to_string(&log).unwrap().trim().to_string();
+        assert!(cwd.contains("oxsh-zsh-check-"), "{cwd}");
+        assert!(
+            !std::path::Path::new(&cwd).exists(),
+            "cwd {cwd} not removed"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -3701,7 +3701,12 @@ fn run_steps(
         } else {
             Choice::Search
         };
-        crate::zshoracle::check(&choice, &source, std::env::var_os("PATH").as_deref())
+        crate::zshoracle::check(
+            &choice,
+            &source,
+            &bytes,
+            std::env::var_os("PATH").as_deref(),
+        )
     };
     let check_note = apply_oracle(&mut imp, &bytes, &oracle);
     let text = render(&imp, &source.display().to_string());

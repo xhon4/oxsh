@@ -1068,7 +1068,6 @@ fn round11_b1_fake_zsh_diagnostic_with_exit_zero_does_not_stop() {
         "alias before=1\nbindkey -e\nalias after=1\nalias ll='ls -l'\n",
     )
     .unwrap();
-    let abs = std::fs::canonicalize(h.join("z")).unwrap();
     let msg = "failed to load module zsh/zle: cannot open shared object file";
     let run = |z: &Path| -> String {
         let o = oxsh_env(
@@ -1090,7 +1089,7 @@ fn round11_b1_fake_zsh_diagnostic_with_exit_zero_does_not_stop() {
     let z0 = fake_zsh(
         &h,
         "diag0-zsh",
-        &format!("echo '{}:2: {msg}' >&2; exit 0", abs.display()),
+        &format!("printf '%s\\n' \"$4:2: {msg}\" >&2; exit 0"),
     );
     let out = run(&z0);
     for want in [
@@ -1110,9 +1109,7 @@ fn round11_b1_fake_zsh_diagnostic_with_exit_zero_does_not_stop() {
         &h,
         "diag1-zsh",
         &format!(
-            "echo '{}:2: {msg}' >&2; echo '{}:3: parse error near brace' >&2; exit 1",
-            abs.display(),
-            abs.display()
+            "printf '%s\\n' \"$4:2: {msg}\" >&2; printf '%s\\n' \"$4:3: parse error near brace\" >&2; exit 1"
         ),
     );
     let out = run(&z1);
@@ -1123,7 +1120,7 @@ fn round11_b1_fake_zsh_diagnostic_with_exit_zero_does_not_stop() {
     let z2 = fake_zsh(
         &h,
         "diag2-zsh",
-        &format!("echo '{}:2: {msg}' >&2; exit 1", abs.display()),
+        &format!("printf '%s\\n' \"$4:2: {msg}\" >&2; exit 1"),
     );
     let out = run(&z2);
     assert!(!out.contains("\"before\" = \"1\""), "{out}");
@@ -1175,4 +1172,397 @@ fn round11_b1_real_zsh_bindkey_and_zstyle_keep_later_items() {
         }
         let _ = std::fs::remove_dir_all(&h);
     }
+}
+
+// ── refuter r11 B1: `=(...)` made the oracle's zsh abort ─────────────────
+
+#[test]
+fn round11c_equals_substitution_does_not_disable_the_oracle() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let run = |tag: &str, src: &str| -> String {
+        let h = home(tag);
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let _ = std::fs::remove_dir_all(&h);
+        out
+    };
+    for (n, src) in [
+        "=(echo a)\necho x}\nalias ok=ls\n",
+        "echo =(x)\necho x}\nalias ok=ls\n",
+        "cat =(echo a)\necho x}\nalias ok=ls\n",
+        "echo =(x)\na=( } )\nalias ok=ls\n",
+        "echo =(x)\necho ${\n}\nalias ok=ls\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = run(&format!("r11c-eq-{n}"), src);
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+        assert!(!out.contains("not performed"), "{src:?}: {out}");
+        assert!(out.contains("reports an error on line"), "{src:?}: {out}");
+    }
+    // valid files with `=(...)`: later items are still imported
+    for (n, src) in [
+        "alias before=1\necho =(echo b)\nalias ok=ls\n",
+        "alias before=1\ncat =(echo b)\nalias ok=ls\n",
+        "alias before=1\ncat =(echo b) =(echo c)\nalias ok=ls\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = run(&format!("r11c-eqok-{n}"), src);
+        assert!(out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(out.contains("found no syntax error"), "{src:?}: {out}");
+    }
+}
+
+#[test]
+fn round11c_signal_death_stops_at_line_1_instead_of_falling_back() {
+    let h = home("r11c-signal");
+    std::fs::write(h.join("z"), "alias before=1\necho x}\nalias ok=ls\n").unwrap();
+    let z = fake_zsh(&h, "crash-zsh", "kill -ABRT $$");
+    let o = oxsh_env(
+        &h,
+        &[
+            std::ffi::OsStr::new("--import-zsh"),
+            std::ffi::OsStr::new("--from"),
+            std::ffi::OsStr::new("z"),
+            std::ffi::OsStr::new("--zsh"),
+            z.as_os_str(),
+        ],
+        &[],
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(!out.contains("\"before\" = \"1\""), "{out}");
+    assert!(out.contains("not read past line 1"), "{out}");
+    assert!(out.contains("killed by a signal"), "{out}");
+    assert!(out.contains("--no-zsh-check"), "{out}");
+    assert!(!out.contains("only the built-in checks were used"), "{out}");
+    // a timeout is still a fallback (unchanged)
+    let hang = fake_zsh(&h, "hang-zsh2", "exec sleep 60");
+    let o = oxsh_env(
+        &h,
+        &[
+            std::ffi::OsStr::new("--import-zsh"),
+            std::ffi::OsStr::new("--from"),
+            std::ffi::OsStr::new("z"),
+            std::ffi::OsStr::new("--zsh"),
+            hang.as_os_str(),
+        ],
+        &[],
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("did not finish within"), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+// ── validator r11 non-blockers ───────────────────────────────────────────
+
+#[test]
+fn round11c_non_ascii_file_name_keeps_the_aliases_before_the_error() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r11c-nonascii");
+    for (n, name) in ["uni-é", "日本.zshrc", "latin-ü-ñ"].iter().enumerate() {
+        std::fs::write(h.join(name), "alias before=1\necho x}\nalias ok=ls\n").unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new(name),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{name}: {out}");
+        assert!(out.contains("\"before\" = \"1\""), "{n} {name}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{name}: {out}");
+        assert!(out.contains("reports an error on line 2"), "{name}: {out}");
+        assert!(!out.contains("fail closed"), "{name}: {out}");
+        // a valid file with such a name imports everything
+        std::fs::write(h.join(name), "alias before=1\nalias ok=ls\n").unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new(name),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.contains("\"ok\" = \"ls\""), "{name}: {out}");
+        assert!(out.contains("found no syntax error"), "{name}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn round11c_exit_zero_with_output_that_is_not_a_diagnostic_is_not_called_clean() {
+    let h = home("r11c-garbage0");
+    std::fs::write(h.join("z"), "alias before=1\necho x}\nalias ok=ls\n").unwrap();
+    for (name, body) in [
+        ("garb-err", "echo 'some garbage' >&2; exit 0"),
+        ("garb-out", "echo 'some garbage'; exit 0"),
+        (
+            "garb-other",
+            "printf '%s\\n' 'other-file:1: parse error' >&2; exit 0",
+        ),
+    ] {
+        let z = fake_zsh(&h, name, body);
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                z.as_os_str(),
+            ],
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{name}: {out}");
+        assert!(
+            out.contains("The zsh syntax check was not performed"),
+            "{name}: {out}"
+        );
+        assert!(!out.contains("found no syntax error"), "{name}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn round11c_parse_error_without_a_line_number_still_fails_closed() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r11c-noline");
+    for (n, src) in [
+        "alias before=1\n{ f() }\nalias ok=ls\n",
+        "alias before=1\nf() && :\nalias ok=ls\n",
+        "alias before=1\nf() }\nalias ok=ls\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for name in ["z", "uni-é"] {
+            std::fs::write(h.join(name), src).unwrap();
+            let o = oxsh_env(
+                &h,
+                &[
+                    std::ffi::OsStr::new("--import-zsh"),
+                    std::ffi::OsStr::new("--from"),
+                    std::ffi::OsStr::new(name),
+                    std::ffi::OsStr::new("--zsh"),
+                    zsh.as_os_str(),
+                ],
+                &[],
+            );
+            let out = String::from_utf8_lossy(&o.stdout);
+            assert_eq!(o.status.code(), Some(0), "{src:?}: {out}");
+            assert!(
+                !out.contains("\"ok\" = \"ls\""),
+                "{n} {name} {src:?}: {out}"
+            );
+            assert!(
+                !out.contains("\"before\" = \"1\""),
+                "{n} {name} {src:?}: {out}"
+            );
+            assert!(out.contains("fail closed"), "{src:?}: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn round11c_oracle_environment_stdin_and_path_lookup() {
+    let h = home("r11c-env");
+    std::fs::write(h.join("z"), "alias before=1\nalias ok=ls\n").unwrap();
+    let log = h.join("log");
+    let args = |z: &Path| -> Vec<std::ffi::OsString> {
+        vec![
+            "--import-zsh".into(),
+            "--from".into(),
+            "z".into(),
+            "--zsh".into(),
+            z.as_os_str().to_owned(),
+        ]
+    };
+    let run = |z: &Path, extra: &[(&str, &std::ffi::OsStr)]| -> String {
+        let a = args(z);
+        let a: Vec<&std::ffi::OsStr> = a.iter().map(|s| s.as_os_str()).collect();
+        let o = oxsh_env(&h, &a, extra);
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    // environment: only PATH, LC_ALL, TMPPREFIX (plus what sh itself sets)
+    let z = fake_zsh(
+        &h,
+        "rec-env",
+        &format!(
+            "{{ env | cut -d= -f1 | sort | tr '\\n' ' '; printf '\\n'; printf 'OXSH_MARK=%s\\n' \"${{OXSH_MARK-unset}}\"; printf 'LC_ALL=%s\\n' \"$LC_ALL\"; printf 'PATH=%s\\n' \"$PATH\"; }} > '{}'",
+            log.display()
+        ),
+    );
+    let out = run(&z, &[("OXSH_MARK", std::ffi::OsStr::new("leak"))]);
+    assert!(out.contains("found no syntax error"), "{out}");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let mut it = text.lines();
+    let vars = it.next().unwrap();
+    for v in vars.split_whitespace() {
+        assert!(
+            ["PATH", "LC_ALL", "TMPPREFIX", "PWD", "OLDPWD", "SHLVL", "_"].contains(&v),
+            "unexpected variable {v} in {vars}"
+        );
+    }
+    assert!(vars.split_whitespace().any(|v| v == "PATH"), "{vars}");
+    assert!(vars.split_whitespace().any(|v| v == "LC_ALL"), "{vars}");
+    assert!(vars.split_whitespace().any(|v| v == "TMPPREFIX"), "{vars}");
+    assert_eq!(it.next(), Some("OXSH_MARK=unset"));
+    assert_eq!(it.next(), Some("LC_ALL=C"));
+    assert_eq!(it.next(), Some("PATH=/usr/bin:/bin"));
+    // stdin is /dev/null: reading it gives nothing, and it is not a terminal
+    let z = fake_zsh(
+        &h,
+        "rec-stdin",
+        &format!(
+            "if [ -t 0 ]; then echo tty > '{0}'; else read x; printf 'read=[%s]\\n' \"$x\" > '{0}'; fi",
+            log.display()
+        ),
+    );
+    let out = run(&z, &[]);
+    assert!(out.contains("found no syntax error"), "{out}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "read=[]\n");
+    // PATH lookup: a zsh in a relative PATH directory is not used
+    let rel = h.join("rel");
+    std::fs::create_dir_all(&rel).unwrap();
+    let marker = h.join("rel-ran");
+    let rz = fake_zsh(
+        &rel,
+        "zsh",
+        &format!("echo ran > '{}'; exit 0", marker.display()),
+    );
+    let _ = rz;
+    let a: Vec<&std::ffi::OsStr> = vec![
+        std::ffi::OsStr::new("--import-zsh"),
+        std::ffi::OsStr::new("--from"),
+        std::ffi::OsStr::new("z"),
+    ];
+    for path in ["rel", "./rel", ":rel", "rel:", ""] {
+        let _ = std::fs::remove_file(&marker);
+        let o = oxsh_env(&h, &a, &[("PATH", std::ffi::OsStr::new(path))]);
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            !marker.exists(),
+            "PATH={path:?}: the relative zsh ran: {out}"
+        );
+        assert!(
+            out.contains("The zsh syntax check was not performed"),
+            "PATH={path:?}: {out}"
+        );
+    }
+    // an absolute directory is used
+    let o = oxsh_env(&h, &a, &[("PATH", rel.as_os_str())]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(marker.exists(), "{out}");
+    assert!(out.contains("found no syntax error"), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn round11c_temp_dir_is_removed_after_the_check() {
+    let h = home("r11c-tmpdir");
+    std::fs::write(h.join("z"), "=(echo a)\nalias ok=ls\n").unwrap();
+    let td = h.join("tmp");
+    std::fs::create_dir_all(&td).unwrap();
+    let z = fake_zsh(
+        &h,
+        "rec-cwd",
+        &format!(
+            "pwd > '{}'; ls -A > '{}'",
+            h.join("cwd").display(),
+            h.join("listing").display()
+        ),
+    );
+    let o = oxsh_env(
+        &h,
+        &[
+            std::ffi::OsStr::new("--import-zsh"),
+            std::ffi::OsStr::new("--from"),
+            std::ffi::OsStr::new("z"),
+            std::ffi::OsStr::new("--zsh"),
+            z.as_os_str(),
+        ],
+        &[("TMPDIR", td.as_os_str())],
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    let cwd = std::fs::read_to_string(h.join("cwd")).unwrap();
+    let cwd = cwd.trim();
+    assert!(
+        cwd.starts_with(&format!("{}/oxsh-zsh-check-", td.display())),
+        "{cwd}"
+    );
+    // the copy of the input is there while zsh runs
+    assert_eq!(
+        std::fs::read_to_string(h.join("listing")).unwrap(),
+        "input.zsh\n"
+    );
+    assert!(!Path::new(cwd).exists(), "{cwd} was not removed");
+    assert_eq!(std::fs::read_dir(&td).unwrap().count(), 0);
+    // and after a signal death and a timeout
+    for (name, body) in [
+        ("sig", "pwd > CWD; kill -ABRT $$"),
+        ("hang", "pwd > CWD; exec sleep 30"),
+    ] {
+        let body = body.replace("CWD", &format!("'{}'", h.join("cwd").display()));
+        let z = fake_zsh(&h, name, &body);
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                z.as_os_str(),
+            ],
+            &[("TMPDIR", td.as_os_str())],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        let cwd = std::fs::read_to_string(h.join("cwd")).unwrap();
+        assert!(
+            !Path::new(cwd.trim()).exists(),
+            "{name}: {} was not removed",
+            cwd.trim()
+        );
+        assert_eq!(std::fs::read_dir(&td).unwrap().count(), 0, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&h);
 }
