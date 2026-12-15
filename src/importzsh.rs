@@ -1471,7 +1471,7 @@ fn follow(
     // `(` that did not open a subshell (`for ((`, `[[ ( a ) ]]`, `function f()`)
     let mut loose = 0usize;
     // allow list: the body of a `name()` header from the previous line cannot
-    // start with `!` or `coproc` (zsh: parse error). The pending header does
+    // start with `!`, `coproc` or `[[` (zsh: error). The pending header does
     // not record the `()` form, so `function f` followed by `!` stops too
     // (over-skip, fail closed).
     if pending == Some(Header::Function)
@@ -1479,7 +1479,7 @@ fn follow(
             toks.iter()
                 .find(|t| !matches!(t, Tok::Newline))
                 .and_then(plain),
-            Some("!" | "coproc")
+            Some("!" | "coproc" | "[[")
         )
     {
         return Err("an unrecognized function definition".into());
@@ -1565,8 +1565,8 @@ fn follow(
                 if bad && !kw {
                     return Err("an unrecognized function definition".into());
                 }
-                // `!` and `coproc` cannot start the body of `name()` in zsh
-                if !kw && matches!(plain(t), Some("!" | "coproc")) {
+                // `!`, `coproc` and `[[` cannot start the body of `name()` in zsh
+                if !kw && matches!(plain(t), Some("!" | "coproc" | "[[")) {
                     return Err("an unrecognized function definition".into());
                 }
                 if bad && kw && matches!(t, Tok::Op("&" | "&|" | "&!")) {
@@ -5594,6 +5594,8 @@ mod tests {
             // `!` / `coproc` as the body of `name()`
             "f() ! :\nalias ok=ls\n",
             "f() coproc :\nalias ok=ls\n",
+            "f() [[ :\nalias ok=ls\n",
+            "f()\n[[ :\nalias ok=ls\n",
             "f()\n! :\nalias ok=ls\n",
             "f()\ncoproc :\nalias ok=ls\n",
         ];
