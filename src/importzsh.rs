@@ -88,6 +88,10 @@ impl Lexer<'_> {
             match self.peek(0) {
                 None => return Ok(out),
                 Some(' ' | '\t') => self.i += 1,
+                // `\`-newline between tokens is removed, like a blank: the next
+                // line starts a token again, so a `#` there is a comment and a
+                // blank line stays blank (inside a word it is handled below)
+                Some('\\') if self.peek(1) == Some('\n') => self.i += 2,
                 Some('\n') => {
                     self.i += 1;
                     out.push(Tok::Newline);
@@ -1449,10 +1453,15 @@ fn follow(
     toks: &[Tok],
     stack: &mut Vec<Block>,
     pending: Option<Header>,
+    open: &mut OpenCmd,
 ) -> Result<Option<Header>, String> {
     let mut at_cmd = true;
     // after a function header, before its body
     let mut fn_pend = false;
+    // the pending header is the `()` form, whose body is required
+    let mut pend_paren = false;
+    // a redirection after that header (`f() >x`) is a complete definition
+    let mut redir_after_header = false;
     // after `repeat`: 1 = count expected, 2 = count seen, before the sublist
     let mut rep = if pending == Some(Header::Repeat) {
         2u8
@@ -1479,6 +1488,11 @@ fn follow(
             None
         };
         if let Some(end) = header_to {
+            let kw = plain(&toks[i]) == Some("function");
+            if at_cmd {
+                open.command();
+            }
+            pend_paren = !kw;
             fn_pend = true;
             rep = 0;
             at_cmd = true;
@@ -1491,7 +1505,11 @@ fn follow(
         match &toks[i] {
             Tok::Newline => at_cmd = true,
             Tok::Op(";") if fn_pend || rep > 0 => {} // a term
+            Tok::Op(";") => at_cmd = true,
             Tok::Op("(") => {
+                if at_cmd {
+                    open.command();
+                }
                 if at_cmd && !in_case {
                     stack.push(Block::Paren);
                 } else if !in_case {
@@ -1502,6 +1520,11 @@ fn follow(
                 rep = 0;
             }
             Tok::Op(")") => {
+                if (in_case || top == Some(Block::Paren) || loose == 0)
+                    && !open.closer_ok(fn_pend && pend_paren && !redir_after_header)
+                {
+                    return Err(open.why(fn_pend && pend_paren && !redir_after_header));
+                }
                 if loose > 0 && top != Some(Block::Paren) {
                     loose -= 1;
                 } else if top == Some(Block::Paren) {
@@ -1515,16 +1538,28 @@ fn follow(
                 if !in_case {
                     return Err(format!("a `{op}` outside a `case`"));
                 }
+                if !open.closer_ok(fn_pend && pend_paren && !redir_after_header) {
+                    return Err(open.why(fn_pend && pend_paren && !redir_after_header));
+                }
                 at_cmd = true;
             }
             Tok::Op(op) if is_redirection(op) => {
+                // a redirection can be the whole body of `f()`
+                if fn_pend {
+                    redir_after_header = true;
+                }
+                open.command();
                 i += 1; // the file name
             }
-            Tok::Op(_) => {
+            Tok::Op(op) => {
                 // `&`, `&&`, `|`, `||`: fail closed, a pending header stays pending
+                if matches!(*op, "|" | "|&") {
+                    open.pipe = true;
+                }
                 at_cmd = true;
             }
             Tok::Array { .. } => {
+                open.command();
                 at_cmd = false;
                 fn_pend = false;
                 rep = 0;
@@ -1532,6 +1567,15 @@ fn follow(
             w @ Tok::Word(_) => {
                 let p = plain(w).unwrap_or("\u{0}");
                 let was_at_cmd = at_cmd;
+                let closes = matches!(p, "}" | "fi" | "done" | "esac" | "else" | "elif" | "then")
+                    || (p == "end" && top == Some(Block::Foreach));
+                if was_at_cmd && closes {
+                    if !open.closer_ok(fn_pend && pend_paren && !redir_after_header) {
+                        return Err(open.why(fn_pend && pend_paren && !redir_after_header));
+                    }
+                } else if was_at_cmd && !(fn_pend || rep > 0) {
+                    open.command();
+                }
                 let pop = |stack: &mut Vec<Block>, want: Block, kw: &str| {
                     if stack.last() == Some(&want) {
                         stack.pop();
@@ -1603,6 +1647,9 @@ fn follow(
             }
         }
         i += 1;
+    }
+    if fn_pend && pend_paren && !redir_after_header {
+        open.body = true;
     }
     Ok(if fn_pend {
         Some(Header::Function)
@@ -1723,6 +1770,36 @@ fn ends_with_continuation(toks: &[Tok]) -> bool {
         .is_some_and(|t| matches!(t, Tok::Op("&&" | "||" | "|" | "|&")))
 }
 
+/// Commands that zsh requires but that have not come yet, kept across logical
+/// lines: the body of a `name()` definition, or the right side of a `|`/`|&`.
+/// A block cannot end (`}`, `fi`, `done`, `esac`, `;;`, `)`, `else`, `elif`)
+/// while one of them is missing: zsh reports a parse error and stops.
+#[derive(Debug, Default)]
+struct OpenCmd {
+    body: bool,
+    pipe: bool,
+}
+
+impl OpenCmd {
+    /// A command (or a redirection, which can be a `name()` body) starts.
+    fn command(&mut self) {
+        self.body = false;
+        self.pipe = false;
+    }
+
+    fn closer_ok(&self, body_pending_here: bool) -> bool {
+        !self.body && !self.pipe && !body_pending_here
+    }
+
+    fn why(&self, body_pending_here: bool) -> String {
+        if self.body || body_pending_here {
+            "a `name()` function definition without its body".into()
+        } else {
+            "a `|` without a command after it".into()
+        }
+    }
+}
+
 /// Here-documents started on a line: `(delimiter, strip leading tabs)`.
 fn heredocs(toks: &[Tok]) -> Result<Vec<(String, bool)>, String> {
     let mut v = Vec::new();
@@ -1787,6 +1864,8 @@ pub fn translate(input: &[u8]) -> Import {
     let mut fn_pending: Option<(usize, Header)> = None;
     // the previous logical line ended with `&&`, `||`, `|` or `|&`
     let mut cont_from: Option<usize> = None;
+    // a `name()` body or a `|` right side that zsh still requires
+    let mut open = OpenCmd::default();
     let mut note_pending: Option<(usize, usize)> = None; // (skipped index, line)
     let mut pending_heredocs: std::collections::VecDeque<(String, bool, usize)> =
         Default::default();
@@ -1884,7 +1963,7 @@ pub fn translate(input: &[u8]) -> Import {
         } else {
             None
         };
-        let header = match follow(&toks, &mut stack, carried) {
+        let header = match follow(&toks, &mut stack, carried, &mut open) {
             Ok(h) => h,
             Err(why) => {
                 st.stopped_at = Some(n);
@@ -1927,6 +2006,25 @@ pub fn translate(input: &[u8]) -> Import {
             .all(|t| matches!(t, Tok::Op(";") | Tok::Newline))
         {
             st.skip(buf_start, &first_line_text, "an empty command (`;`)", &[]);
+            continue;
+        }
+        // a logical line of only `&`, `&|`, `&!` (and `;`): zsh reports a parse
+        // error and stops, like the other stray tokens
+        if toks.iter().any(|t| matches!(t, Tok::Op("&" | "&|" | "&!")))
+            && toks
+                .iter()
+                .all(|t| matches!(t, Tok::Op("&" | "&|" | "&!" | ";") | Tok::Newline))
+        {
+            st.stopped_at = Some(n);
+            stop = Some(format!(
+                "not followed: line {n} has a `&` without a command"
+            ));
+            st.skip(
+                buf_start,
+                &first_line_text,
+                stop.clone().unwrap(),
+                &all_targets,
+            );
             continue;
         }
         // a previous logical line ended with `&&`, `||`, `|` or `|&`: this
@@ -4463,10 +4561,10 @@ mod tests {
     /// without a target before `()`.
     #[test]
     fn a_header_inside_a_closed_block_and_a_redirection_without_target() {
-        for src in [
-            "{ f()\nalias zz=b\n}\nalias ok=ls\n",
-            "if true; then f()\nfi\nalias ok=ls\n",
-        ] {
+        // `if true; then f()` / `fi` was here until round 7: it is a zsh parse
+        // error (the `name()` body is missing), so it now stops; see
+        // `a_block_that_ends_before_a_required_command_stops_the_translation`.
+        for src in ["{ f()\nalias zz=b\n}\nalias ok=ls\n"] {
             let imp = t(src);
             assert_eq!(
                 imp.aliases.keys().collect::<Vec<_>>(),
@@ -4477,6 +4575,84 @@ mod tests {
         // `f > ()` is a zsh parse error; translation stops, nothing is imported
         let imp = t("f > ()\nalias zz=b\nalias ok=ls\n");
         assert!(imp.aliases.is_empty(), "{imp:?}");
+    }
+
+    /// Round 7: a `\`-newline after a trailing operator, followed by a blank
+    /// or comment line, keeps the continuation (compared with zsh 5.9.2, which
+    /// does not define ok for the `&&` cases; the `||`/`|` cases are skipped
+    /// fail closed).
+    #[test]
+    fn a_backslash_newline_before_a_blank_or_comment_line_keeps_the_continuation() {
+        for src in [
+            "false && \\\n\nalias ok=ls\n",
+            "false && \\\n# c\nalias ok=ls\n",
+            "false && \\\n\n# c\n\nalias ok=ls\n",
+            "false && \\\n\\\n\nalias ok=ls\n",
+            "false && \\\n   \nalias ok=ls\n",
+            "false || \\\n\nalias ok=ls\n",
+            "false | \\\n\nalias ok=ls\n",
+            "false |& \\\n\nalias ok=ls\n",
+            "false | \\\n# c\nalias ok=ls\n",
+            "function f\nalias zz=b && \\\n\nalias ok=ls\n",
+            "false && \\\n\nalias ok=ls &&\nalias ok2=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+            assert!(!imp.aliases.contains_key("ok2"), "{src:?}: {imp:?}");
+        }
+        // `#` joined to a word by `\`-newline is not a comment
+        let imp = t("echo a\\\n# not a comment\nalias ok=ls\n");
+        assert!(imp.aliases.contains_key("ok"), "{imp:?}");
+    }
+
+    /// Round 7 (refuter, pre-existing): a logical line of only `&` or `&|` is a
+    /// zsh parse error; translation stops like for the other stray tokens.
+    #[test]
+    fn a_line_of_only_ampersand_stops_the_translation() {
+        for src in [
+            "alias a1=b\n&\nalias ok=ls\n",
+            "alias a1=b\n&|\nalias ok=ls\n",
+            "&\nalias ok=ls\n",
+            "alias a1=b\n&;\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+            assert!(imp.stopped_at.is_some(), "{src:?}: {imp:?}");
+        }
+        // `&` after a command is a background command, not a stray token
+        let imp = t("alias a1=b &\nalias ok=ls\n");
+        assert!(imp.aliases.contains_key("ok"), "{imp:?}");
+    }
+
+    /// Round 7 (maintainer probe): a block that ends while zsh still requires a
+    /// command (the body of `name()`, or the right side of `|`) is a parse
+    /// error; translation stops.
+    #[test]
+    fn a_block_that_ends_before_a_required_command_stops_the_translation() {
+        for src in [
+            "{\nalias zz=b |\n}\nalias ok=ls\n",
+            "if true; then f()\nfi\nalias ok=ls\n",
+            "{ f()\n}\nalias ok=ls\n",
+            "{ f() }\nalias ok=ls\n",
+            "if true; then f(); fi\nalias ok=ls\n",
+            "(\nalias zz=b |\n)\nalias ok=ls\n",
+            "while false; do f()\ndone\nalias ok=ls\n",
+            "case x in a) f()\n;;\nesac\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+            assert!(imp.stopped_at.is_some(), "{src:?}: {imp:?}");
+        }
+        // valid in zsh: ok is imported
+        for src in [
+            "if true; then function f\nfi\nalias ok=ls\n",
+            "{ f() >x\n}\nalias ok=ls\n",
+            "{ f()\nalias zz=b\n}\nalias ok=ls\n",
+            "{ alias zz=b &&\n}\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+        }
     }
 
     /// The header recognizer on its own: it only accepts words and

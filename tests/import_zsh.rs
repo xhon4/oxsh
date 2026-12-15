@@ -388,10 +388,48 @@ fn a_continuation_after_and_or_is_not_imported() {
         ("alias a1=b ||\nalias a2=c |\nalias ok=ls\n", false),
         ("f()\nrepeat 2\nalias zz=b &&\nalias ok=ls\n", false),
         ("{ f()\nalias zz=b\n}\nalias ok=ls\n", true),
-        ("if true; then f()\nfi\nalias ok=ls\n", true),
+        // a zsh parse error (`name()` without its body): stopped since round 7
+        ("if true; then f()\nfi\nalias ok=ls\n", false),
     ];
     for (n, (src, want_ok)) in cases.iter().enumerate() {
         let h = home(&format!("cont{n}"));
+        let rc = h.join("z");
+        std::fs::write(&rc, src).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+            .args(["--import-zsh", "--from"])
+            .arg(&rc)
+            .env_clear()
+            .env("HOME", &h)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&h)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{src:?}");
+        assert_eq!(out.contains("\"ok\" = \"ls\""), *want_ok, "{src:?}: {out}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}
+
+#[test]
+fn round7_backslash_blank_stray_ampersand_and_unfinished_blocks() {
+    // (input, ok imported?) compared with zsh 5.9.2
+    let cases: &[(&str, bool)] = &[
+        ("false && \\\n\nalias ok=ls\n", false),
+        ("false && \\\n# c\nalias ok=ls\n", false),
+        ("false && \\\n\\\n\nalias ok=ls\n", false),
+        ("false | \\\n\nalias ok=ls\n", false),
+        ("false || \\\n\nalias ok=ls\n", false),
+        ("alias a1=b\n&\nalias ok=ls\n", false),
+        ("alias a1=b\n&|\nalias ok=ls\n", false),
+        ("{\nalias zz=b |\n}\nalias ok=ls\n", false),
+        ("if true; then f()\nfi\nalias ok=ls\n", false),
+        ("{ f()\nalias zz=b\n}\nalias ok=ls\n", true),
+        ("alias a1=b &\nalias ok=ls\n", true),
+    ];
+    for (n, (src, want_ok)) in cases.iter().enumerate() {
+        let h = home(&format!("r7-{n}"));
         let rc = h.join("z");
         std::fs::write(&rc, src).unwrap();
         let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
