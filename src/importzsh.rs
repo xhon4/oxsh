@@ -4564,14 +4564,13 @@ mod tests {
         // `if true; then f()` / `fi` was here until round 7: it is a zsh parse
         // error (the `name()` body is missing), so it now stops; see
         // `a_block_that_ends_before_a_required_command_stops_the_translation`.
-        for src in ["{ f()\nalias zz=b\n}\nalias ok=ls\n"] {
-            let imp = t(src);
-            assert_eq!(
-                imp.aliases.keys().collect::<Vec<_>>(),
-                ["ok"],
-                "{src:?}: {imp:?}"
-            );
-        }
+        let src = "{ f()\nalias zz=b\n}\nalias ok=ls\n";
+        let imp = t(src);
+        assert_eq!(
+            imp.aliases.keys().collect::<Vec<_>>(),
+            ["ok"],
+            "{src:?}: {imp:?}"
+        );
         // `f > ()` is a zsh parse error; translation stops, nothing is imported
         let imp = t("f > ()\nalias zz=b\nalias ok=ls\n");
         assert!(imp.aliases.is_empty(), "{imp:?}");
