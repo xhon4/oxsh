@@ -1454,6 +1454,7 @@ fn follow(
     stack: &mut Vec<Block>,
     pending: Option<Header>,
     open: &mut OpenCmd,
+    cond: &mut bool,
 ) -> Result<Option<Header>, String> {
     let mut at_cmd = true;
     // after a function header, before its body
@@ -1490,6 +1491,10 @@ fn follow(
     // command before it: zsh reports a parse error (`a; &`, `a & &`, `{ & }`,
     // `time &`, `case x in a) & ;;`).
     let mut cmd_seen = false;
+    // allow list: a real command word (not only assignments or redirections)
+    // has started. zsh rejects `&`, `&|`, `&!` after an assignment-only or
+    // redirection-only command (`x=1 &`, `>x &`), but accepts `&&`, `||`, `|`.
+    let mut cmd_word = false;
     // the `repeat N` count is not a command
     let mut count_word = false;
     // start of the current simple command (after the last separator)
@@ -1573,6 +1578,14 @@ fn follow(
                     return Err("an unrecognized function definition".into());
                 }
             }
+            // allow list: a function definition in the condition of `if`, `elif`,
+            // `while` or `until` (before `then`/`do`) stops (over-skip when the
+            // definition has its body and `then`/`do` follows)
+            if *cond {
+                return Err(
+                    "a function definition in the condition of `if`/`while`/`until`".into(),
+                );
+            }
             pend_paren = !kw;
             fn_pend = true;
             rep = 0;
@@ -1588,16 +1601,19 @@ fn follow(
                 at_cmd = true;
                 cmd_start = i + 1;
                 cmd_seen = false;
+                cmd_word = false;
             }
             Tok::Op(";") if fn_pend || rep > 0 => {
                 cmd_start = i + 1;
                 cmd_seen = false;
+                cmd_word = false;
             } // a term
             Tok::Op(";") => {
                 at_cmd = true;
                 cmd_start = i + 1;
                 repeat_mod = false;
                 cmd_seen = false;
+                cmd_word = false;
             }
             // allow list: `()` that is not part of a recognized header (for
             // example `for x in f()`) is not modelled
@@ -1629,10 +1645,12 @@ fn follow(
                 } else if top == Some(Block::Paren) {
                     stack.pop();
                     cmd_seen = true; // `( ... )` is a command
+                    cmd_word = true;
                 } else if !in_case {
                     return Err("a `)` without a matching `(`".into());
                 } else {
-                    cmd_seen = false; // `case` pattern
+                    cmd_seen = false;
+                    cmd_word = false; // `case` pattern
                 }
                 at_cmd = true;
                 cmd_start = i + 1;
@@ -1646,6 +1664,7 @@ fn follow(
                 }
                 at_cmd = true;
                 cmd_seen = false;
+                cmd_word = false;
             }
             Tok::Op(op) if is_redirection(op) => {
                 // a redirection can be the whole body of `f()`
@@ -1663,6 +1682,11 @@ fn follow(
                 {
                     return Err(format!("a `{op}` without a command before it"));
                 }
+                if matches!(*op, "&" | "&|" | "&!") && !cmd_word && !(fn_pend && !pend_paren) {
+                    return Err(format!(
+                        "a `{op}` after a command without a command word (only assignments or redirections)"
+                    ));
+                }
                 // `&`, `&&`, `|`, `||`: fail closed, a pending header stays pending
                 if matches!(*op, "|" | "|&") {
                     open.pipe = true;
@@ -1671,6 +1695,7 @@ fn follow(
                 cmd_start = i + 1;
                 repeat_mod = false;
                 cmd_seen = false;
+                cmd_word = false;
             }
             Tok::Array { .. } => {
                 open.command();
@@ -1706,15 +1731,25 @@ fn follow(
                     stack.push(Block::Loop);
                     rep = 0;
                     at_cmd = true;
+                } else if p == "}"
+                    && stack.last() != Some(&Block::Brace)
+                    && !stack.contains(&Block::Brace)
+                {
+                    // allow list: an unquoted `}` word with no open `{` is a
+                    // zsh parse error, in command position or as an argument
+                    // (`echo }`)
+                    return Err("a `}` without a matching `{`".into());
                 } else if p == "}" && stack.last() == Some(&Block::Brace) {
                     stack.pop();
                     at_cmd = false;
                     cmd_seen = true; // `{ ... }` is a command
-                } else if p == "{" && (at_cmd || fn_pend) {
+                    cmd_word = true;
+                } else if p == "{" && (at_cmd || fn_pend || rep > 0) {
                     stack.push(Block::Brace);
                     at_cmd = true;
                     cmd_start = i + 1;
                     cmd_seen = false;
+                    cmd_word = false;
                 } else if at_cmd {
                     match p {
                         "if" => stack.push(Block::If),
@@ -1757,6 +1792,18 @@ fn follow(
                 } else {
                     cmd_seen = true;
                 }
+                // an assignment (`x=1`, `x+=1`, `x[1]=2`) is not a command word
+                let assign = matches!(w, Tok::Word(wd) if assign_name(wd).is_some())
+                    // a file-descriptor prefix (`2>x`) is not a command word
+                    || (at_cmd_fd(p)
+                        && matches!(toks.get(i + 1), Some(Tok::Op(op)) if is_redirection(op)));
+                if !assign
+                    && !count_word
+                    && !(matches!(p, "time" | "!" | "coproc" | "nocorrect" | "noglob")
+                        && was_at_cmd)
+                {
+                    cmd_word = true;
+                }
                 // a reserved word that starts a new command after it
                 if was_at_cmd
                     && matches!(
@@ -1778,12 +1825,25 @@ fn follow(
                 {
                     cmd_start = i + 1;
                 }
+                // condition of `if`/`elif`/`while`/`until`: from the keyword to
+                // `then`/`do` (or the end of the construct)
+                if was_at_cmd {
+                    match p {
+                        "if" | "elif" | "while" | "until" => *cond = true,
+                        "then" | "do" | "else" | "fi" | "done" => *cond = false,
+                        _ => {}
+                    }
+                }
                 // a reserved word after which a new command is expected
                 if was_at_cmd && matches!(p, "{" | "then" | "else" | "elif" | "do") {
                     cmd_seen = false;
+                    cmd_word = false;
                 }
                 if was_at_cmd && matches!(p, "}" | "fi" | "done" | "esac" | "end") {
                     cmd_seen = true; // the compound command is complete
+                }
+                if was_at_cmd && matches!(p, "fi" | "done" | "esac" | "end") {
+                    cmd_word = true;
                 }
                 if p == "repeat" && was_at_cmd {
                     // handled above
@@ -2012,6 +2072,129 @@ fn not_simple(toks: &[Tok]) -> Option<String> {
 }
 
 /// Translate the text of a zshrc. Pure: no file, no process, no expansion.
+/// Does the text contain a command substitution `$(...)`, a backtick
+/// substitution or a `${(...)` parameter expansion that spans a line break?
+/// Plain quotes and `$((...))` arithmetic do not count. Fail closed: when in
+/// doubt the answer is `true`.
+fn multiline_substitution(text: &str) -> bool {
+    let c: Vec<char> = text.chars().collect();
+    // what is open, innermost last
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ctx {
+        Top,
+        Dq,
+        Sq,
+        Sub { started: usize, backtick: bool },
+    }
+    let mut st = vec![Ctx::Top];
+    let mut line = 0usize;
+    let mut i = 0usize;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\n' {
+            line += 1;
+        }
+        let top = *st.last().unwrap_or(&Ctx::Top);
+        if top == Ctx::Sq {
+            if ch == '\'' {
+                st.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            if c.get(i + 1) == Some(&'\n') {
+                line += 1;
+            }
+            i += 2;
+            continue;
+        }
+        match top {
+            Ctx::Dq => {
+                if ch == '"' {
+                    st.pop();
+                    i += 1;
+                    continue;
+                }
+            }
+            Ctx::Sub { backtick: true, .. } if ch == '`' => {
+                if let Some(Ctx::Sub { started, .. }) = st.pop()
+                    && started != line
+                {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
+            Ctx::Sub {
+                backtick: false, ..
+            } if ch == ')' => {
+                if let Some(Ctx::Sub { started, .. }) = st.pop()
+                    && started != line
+                {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        // openers, in Top, Dq and Sub contexts
+        if ch == '\'' && top != Ctx::Dq {
+            st.push(Ctx::Sq);
+        } else if ch == '"' {
+            if top == Ctx::Dq {
+                st.pop();
+            } else {
+                st.push(Ctx::Dq);
+            }
+        } else if ch == '`' {
+            st.push(Ctx::Sub {
+                started: line,
+                backtick: true,
+            });
+        } else if ch == '$' && c.get(i + 1) == Some(&'(') {
+            if c.get(i + 2) == Some(&'(') {
+                // arithmetic: not tracked, but a newline inside is harmless
+                i += 3;
+                continue;
+            }
+            st.push(Ctx::Sub {
+                started: line,
+                backtick: false,
+            });
+            i += 2;
+            continue;
+        } else if ch == '$' && c.get(i + 1) == Some(&'{') && c.get(i + 2) == Some(&'(') {
+            // `${(` flags: the expansion ends at `}`; treat it like a substitution
+            st.push(Ctx::Sub {
+                started: line,
+                backtick: false,
+            });
+            i += 3;
+            continue;
+        } else if ch == '('
+            && matches!(
+                top,
+                Ctx::Sub {
+                    backtick: false,
+                    ..
+                }
+            )
+        {
+            // nested parentheses inside a substitution: track as a substitution
+            st.push(Ctx::Sub {
+                started: line,
+                backtick: false,
+            });
+        }
+        i += 1;
+    }
+    // an unclosed substitution that reached a later line
+    st.iter()
+        .any(|x| matches!(x, Ctx::Sub { started, .. } if *started != line))
+}
+
 pub fn translate(input: &[u8]) -> Import {
     let mut st = State::default();
     let mut stack: Vec<Block> = Vec::new();
@@ -2019,6 +2202,8 @@ pub fn translate(input: &[u8]) -> Import {
     // a header (`f()` / `function f`, or short-form `repeat N`) whose command
     // starts on a later line
     let mut fn_pending: Option<(usize, Header)> = None;
+    // inside the condition of `if`/`elif`/`while`/`until` (before `then`/`do`)
+    let mut cond = false;
     // the previous logical line ended with `&&`, `||`, `|` or `|&`
     let mut cont_from: Option<usize> = None;
     // a `name()` body or a `|` right side that zsh still requires
@@ -2120,7 +2305,7 @@ pub fn translate(input: &[u8]) -> Import {
         } else {
             None
         };
-        let header = match follow(&toks, &mut stack, carried, &mut open) {
+        let header = match follow(&toks, &mut stack, carried, &mut open, &mut cond) {
             Ok(h) => h,
             Err(why) => {
                 st.stopped_at = Some(n);
@@ -2180,7 +2365,16 @@ pub fn translate(input: &[u8]) -> Import {
             .all(|t| matches!(t, Tok::Op(";") | Tok::Newline)))
         {
             st.stopped_at = Some(n);
-            stop = Some(format!("not followed: line {n} starts with an operator"));
+            // `;` is a separator, not a control operator
+            let what = if matches!(
+                toks.iter().find(|t| !matches!(t, Tok::Newline)),
+                Some(Tok::Op(";"))
+            ) {
+                "a separator"
+            } else {
+                "an operator"
+            };
+            stop = Some(format!("not followed: line {n} starts with {what}"));
             st.skip(
                 buf_start,
                 &first_line_text,
@@ -2266,6 +2460,21 @@ pub fn translate(input: &[u8]) -> Import {
         }
         if let Some(why) = buf_bad {
             st.skip(buf_start, &first_line_text, why, &all_targets);
+            continue;
+        }
+        // allow list: a `$(...)`, backtick or `${(...)` substitution that spans
+        // lines is not followed (its contents may hold a parse error); stop
+        if multi && multiline_substitution(&logical) {
+            st.stopped_at = Some(n);
+            stop = Some(format!(
+                "not followed: lines {buf_start}-{n} have a substitution that spans lines"
+            ));
+            st.skip(
+                buf_start,
+                &first_line_text,
+                stop.clone().unwrap(),
+                &all_targets,
+            );
             continue;
         }
         if multi {
@@ -5692,5 +5901,107 @@ mod tests {
         let imp = t("false &&\nalias ok=ls\n");
         let text = render(&imp, "t");
         assert!(text.contains("; continues on line 2"), "{text}");
+    }
+
+    /// Round 10 (refuter round 9, B1-B5). Every input with `false` is a zsh
+    /// 5.9.2 parse error: zsh defines no `ok`.
+    #[test]
+    fn round10_assignments_redirections_brace_substitutions_and_conditions() {
+        let leaks: &[&str] = &[
+            // B1: assignment-only command followed by `&`, `&|`, `&!`
+            "x=1 &\nalias ok=ls\n",
+            "x=1 &|\nalias ok=ls\n",
+            "x=1 &!\nalias ok=ls\n",
+            "a=1 b=2 &\nalias ok=ls\n",
+            "x=(1) &\nalias ok=ls\n",
+            "x+=1 &\nalias ok=ls\n",
+            "x[1]=2 &\nalias ok=ls\n",
+            "x=1 &\n\nalias ok=ls\n",
+            // B2: redirection-only command followed by `&`
+            ">x &\nalias ok=ls\n",
+            "2>x &\nalias ok=ls\n",
+            "{ >x & }\nalias ok=ls\n",
+            ">x & >y\nalias ok=ls\n",
+            ">x & echo a\nalias ok=ls\n",
+            // B3: `}` as an argument with no open `{`
+            "echo }\nalias ok=ls\n",
+            "echo }\nalias zz=b\n}\nalias ok=ls\n",
+            "echo hi; echo }\nalias ok=ls\n",
+            "echo } &\nalias ok=ls\n",
+            "echo } ;\nalias ok=ls\n",
+            "echo } }\nalias ok=ls\n",
+            "for x in }; do :; done\nalias ok=ls\n",
+            // B4: multi-line substitutions
+            "x=$(\n&\n)\nalias ok=ls\n",
+            "echo `\n&\n`\nalias ok=ls\n",
+            "x=$(\necho }\n)\nalias ok=ls\n",
+            "x=$(\n}\n)\nalias ok=ls\n",
+            "echo $(\nfi\n)\nalias ok=ls\n",
+            "x=$(\nfi\n)\nalias ok=ls\n",
+            "x=`\n}\n`\nalias ok=ls\n",
+            "x=\"${(\n)}\"\nalias ok=ls\n",
+            // B5: function definition in a condition
+            "if f()\n:\nfi\nalias ok=ls\n",
+            "while f()\n:\ndone\nalias ok=ls\n",
+            "until f()\n:\ndone\nalias ok=ls\n",
+            "if true; then\nelif f()\n:\nfi\nalias ok=ls\n",
+            "if f() { :; }\n:\nfi\nalias ok=ls\n",
+            "if function f\n:\nfi\nalias ok=ls\n",
+            "if noglob f()\n:\nfi\nalias ok=ls\n",
+            "if f g h ()\n:\nfi\nalias ok=ls\n",
+            "if f() >x\n:\nfi\nalias ok=ls\n",
+            "if f()\n{\n:\n}\nfi\nalias ok=ls\n",
+            "if\nf()\n:\nfi\nalias ok=ls\n",
+        ];
+        for src in leaks {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+            assert!(imp.stopped_at.is_some(), "{src:?}: {imp:?}");
+        }
+        // valid in zsh 5.9.2: ok is imported
+        for src in [
+            ">x echo a &\nalias ok=ls\n",
+            "x=1 echo a &\nalias ok=ls\n",
+            "typeset x=1 &\nalias ok=ls\n",
+            "=ls &\nalias ok=ls\n",
+            "echo a &\nalias ok=ls\n",
+            "{ :; } &\nalias ok=ls\n",
+            "( : ) &\nalias ok=ls\n",
+            "if false; then :; fi &\nalias ok=ls\n",
+            "2>x echo &\nalias ok=ls\n",
+            "echo '}'\nalias ok=ls\n",
+            "echo \\}\nalias ok=ls\n",
+            "echo {a,b}\nalias ok=ls\n",
+            "x=}\nalias ok=ls\n",
+            "{ echo }\nalias ok=ls\n",
+            "{ echo; }\nalias ok=ls\n",
+            "repeat 3 { alias zz=b }\nalias ok=ls\n",
+            "f() { alias zz=b }\nalias ok=ls\n",
+            "x=\"a\n$(echo b)\"\nalias ok=ls\n",
+            "x=$((\n1+2 ))\nalias ok=ls\n",
+            "x=\"a\nb\"\nalias ok=ls\n",
+            "x='a\nb'\nalias ok=ls\n",
+            "echo a\\\nb\nalias ok=ls\n",
+            "if true; then f()\n:\nfi\nalias ok=ls\n",
+            "while false; do f()\n:\ndone\nalias ok=ls\n",
+            "if true; then :; fi\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+        }
+        // valid in zsh but over-skipped (fail closed): a multi-line substitution,
+        // and a function definition in a condition
+        for src in [
+            "x=$(\n  echo hi\n)\nalias ok=ls\n",
+            "if f() { :; }\nthen :; fi\nalias ok=ls\n",
+            "if f() { :; }; then :; fi\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+        }
+        // advocate r9: `;` is a separator, not an operator
+        let imp = t("; alias ok=ls\n");
+        let text = render(&imp, "t");
+        assert!(text.contains("starts with a separator"), "{text}");
     }
 }

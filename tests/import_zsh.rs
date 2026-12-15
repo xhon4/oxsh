@@ -566,3 +566,69 @@ fn round9_operators_in_command_position_and_validator_test_gaps() {
     assert!(out.contains("; continues on line 2"), "{out}");
     let _ = std::fs::remove_dir_all(&h);
 }
+
+#[test]
+fn round10_assignments_redirections_brace_substitutions_and_conditions() {
+    // (input, ok imported?) compared with zsh 5.9.2
+    let cases: &[(&str, bool)] = &[
+        ("x=1 &\nalias ok=ls\n", false),
+        ("x=1 &|\nalias ok=ls\n", false),
+        ("a=1 b=2 &\nalias ok=ls\n", false),
+        ("x=(1) &\nalias ok=ls\n", false),
+        (">x &\nalias ok=ls\n", false),
+        ("2>x &\nalias ok=ls\n", false),
+        ("{ >x & }\nalias ok=ls\n", false),
+        (">x & >y\nalias ok=ls\n", false),
+        (">x & echo a\nalias ok=ls\n", false),
+        ("echo }\nalias ok=ls\n", false),
+        ("echo hi; echo }\nalias ok=ls\n", false),
+        ("echo } &\nalias ok=ls\n", false),
+        ("echo } ;\nalias ok=ls\n", false),
+        ("echo } }\nalias ok=ls\n", false),
+        ("x=$(\n&\n)\nalias ok=ls\n", false),
+        ("echo `\n&\n`\nalias ok=ls\n", false),
+        ("x=$(\necho }\n)\nalias ok=ls\n", false),
+        ("x=$(\n}\n)\nalias ok=ls\n", false),
+        ("echo $(\nfi\n)\nalias ok=ls\n", false),
+        ("x=$(\nfi\n)\nalias ok=ls\n", false),
+        ("x=`\n}\n`\nalias ok=ls\n", false),
+        ("x=\"${(\n)}\"\nalias ok=ls\n", false),
+        ("if f()\n:\nfi\nalias ok=ls\n", false),
+        ("while f()\n:\ndone\nalias ok=ls\n", false),
+        ("until f()\n:\ndone\nalias ok=ls\n", false),
+        ("if true; then\nelif f()\n:\nfi\nalias ok=ls\n", false),
+        ("if f() { :; }\n:\nfi\nalias ok=ls\n", false),
+        ("if function f\n:\nfi\nalias ok=ls\n", false),
+        ("if noglob f()\n:\nfi\nalias ok=ls\n", false),
+        ("if f g h ()\n:\nfi\nalias ok=ls\n", false),
+        ("if f() >x\n:\nfi\nalias ok=ls\n", false),
+        ("if f()\n{\n:\n}\nfi\nalias ok=ls\n", false),
+        // valid in zsh 5.9.2
+        (">x echo a &\nalias ok=ls\n", true),
+        ("x=1 echo a &\nalias ok=ls\n", true),
+        ("echo '}'\nalias ok=ls\n", true),
+        ("{ echo }\nalias ok=ls\n", true),
+        ("repeat 3 { alias zz=b }\nalias ok=ls\n", true),
+        ("x=\"a\nb\"\nalias ok=ls\n", true),
+        ("if true; then f()\n:\nfi\nalias ok=ls\n", true),
+    ];
+    for (n, (src, want_ok)) in cases.iter().enumerate() {
+        let h = home(&format!("r10-{n}"));
+        let rc = h.join("z");
+        std::fs::write(&rc, src).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+            .args(["--import-zsh", "--from"])
+            .arg(&rc)
+            .env_clear()
+            .env("HOME", &h)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&h)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{src:?}");
+        assert_eq!(out.contains("\"ok\" = \"ls\""), *want_ok, "{src:?}: {out}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}
