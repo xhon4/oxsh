@@ -3728,7 +3728,18 @@ fn run_steps(
             std::env::var_os("PATH").as_deref(),
         )
     };
-    let check_note = apply_oracle(&mut imp, &bytes, &oracle);
+    let mut check_note = apply_oracle(&mut imp, &bytes, &oracle);
+    // spec v2.4: aliases whose body is shell syntax are expanded by sourced
+    // zsh but not by `zsh -n`
+    if !matches!(oracle, crate::zshoracle::Outcome::NotPerformed { .. })
+        && let Some((line, why)) = alias_grammar_stop(&bytes)
+        && imp.stopped_at.is_none_or(|s| line < s)
+    {
+        imp = translate_until(&bytes, Some((line, why.as_str())));
+        check_note.push_str(&format!(
+            " {why}. Use --no-zsh-check to import with the built-in checks only."
+        ));
+    }
     let text = render(&imp, &source.display().to_string());
     if let Err(why) = verify(&imp, &text) {
         wl!(err, "oxsh: --import-zsh: {why}; nothing written");
@@ -3834,6 +3845,198 @@ pub fn run_import_zsh(opts: Opts) -> i32 {
         &mut std::io::stderr(),
         &crate::config::now_stamp(),
     )
+}
+
+
+// ── alias expansion and the syntax check (spec v2.4) ─────────────────────
+
+/// Words that open, close or continue a construct when an alias expands to
+/// them in command position.
+const GRAMMAR_WORDS: &[&str] = &[
+    "{", "}", "(", ")", "[[", "]]", "((", "))", "if", "then", "elif", "else", "fi", "case", "esac",
+    "for", "while", "until", "select", "repeat", "do", "done", "function", "coproc", "time", "!",
+    "{|", "}",
+];
+
+/// Can this alias body change the grammar when zsh expands it? True if any
+/// of its words is a reserved word or a bracket token, if it contains a
+/// bracket character, or if it ends with `|`, `&`, `&&`, `||` or `\`.
+/// Bodies such as `ls -l`, `cmd; cmd2` or `cmd | grep x` are not.
+fn alias_body_changes_grammar(body: &str) -> bool {
+    let t = body.trim_end();
+    if t.ends_with('\\') || t.ends_with('|') || t.ends_with('&') {
+        return true;
+    }
+    if body.contains(['{', '}', '(', ')']) || body.contains("[[") || body.contains("]]") {
+        return true;
+    }
+    body.split(|c: char| c.is_whitespace() || ";|&".contains(c))
+        .any(|w| GRAMMAR_WORDS.contains(&w))
+}
+
+/// Split a logical line into shell words, honouring quotes and backslashes.
+/// `None` if a quote is not closed on this line.
+fn shell_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(x) => cur.push(x),
+                        None => return None,
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => {
+                            if let Some(x) = chars.next() {
+                                cur.push(x);
+                            }
+                        }
+                        Some(x) => cur.push(x),
+                        None => return None,
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(x) = chars.next() {
+                    cur.push(x);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            ';' | '|' | '&' | '(' | ')' | '<' | '>' => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+                words.push(c.to_string());
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    Some(words)
+}
+
+/// Spec v2.4: `zsh -n` does not expand aliases, but sourced zsh does, so an
+/// alias whose body is syntax (`{`, `(`, `if true; then`, `}`, ...) changes
+/// how later lines parse. If the file defines such an alias and a later line
+/// may use it, the oracle cannot be trusted from there. Returns the line to
+/// stop at (the first later line where the name appears as a word, or the
+/// definition if the use cannot be ruled out) and a reason.
+fn alias_grammar_stop(bytes: &[u8]) -> Option<(usize, String)> {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.split('\n').collect();
+    // (definition line, name, global)
+    let mut defs: Vec<(usize, String, bool)> = Vec::new();
+    let mut continuation = false;
+    for (i, raw) in lines.iter().enumerate() {
+        let n = i + 1;
+        let line = raw.trim();
+        let was_continuation = continuation;
+        continuation = raw.trim_end_matches('\r').ends_with('\\');
+        if was_continuation || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(words) = shell_words(line) else {
+            // an open quote: later lines are inside it; be conservative and
+            // look at the raw text only if it starts with alias
+            continue;
+        };
+        // find `alias` in command position: first word, or after ; | & ( { then do else
+        for (j, w) in words.iter().enumerate() {
+            if w != "alias" {
+                continue;
+            }
+            let command_pos = j == 0
+                || matches!(
+                    words[j - 1].as_str(),
+                    ";" | "|" | "&" | "(" | "{" | "then" | "do" | "else" | "elif" | "&&" | "||"
+                );
+            if !command_pos {
+                continue;
+            }
+            let mut global = false;
+            for a in &words[j + 1..] {
+                if a == "-g" {
+                    global = true;
+                    continue;
+                }
+                if a.starts_with('-') || a.starts_with('+') {
+                    continue;
+                }
+                if let Some(eq) = a.find('=') {
+                    let name = &a[..eq];
+                    let body = &a[eq + 1..];
+                    if !name.is_empty() && alias_body_changes_grammar(body) {
+                        defs.push((n, name.to_string(), global));
+                    }
+                }
+            }
+        }
+    }
+    let mut best: Option<(usize, String)> = None;
+    for (def_line, name, global) in defs {
+        // first later line where the name appears as a word; if a later line
+        // cannot be split (open quote) or the alias is global, stop at the
+        // definition
+        let mut stop = None;
+        if global {
+            stop = Some(def_line);
+        } else {
+            for (i, raw) in lines.iter().enumerate().skip(def_line) {
+                let n = i + 1;
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                match shell_words(line) {
+                    Some(words) => {
+                        if words.contains(&name) {
+                            stop = Some(n);
+                            break;
+                        }
+                    }
+                    None => {
+                        if line.contains(name.as_str()) {
+                            stop = Some(def_line);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(s) = stop {
+            let why = format!(
+                "not read past line {s}: the alias `{name}` defined on line {def_line} has a body that is shell syntax, and zsh expands it when the file is sourced, which `zsh -n` does not; the zsh syntax check cannot be trusted from here"
+            );
+            if best.as_ref().is_none_or(|(b, _)| s < *b) {
+                best = Some((s, why));
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]
