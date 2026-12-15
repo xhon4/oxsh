@@ -52,6 +52,10 @@ pub enum Outcome {
         line: usize,
         message: String,
         zsh: String,
+        /// Set when the stop line was found by checking line prefixes,
+        /// because zsh's reported line can be later than the start of the
+        /// bad construct (spec v2.3). The text says how.
+        refined: Option<String>,
     },
     /// zsh failed without a readable error line: stop at line 1.
     Unclear { why: String, zsh: String },
@@ -274,7 +278,15 @@ struct PrivateDir {
 impl PrivateDir {
     fn create() -> Result<Self, String> {
         use std::os::unix::fs::DirBuilderExt;
+        // an empty or relative TMPDIR gives a relative temp dir; zsh then
+        // runs with that directory as its cwd and cannot open the relative
+        // path of the copy (exit 127). Use /tmp in that case.
         let base = std::env::temp_dir();
+        let base = if base.is_absolute() {
+            base
+        } else {
+            PathBuf::from("/tmp")
+        };
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -367,6 +379,149 @@ fn run_zsh(zsh: &Path, file: &Path, timeout: Duration, work: &Path) -> Result<Ru
     })
 }
 
+/// Most prefix checks (`zsh -n -f` on the first k lines) for one error.
+const MAX_PREFIX_CHECKS: usize = 512;
+
+/// End offsets of the lines of `bytes`: `ends[k - 1]` is the offset just
+/// after line `k` (including its newline). A last line without a newline
+/// counts too.
+fn line_ends(bytes: &[u8]) -> Vec<usize> {
+    let mut ends: Vec<usize> = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .map(|(i, _)| i + 1)
+        .collect();
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        ends.push(bytes.len());
+    }
+    ends
+}
+
+/// Is the line blank or a comment (only whitespace, or whitespace then `#`)?
+fn blank_or_comment(line: &[u8]) -> bool {
+    let t = line.trim_ascii_start();
+    t.is_empty() || t.starts_with(b"#")
+}
+
+/// Result of one prefix check.
+enum Prefix {
+    Clean,
+    NotClean,
+    Failed(String),
+}
+
+fn check_prefix(zsh: &Path, checked: &Path, work: &Path, bytes: &[u8], left: Duration) -> Prefix {
+    if std::fs::write(checked, bytes).is_err() {
+        return Prefix::Failed("cannot write the prefix for the zsh syntax check".into());
+    }
+    let run = match run_zsh(zsh, checked, left, work) {
+        Ok(r) => r,
+        Err(why) => return Prefix::Failed(why),
+    };
+    if run.timed_out {
+        return Prefix::Failed("a prefix check did not finish in time".into());
+    }
+    if run.signal {
+        return Prefix::Failed("zsh was killed by a signal during a prefix check".into());
+    }
+    if run.stdout_cut || run.stderr_cut {
+        return Prefix::Failed("a prefix check wrote too much output".into());
+    }
+    match run.code {
+        Some(0) => Prefix::Clean,
+        Some(126) | Some(127) | None => Prefix::Failed("zsh could not check a prefix".into()),
+        Some(_) => Prefix::NotClean,
+    }
+}
+
+/// Spec v2.3: zsh can report a parse error on a line later than the start of
+/// the bad construct, even past the end of the file (`[[ a =~ ( ]]`,
+/// `{{{ : }}}`, a multi-line `[[ ... ]]`). Find the largest `k` such that the
+/// first `k` lines parse cleanly and every prefix of `1..=k` lines also does
+/// (prefixes are not monotone: `echo a |` alone is an error, with the next
+/// line it is not). Lines `1..=k` were parsed by zsh as complete input
+/// without an error, so they are kept; the stop is at line `k + 1`, or at
+/// zsh's reported line if that is earlier. If the prefix checks cannot be
+/// done within the limits, the result fails closed (stop at line 1).
+#[allow(clippy::too_many_arguments)]
+fn refine_error(
+    line: usize,
+    message: String,
+    zsh: &Path,
+    zsh_s: &str,
+    parsed: &[u8],
+    work: &Path,
+    checked: &Path,
+    deadline: Instant,
+) -> Outcome {
+    let ends = line_ends(parsed);
+    let n = ends.len();
+    let start = |k: usize| if k == 0 { 0 } else { ends[k - 1] };
+    // last line that is not blank or a comment
+    let last_content = (1..=n)
+        .rev()
+        .find(|&k| !blank_or_comment(&parsed[start(k - 1)..ends[k - 1]]))
+        .unwrap_or(0);
+    let unclear = |why: String| Outcome::Unclear {
+        why: format!("{why}; use --no-zsh-check to import with the built-in checks only"),
+        zsh: zsh_s.to_string(),
+    };
+    // candidates: prefixes of 1..hi lines, where hi is the last line that
+    // could be kept: before the reported line, and not after the file
+    let hi = line.saturating_sub(1).min(n);
+    let mut k_good = 0usize;
+    let mut checks = 0usize;
+    for k in 1..=hi {
+        if checks >= MAX_PREFIX_CHECKS {
+            return unclear(format!(
+                "{zsh_s} -n -f reports an error on line {line}, and finding where the bad construct starts would need more than {MAX_PREFIX_CHECKS} prefix checks"
+            ));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return unclear(format!(
+                "{zsh_s} -n -f reports an error on line {line}, and finding where the bad construct starts ran out of time"
+            ));
+        }
+        checks += 1;
+        match check_prefix(zsh, checked, work, &parsed[..ends[k - 1]], left) {
+            Prefix::Clean => k_good = k,
+            Prefix::NotClean => {}
+            Prefix::Failed(why) => {
+                return unclear(format!(
+                    "{zsh_s} -n -f reports an error on line {line}, but {why}"
+                ));
+            }
+        }
+    }
+    let stop = (k_good + 1).min(line);
+    let past_content = line > last_content;
+    if stop == line && !past_content {
+        return Outcome::Error {
+            line,
+            message,
+            zsh: zsh_s.to_string(),
+            refined: None,
+        };
+    }
+    let refined = if past_content {
+        format!(
+            "zsh reports it on line {line}, past the last line with a command, so a construct is not terminated; the first {k_good} line(s) parse cleanly, so the translation stops at line {stop}"
+        )
+    } else {
+        format!(
+            "zsh reports it on line {line}, but only the first {k_good} line(s) parse cleanly as complete input, so the bad construct starts earlier and the translation stops at line {stop}"
+        )
+    };
+    Outcome::Error {
+        line: stop,
+        message,
+        zsh: zsh_s.to_string(),
+        refined: Some(refined),
+    }
+}
+
 /// Run the syntax check on `file` (the zshrc that was read).
 /// `parsed` is the content of `file` that oxsh read and translates.
 pub fn check(choice: &Choice, file: &Path, parsed: &[u8], path_env: Option<&OsStr>) -> Outcome {
@@ -431,6 +586,8 @@ pub fn check_with_timeout(
             ),
         };
     }
+    // the prefix checks of spec v2.3 share the time budget of the check
+    let deadline = Instant::now() + timeout;
     let run = match run_zsh(&zsh, &checked, timeout, &work.path) {
         Ok(r) => r,
         Err(why) => return Outcome::NotPerformed { why },
@@ -487,11 +644,16 @@ pub fn check_with_timeout(
         // non-zero: a syntax error if a diagnostic for this file says so;
         // module notices are skipped, they did not cause the exit
         Ok(diags) => match diags.iter().find(|d| !is_module_notice(&d.message)) {
-            Some(d) => Outcome::Error {
-                line: d.line.max(1),
-                message: d.message.clone(),
-                zsh: zsh_s,
-            },
+            Some(d) => refine_error(
+                d.line.max(1),
+                d.message.clone(),
+                &zsh,
+                &zsh_s,
+                parsed,
+                &work.path,
+                &checked,
+                deadline,
+            ),
             // non-zero without a syntax diagnostic: fail closed
             None => Outcome::Unclear {
                 why: format!("{zsh_s} -n -f exited with status {code} without a syntax error line"),
@@ -506,7 +668,7 @@ pub fn check_with_timeout(
         },
         Err(other) => Outcome::Unclear {
             why: format!(
-                "{zsh_s} -n -f exited with status {code}; its output is not a zsh diagnostic: {other}"
+                "{zsh_s} -n -f exited with status {code}; its output is not a diagnostic with a line number for this file: {other}"
             ),
             zsh: zsh_s,
         },
@@ -800,7 +962,8 @@ mod exit_status_tests {
             &d,
             "module1",
             &format!(
-                "printf '%s\\n' \"$4:2: {module}\" >&2; printf '%s\\n' \"$4:3: parse error near brace\" >&2; exit 1"
+                // like zsh, a prefix that ends before the error (fewer than 3 lines) parses cleanly
+                "if [ \"$(wc -l < \"$4\")\" -lt 3 ]; then exit 0; fi\nprintf '%s\\n' \"$4:2: {module}\" >&2; printf '%s\\n' \"$4:3: parse error near brace\" >&2; exit 1"
             ),
         );
         assert!(matches!(run(z), Outcome::Error { line: 3, .. }));

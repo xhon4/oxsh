@@ -1109,7 +1109,8 @@ fn round11_b1_fake_zsh_diagnostic_with_exit_zero_does_not_stop() {
         &h,
         "diag1-zsh",
         &format!(
-            "printf '%s\\n' \"$4:2: {msg}\" >&2; printf '%s\\n' \"$4:3: parse error near brace\" >&2; exit 1"
+            // like zsh, a prefix that ends before the error (fewer than 3 lines) parses cleanly
+            "if [ \"$(wc -l < \"$4\")\" -lt 3 ]; then exit 0; fi\nprintf '%s\\n' \"$4:2: {msg}\" >&2; printf '%s\\n' \"$4:3: parse error near brace\" >&2; exit 1"
         ),
     );
     let out = run(&z1);
@@ -1563,6 +1564,177 @@ fn round11c_temp_dir_is_removed_after_the_check() {
             cwd.trim()
         );
         assert_eq!(std::fs::read_dir(&td).unwrap().count(), 0, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+// ── refuter r12 B1: zsh reports some parse errors past the end of the file ──
+
+#[test]
+fn round12_errors_reported_past_the_end_do_not_leak() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r12-eof");
+    // (source, aliases that must not be imported, aliases that must be kept)
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("[[ a =~ ( ]]\nalias ok=ls\n", &["\"ok\" = \"ls\""], &[]),
+        ("{{{ : }}}\nalias ok=ls\n", &["\"ok\" = \"ls\""], &[]),
+        ("[[ a =~ ( ]]\nalias ok=ls\n\n\n", &["\"ok\" = \"ls\""], &[]),
+        (
+            "# c\n{{{ : }}}\nalias a1=b\n\nalias ok=ls\n",
+            &["\"a1\" = \"b\"", "\"ok\" = \"ls\""],
+            &[],
+        ),
+        (
+            "alias before=1\n{{{ : }}}\nalias a2=b\nalias ok=ls\n",
+            &["\"a2\" = \"b\"", "\"ok\" = \"ls\""],
+            &["\"before\" = \"1\""],
+        ),
+        (
+            "alias before=1\n[[ a\n=~ (\nalias mid=1\n]]\nalias ok=ls\n",
+            &["\"mid\" = \"1\"", "\"ok\" = \"ls\""],
+            &["\"before\" = \"1\""],
+        ),
+        (
+            "alias before=1\n{{{ :\n:\n}}}\nalias ok=ls\n# c\n\n",
+            &["\"ok\" = \"ls\""],
+            &["\"before\" = \"1\""],
+        ),
+        // in-range reported line, but after the start of the bad construct
+        (
+            "alias before=1\n[[ a ==\nalias mid=1\n]]\nalias ok=ls\n",
+            &["\"mid\" = \"1\"", "\"ok\" = \"ls\""],
+            &["\"before\" = \"1\""],
+        ),
+        (
+            "alias before=1\n! [[ a == b\nalias mid=1\n]]\nalias ok=ls\n",
+            &["\"mid\" = \"1\"", "\"ok\" = \"ls\""],
+            &["\"before\" = \"1\""],
+        ),
+        (
+            "alias before=1\n[[ a == b\nalias ok=ls",
+            &["\"ok\" = \"ls\""],
+            &["\"before\" = \"1\""],
+        ),
+        // unterminated if: later aliases are inside it, earlier ones stay
+        (
+            "alias before=1\nif true; then\n:\nalias ok=ls\n",
+            &["\"ok\" = \"ls\""],
+            &["\"before\" = \"1\""],
+        ),
+    ];
+    for (n, (src, gone, kept)) in cases.iter().enumerate() {
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{src:?}: {out}");
+        for g in *gone {
+            assert!(!out.contains(g), "case {n} {src:?}: {g} imported: {out}");
+        }
+        for k in *kept {
+            assert!(out.contains(k), "case {n} {src:?}: {k} lost: {out}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn round12_fake_zsh_error_past_the_end_uses_prefix_checks() {
+    let h = home("r12-fake-eof");
+    // the fake zsh reports an error past the end for the whole file, and
+    // accepts a prefix only if it does not contain `BAD`
+    let z = fake_zsh(
+        &h,
+        "eof-zsh",
+        "if grep -q BAD \"$4\"; then\n  if [ \"$(wc -l < \"$4\")\" -ge 3 ]; then printf '%s\\n' \"$4:9: parse error\" >&2; else printf '%s\\n' \"$4:2: parse error\" >&2; fi\n  exit 1\nfi\nexit 0",
+    );
+    let run = |src: &str| -> String {
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                z.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let out = run("alias before=1\nBAD\nalias ok=ls\n");
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(out.contains("past the last line with a command"), "{out}");
+    let out = run("BAD\nalias ok=ls\n\n");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    // a fake that never accepts any prefix: nothing is imported
+    let z2 = fake_zsh(
+        &h,
+        "eof-zsh2",
+        "printf '%s\\n' \"$4:9: parse error\" >&2; exit 1",
+    );
+    std::fs::write(h.join("z"), "alias before=1\nalias ok=ls\n").unwrap();
+    let o = oxsh_env(
+        &h,
+        &[
+            std::ffi::OsStr::new("--import-zsh"),
+            std::ffi::OsStr::new("--from"),
+            std::ffi::OsStr::new("z"),
+            std::ffi::OsStr::new("--zsh"),
+            z2.as_os_str(),
+        ],
+        &[],
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(!out.contains("\"before\" = \"1\""), "{out}");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn round12_relative_or_empty_tmpdir_still_runs_the_check() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r12-tmpdir");
+    std::fs::create_dir_all(h.join("reltmp")).unwrap();
+    std::fs::write(h.join("z"), "echo x}\nalias ok=ls\n").unwrap();
+    for t in ["reltmp", "", ".", "reltmp/"] {
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[("TMPDIR", std::ffi::OsStr::new(t))],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "TMPDIR={t:?}: {out}");
+        assert!(!out.contains("not performed"), "TMPDIR={t:?}: {out}");
+        assert!(
+            out.contains("reports an error on line 1"),
+            "TMPDIR={t:?}: {out}"
+        );
+        assert!(!out.contains("\"ok\" = \"ls\""), "TMPDIR={t:?}: {out}");
     }
     let _ = std::fs::remove_dir_all(&h);
 }

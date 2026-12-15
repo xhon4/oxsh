@@ -3547,7 +3547,12 @@ fn apply_oracle(imp: &mut Import, bytes: &[u8], oracle: &crate::zshoracle::Outco
             }
             s
         }
-        Outcome::Error { line, message, zsh } => {
+        Outcome::Error {
+            line,
+            message,
+            zsh,
+            refined,
+        } => {
             // zsh reports the end of the file for an unterminated construct:
             // a line past the last one means nothing after the file
             let line = (*line).min(lines + 1);
@@ -3558,11 +3563,19 @@ fn apply_oracle(imp: &mut Import, bytes: &[u8], oracle: &crate::zshoracle::Outco
             if line <= lines {
                 stop_at(imp, line, why);
             }
-            format!(
-                "zsh syntax check: {} -n -f reports an error on line {line}: {}",
-                esc(zsh),
-                short(message)
-            )
+            match refined {
+                Some(r) => format!(
+                    "zsh syntax check: {} -n -f reports an error: {}. {}; use --no-zsh-check to import with the built-in checks only.",
+                    esc(zsh),
+                    short(message),
+                    r
+                ),
+                None => format!(
+                    "zsh syntax check: {} -n -f reports an error on line {line}: {}",
+                    esc(zsh),
+                    short(message)
+                ),
+            }
         }
         Outcome::Unclear { why, .. } => {
             let note = format!(
