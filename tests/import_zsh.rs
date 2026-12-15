@@ -1022,3 +1022,38 @@ fn round11_oracle_does_not_see_evaluation_time_errors_limitation() {
         let _ = std::fs::remove_dir_all(&h);
     }
 }
+
+/// Validator r10 (1): `echo ${x}}` is a parse error that `zsh -n` reports.
+/// `x="${(f)` / `}"` is a bad substitution that `zsh -n` does not report
+/// (evaluation time); it is a documented limitation, pinned here.
+#[test]
+fn round11_validator_r10_attached_brace_and_assignment_substitution() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let run = |tag: &str, src: &str| -> String {
+        let h = home(tag);
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let _ = std::fs::remove_dir_all(&h);
+        out
+    };
+    let out = run("r11-v10a", "echo ${x}}\nalias ok=ls\n");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(out.contains("reports an error on line 1"), "{out}");
+    let out = run("r11-v10b", "x=\"${(f)\n}\"\nalias ok=ls\n");
+    // limitation: not seen by `zsh -n`; update this assertion if that changes
+    assert!(out.contains("found no syntax error"), "{out}");
+}
