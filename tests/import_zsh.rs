@@ -448,3 +448,63 @@ fn round7_backslash_blank_stray_ampersand_and_unfinished_blocks() {
         let _ = std::fs::remove_dir_all(&h);
     }
 }
+
+#[test]
+fn round9_allow_list_leading_operators_do_repeat_and_operators_after_headers() {
+    // (input, ok imported?) compared with zsh 5.9.2
+    let cases: &[(&str, bool)] = &[
+        ("alias a1=b\n& 2>&1\nalias ok=ls\n", false),
+        ("& >x\nalias ok=ls\n", false),
+        ("& <x\nalias ok=ls\n", false),
+        ("& <<EOF\nxx\nEOF\nalias ok=ls\n", false),
+        ("& 2>/dev/null\nalias ok=ls\n", false),
+        ("| &\nalias ok=ls\n", false),
+        ("| &|\nalias ok=ls\n", false),
+        ("| >x\nalias ok=ls\n", false),
+        ("&& 2>&1\nalias ok=ls\n", false),
+        ("|| >x\nalias ok=ls\n", false),
+        ("while f()\ndo\n:\ndone\nalias ok=ls\n", false),
+        ("while f(); do :; done\nalias ok=ls\n", false),
+        ("until f()\ndo :\n:\ndone\nalias ok=ls\n", false),
+        ("while\nf()\ndo :\ndone\nalias ok=ls\n", false),
+        ("while alias zz=b |\ndo :\ndone\nalias ok=ls\n", false),
+        ("repeat 2 f()\nalias ok=ls\n", false),
+        ("repeat 2\nf()\nalias ok=ls\n", false),
+        ("f() && :\nalias ok=ls\n", false),
+        ("f() ||\nalias zz=b\nalias ok=ls\n", false),
+        ("f() &&\nalias zz=b\nalias ok=ls\n", false),
+        ("f() |\nalias zz=b\nalias ok=ls\n", false),
+        ("f() &\nalias zz=b\nalias ok=ls\n", false),
+        ("{ f() && :; }\nalias ok=ls\n", false),
+        ("if true; then f() && :; fi\nalias ok=ls\n", false),
+        ("for x in f(); do :; done\nalias ok=ls\n", false),
+        ("f() coproc :\nalias ok=ls\n", false),
+        // valid in zsh 5.9.2
+        ("f() { :; }\nalias ok=ls\n", true),
+        ("f()\nalias zz=b\nalias ok=ls\n", true),
+        ("f(); alias zz=b\nalias ok=ls\n", true),
+        ("function f { :; }\nalias ok=ls\n", true),
+        ("function f && :\nalias ok=ls\n", true),
+        ("{ f() { g() { :; }; } }\nalias ok=ls\n", true),
+        (";\nalias ok=ls\n", true),
+    ];
+    for (n, (src, want_ok)) in cases.iter().enumerate() {
+        let h = home(&format!("r9-{n}"));
+        let rc = h.join("z");
+        std::fs::write(&rc, src).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+            .args(["--import-zsh", "--from"])
+            .arg(&rc)
+            .env_clear()
+            .env("HOME", &h)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&h)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{src:?}");
+        assert_eq!(out.contains("\"ok\" = \"ls\""), *want_ok, "{src:?}: {out}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}

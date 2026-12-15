@@ -1470,6 +1470,35 @@ fn follow(
     };
     // `(` that did not open a subshell (`for ((`, `[[ ( a ) ]]`, `function f()`)
     let mut loose = 0usize;
+    // allow list: the body of a `name()` header from the previous line cannot
+    // start with `!` or `coproc` (zsh: parse error). The pending header does
+    // not record the `()` form, so `function f` followed by `!` stops too
+    // (over-skip, fail closed).
+    if pending == Some(Header::Function)
+        && matches!(
+            toks.iter()
+                .find(|t| !matches!(t, Tok::Newline))
+                .and_then(plain),
+            Some("!" | "coproc")
+        )
+    {
+        return Err("an unrecognized function definition".into());
+    }
+    // start of the current simple command (after the last separator)
+    let mut cmd_start = 0usize;
+    // the current command is the sublist of a short `repeat N`
+    let mut repeat_mod = pending == Some(Header::Repeat);
+    // allow list: a `repeat` whose sublist is a function definition is not
+    // modelled (the body of the function may be on the next line)
+    if let Some(r) = toks.iter().position(|t| plain(t) == Some("repeat"))
+        && toks[r + 1..].iter().enumerate().any(|(n, t)| {
+            (matches!(t, Tok::Op("("))
+                && matches!(toks[r + 1 + n + 1..].first(), Some(Tok::Op(")"))))
+                || plain(t) == Some("function")
+        })
+    {
+        return Err("an unrecognized function definition (after `repeat`)".into());
+    }
     let mut i = 0;
     while i < toks.len() {
         let top = stack.last().copied();
@@ -1489,8 +1518,52 @@ fn follow(
         };
         if let Some(end) = header_to {
             let kw = plain(&toks[i]) == Some("function");
-            if at_cmd {
-                open.command();
+            // allow list: prefixes of the header, and what follows it
+            if repeat_mod || rep > 0 {
+                return Err("an unrecognized function definition (a `repeat` before it)".into());
+            }
+            let mut k = cmd_start.min(i);
+            if matches!(plain(&toks[i]), Some("time" | "!" | "coproc")) {
+                return Err("an unrecognized function definition (a modifier before it)".into());
+            }
+            while k < i {
+                let allowed = match &toks[k] {
+                    Tok::Word(_) => {
+                        !matches!(plain(&toks[k]), Some("time" | "!" | "coproc" | "repeat"))
+                    }
+                    Tok::Op(op) => is_redirection(op) && !matches!(*op, "<(" | ">("),
+                    _ => false,
+                };
+                if !allowed {
+                    return Err("an unrecognized function definition (a modifier before it)".into());
+                }
+                k += 1;
+            }
+            // what follows the header on the same line: `;` is a term; the end
+            // of the line, a body opener (`{`, `(`), a redirection, or a command
+            // word is a body. A control operator (`&&`, `||`, `|`, `|&`, `&`) is
+            // a zsh parse error after `name()`.
+            let mut m = end;
+            while matches!(toks.get(m), Some(Tok::Op(";"))) {
+                m += 1;
+            }
+            if let Some(t) = toks.get(m) {
+                let bad = match t {
+                    Tok::Op(op) => {
+                        !(is_redirection(op) && !matches!(*op, "<(" | ">(")) && !matches!(*op, "(")
+                    }
+                    _ => false,
+                };
+                if bad && !kw {
+                    return Err("an unrecognized function definition".into());
+                }
+                // `!` and `coproc` cannot start the body of `name()` in zsh
+                if !kw && matches!(plain(t), Some("!" | "coproc")) {
+                    return Err("an unrecognized function definition".into());
+                }
+                if bad && kw && matches!(t, Tok::Op("&" | "&|" | "&!")) {
+                    return Err("an unrecognized function definition".into());
+                }
             }
             pend_paren = !kw;
             fn_pend = true;
@@ -1503,9 +1576,23 @@ fn follow(
             continue;
         }
         match &toks[i] {
-            Tok::Newline => at_cmd = true,
-            Tok::Op(";") if fn_pend || rep > 0 => {} // a term
-            Tok::Op(";") => at_cmd = true,
+            Tok::Newline => {
+                at_cmd = true;
+                cmd_start = i + 1;
+            }
+            Tok::Op(";") if fn_pend || rep > 0 => {
+                cmd_start = i + 1;
+            } // a term
+            Tok::Op(";") => {
+                at_cmd = true;
+                cmd_start = i + 1;
+                repeat_mod = false;
+            }
+            // allow list: `()` that is not part of a recognized header (for
+            // example `for x in f()`) is not modelled
+            Tok::Op("(") if matches!(toks.get(i + 1), Some(Tok::Op(")"))) => {
+                return Err("an unrecognized function definition".into());
+            }
             Tok::Op("(") => {
                 if at_cmd {
                     open.command();
@@ -1557,6 +1644,8 @@ fn follow(
                     open.pipe = true;
                 }
                 at_cmd = true;
+                cmd_start = i + 1;
+                repeat_mod = false;
             }
             Tok::Array { .. } => {
                 open.command();
@@ -1567,8 +1656,10 @@ fn follow(
             w @ Tok::Word(_) => {
                 let p = plain(w).unwrap_or("\u{0}");
                 let was_at_cmd = at_cmd;
-                let closes = matches!(p, "}" | "fi" | "done" | "esac" | "else" | "elif" | "then")
-                    || (p == "end" && top == Some(Block::Foreach));
+                let closes = matches!(
+                    p,
+                    "}" | "fi" | "done" | "esac" | "else" | "elif" | "then" | "do"
+                ) || (p == "end" && top == Some(Block::Foreach));
                 if was_at_cmd && closes {
                     if !open.closer_ok(fn_pend && pend_paren && !redir_after_header) {
                         return Err(open.why(fn_pend && pend_paren && !redir_after_header));
@@ -1595,6 +1686,7 @@ fn follow(
                 } else if p == "{" && (at_cmd || fn_pend) {
                     stack.push(Block::Brace);
                     at_cmd = true;
+                    cmd_start = i + 1;
                 } else if at_cmd {
                     match p {
                         "if" => stack.push(Block::If),
@@ -1630,12 +1722,35 @@ fn follow(
                 } else {
                     at_cmd = false;
                 }
+                // a reserved word that starts a new command after it
+                if was_at_cmd
+                    && matches!(
+                        p,
+                        "if" | "then"
+                            | "else"
+                            | "elif"
+                            | "do"
+                            | "while"
+                            | "until"
+                            | "!"
+                            | "time"
+                            | "}"
+                            | "then"
+                            | "fi"
+                            | "done"
+                            | "esac"
+                            | "end"
+                    )
+                {
+                    cmd_start = i + 1;
+                }
                 if p == "repeat" && was_at_cmd {
                     // handled above
                 } else if rep == 1 {
                     rep = 2; // the count
                 } else if rep == 2 {
                     rep = 0; // the sublist on the same line
+                    repeat_mod = true;
                 }
                 // a command after the header is its body, unless the word is only
                 // the fd of a redirection (`f() 2>/dev/null`)
@@ -2008,17 +2123,22 @@ pub fn translate(input: &[u8]) -> Import {
             st.skip(buf_start, &first_line_text, "an empty command (`;`)", &[]);
             continue;
         }
-        // a logical line of only `&`, `&|`, `&!` (and `;`): zsh reports a parse
-        // error and stops, like the other stray tokens
-        if toks.iter().any(|t| matches!(t, Tok::Op("&" | "&|" | "&!")))
-            && toks
-                .iter()
-                .all(|t| matches!(t, Tok::Op("&" | "&|" | "&!" | ";") | Tok::Newline))
+        // a logical line that starts with a control operator (`&`, `|`, `&&`,
+        // `||`, ...), whatever follows it: zsh reports a parse error and stops.
+        // A line of only `;` is handled above; `;` followed by a command is
+        // valid and stays.
+        if matches!(
+            toks.iter().find(|t| !matches!(t, Tok::Newline)),
+            Some(Tok::Op("&" | "&|" | "&!" | "|" | "|&" | "&&" | "||"))
+        ) || (matches!(
+            toks.iter().find(|t| !matches!(t, Tok::Newline)),
+            Some(Tok::Op(";"))
+        ) && !toks
+            .iter()
+            .all(|t| matches!(t, Tok::Op(";") | Tok::Newline)))
         {
             st.stopped_at = Some(n);
-            stop = Some(format!(
-                "not followed: line {n} has a `&` without a command"
-            ));
+            stop = Some(format!("not followed: line {n} starts with an operator"));
             st.skip(
                 buf_start,
                 &first_line_text,
@@ -5377,5 +5497,102 @@ mod tests {
             .collect();
         assert!(names.iter().all(|n| !n.contains(".tmp.")), "{names:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Round 9 (refuter round 8, B1-B4; spec v1.8 allow list). Every input
+    /// where `want_ok` is false is a zsh 5.9.2 parse error (or, for `repeat`,
+    /// defines `f` with `alias ok=ls` as its body): zsh defines no `ok`.
+    #[test]
+    fn round9_allow_list_leading_operators_do_repeat_and_operators_after_headers() {
+        let leaks: &[&str] = &[
+            // B1: a line that starts with a control operator, followed by more text
+            "alias a1=b\n& 2>&1\nalias ok=ls\n",
+            "& >x\nalias ok=ls\n",
+            "& <x\nalias ok=ls\n",
+            "& <<EOF\nxx\nEOF\nalias ok=ls\n",
+            "& 2>/dev/null\nalias ok=ls\n",
+            "| &\nalias ok=ls\n",
+            "| &|\nalias ok=ls\n",
+            "| >x\nalias ok=ls\n",
+            "&& 2>&1\nalias ok=ls\n",
+            "|| >x\nalias ok=ls\n",
+            "echo a\n| cat\nalias ok=ls\n",
+            "|& cat\nalias ok=ls\n",
+            "&|\nalias ok=ls\n",
+            // a leading `;` followed by a command is valid zsh: over-skip
+            "; alias ok=ls\n",
+            // B2: `do` ends the condition of `while`/`until`
+            "while f()\ndo\n:\ndone\nalias ok=ls\n",
+            "while f(); do :; done\nalias ok=ls\n",
+            "until f()\ndo :\n:\ndone\nalias ok=ls\n",
+            "while\nf()\ndo :\ndone\nalias ok=ls\n",
+            "while alias zz=b |\ndo :\ndone\nalias ok=ls\n",
+            // B3: `repeat N` before a function definition
+            "repeat 2 f()\nalias ok=ls\n",
+            "repeat 2\nf()\nalias ok=ls\n",
+            "repeat 2 function f\nalias ok=ls\n",
+            "repeat 2 f() { :; }\nalias ok=ls\n",
+            // B4: `name()` followed by an operator on the same line
+            "f() && :\nalias ok=ls\n",
+            "f() ||\nalias zz=b\nalias ok=ls\n",
+            "f() &&\nalias zz=b\nalias ok=ls\n",
+            "f() |\nalias zz=b\nalias ok=ls\n",
+            "f() &\nalias zz=b\nalias ok=ls\n",
+            "{ f() && :; }\nalias ok=ls\n",
+            "if true; then f() && :; fi\nalias ok=ls\n",
+            "function f &\nalias zz=b\nalias ok=ls\n",
+            // modifiers before a header that are not modelled
+            "time f() { :; }\nalias ok=ls\n",
+            "! f() { :; }\nalias ok=ls\n",
+            "coproc f() { :; }\nalias ok=ls\n",
+            // `()` that is not part of a recognized header
+            "for x in f(); do :; done\nalias ok=ls\n",
+            "select x in f(); do :; done\nalias ok=ls\n",
+            "for x in f()\ndo :; done\nalias ok=ls\n",
+            // `!` / `coproc` as the body of `name()`
+            "f() ! :\nalias ok=ls\n",
+            "f() coproc :\nalias ok=ls\n",
+            "f()\n! :\nalias ok=ls\n",
+            "f()\ncoproc :\nalias ok=ls\n",
+        ];
+        for src in leaks {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+            assert!(imp.stopped_at.is_some(), "{src:?}: {imp:?}");
+        }
+        // valid in zsh 5.9.2: ok is imported
+        for src in [
+            "f() { :; }\nalias ok=ls\n",
+            "f() ( : )\nalias ok=ls\n",
+            "f()\nalias zz=b\nalias ok=ls\n",
+            "f();\nalias zz=b\nalias ok=ls\n",
+            "f(); alias zz=b\nalias ok=ls\n",
+            "f() alias zz=b\nalias ok=ls\n",
+            "function f { :; }\nalias ok=ls\n",
+            "function f\nalias zz=b\nalias ok=ls\n",
+            "function f() { :; }\nalias ok=ls\n",
+            "noglob f() { :; }\nalias ok=ls\n",
+            "f g() { :; }\nalias ok=ls\n",
+            "function f && :\nalias ok=ls\n",
+            "{ f() { :; }; }\nalias ok=ls\n",
+            "{ f g() { :; }; }\nalias ok=ls\n",
+            "{ f() { g() { :; }; } }\nalias ok=ls\n",
+            "if true; then f() { :; }; fi\nalias ok=ls\n",
+            "while false; do f() { :; }; done\nalias ok=ls\n",
+            "if false; then :; else f() { :; }; fi\nalias ok=ls\n",
+            ";\nalias ok=ls\n",
+            "f()\n;\nalias zz=b\nalias ok=ls\n",
+            "alias a1=b &\nalias ok=ls\n",
+            "repeat 3 alias zz=b\nalias ok=ls\n",
+            "repeat 3\nalias zz=b\nalias ok=ls\n",
+            "for ((i=0;i<2;i++)); do alias zz=b; done\nalias ok=ls\n",
+            "for x (a b) do alias zz=b; done\nalias ok=ls\n",
+            "case x in a) alias zz=b ;; esac\nalias ok=ls\n",
+            "f() time :\nalias ok=ls\n",
+            "f() always :\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+        }
     }
 }
