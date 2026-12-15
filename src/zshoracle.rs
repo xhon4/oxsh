@@ -471,9 +471,8 @@ fn refine_error(
     // could be kept: before the reported line, and not after the file
     let hi = line.saturating_sub(1).min(n);
     let mut k_good = 0usize;
-    let mut checks = 0usize;
     for k in 1..=hi {
-        if checks >= MAX_PREFIX_CHECKS {
+        if k > MAX_PREFIX_CHECKS {
             return unclear(format!(
                 "{zsh_s} -n -f reports an error on line {line}, and finding where the bad construct starts would need more than {MAX_PREFIX_CHECKS} prefix checks"
             ));
@@ -484,7 +483,6 @@ fn refine_error(
                 "{zsh_s} -n -f reports an error on line {line}, and finding where the bad construct starts ran out of time"
             ));
         }
-        checks += 1;
         match check_prefix(zsh, checked, work, &parsed[..ends[k - 1]], left) {
             Prefix::Clean => k_good = k,
             Prefix::NotClean => {}
