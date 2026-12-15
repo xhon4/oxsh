@@ -549,7 +549,7 @@ fn refine_error(
         // 2. the largest clean boundary is in found..=top. Move `top` down
         // to the boundary just below the lowest probe known not clean, and
         // look up from `found`, doubling the step, while prefixes are clean.
-        let mut upper = boundary(top.saturating_sub(1));
+        let upper = boundary(top.saturating_sub(1));
         // (boundaries between `upper` and `top` do not exist or are blank)
         if upper <= found {
             break;
