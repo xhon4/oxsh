@@ -1067,3 +1067,75 @@ mod private_dir_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("oxsh-zshoracle-copy-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_file_changed_between_the_read_and_the_copy_is_not_checked() {
+        let d = tmp("race");
+        let rc = d.join("rc");
+        std::fs::write(&rc, "alias a=b\n").unwrap();
+        let z = fake(&d, "ok-zsh", "exit 0");
+        // the bytes oxsh parsed are what is on disk: checked
+        let out = check(
+            &Choice::Explicit(z.clone().into_os_string()),
+            &rc,
+            b"alias a=b\n",
+            None,
+        );
+        assert!(matches!(out, Outcome::Clean { .. }), "{out:?}");
+        // the file changed after oxsh read it: the check is not performed
+        std::fs::write(&rc, "alias a=c\n").unwrap();
+        let out = check(
+            &Choice::Explicit(z.into_os_string()),
+            &rc,
+            b"alias a=b\n",
+            None,
+        );
+        assert!(
+            matches!(&out, Outcome::NotPerformed { why } if why.contains("changed after oxsh read it")),
+            "{out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_copy_is_mode_0600() {
+        let d = tmp("mode");
+        let rc = d.join("rc");
+        std::fs::write(&rc, "alias a=b\n").unwrap();
+        let log = d.join("mode");
+        let z = fake(
+            &d,
+            "mode-zsh",
+            &format!("stat -c %a \"$4\" > '{}'; exit 0", log.display()),
+        );
+        let out = check(
+            &Choice::Explicit(z.into_os_string()),
+            &rc,
+            b"alias a=b\n",
+            None,
+        );
+        assert!(matches!(out, Outcome::Clean { .. }), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "600");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

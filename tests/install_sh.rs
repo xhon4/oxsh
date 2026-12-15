@@ -34,6 +34,15 @@ fn output_retry(c: &mut Command) -> Output {
             Err(e) if e.raw_os_error() == Some(26) => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            Ok(o)
+                if String::from_utf8_lossy(&o.stderr).contains("Text file busy")
+                    || String::from_utf8_lossy(&o.stdout).contains("Text file busy") =>
+            {
+                // a stub script was executed while another test thread's fork
+                // still held it open for writing ("bad interpreter: Text file
+                // busy"); the same race, reported by the shell instead of exec
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             other => return other.unwrap(),
         }
     }
