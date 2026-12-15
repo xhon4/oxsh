@@ -1484,6 +1484,14 @@ fn follow(
     {
         return Err("an unrecognized function definition".into());
     }
+    // allow list: a command has started since the last point where a command
+    // is expected (start of the line, `;`, `&`, `&&`, `||`, `|`, `{`, `(`,
+    // `then`, `do`, `else`, `)`, `;;`, ...). A control operator there has no
+    // command before it: zsh reports a parse error (`a; &`, `a & &`, `{ & }`,
+    // `time &`, `case x in a) & ;;`).
+    let mut cmd_seen = false;
+    // the `repeat N` count is not a command
+    let mut count_word = false;
     // start of the current simple command (after the last separator)
     let mut cmd_start = 0usize;
     // the current command is the sublist of a short `repeat N`
@@ -1579,14 +1587,17 @@ fn follow(
             Tok::Newline => {
                 at_cmd = true;
                 cmd_start = i + 1;
+                cmd_seen = false;
             }
             Tok::Op(";") if fn_pend || rep > 0 => {
                 cmd_start = i + 1;
+                cmd_seen = false;
             } // a term
             Tok::Op(";") => {
                 at_cmd = true;
                 cmd_start = i + 1;
                 repeat_mod = false;
+                cmd_seen = false;
             }
             // allow list: `()` that is not part of a recognized header (for
             // example `for x in f()`) is not modelled
@@ -1603,6 +1614,7 @@ fn follow(
                     loose += 1;
                 }
                 at_cmd = true;
+                cmd_start = i + 1;
                 fn_pend = false;
                 rep = 0;
             }
@@ -1616,10 +1628,14 @@ fn follow(
                     loose -= 1;
                 } else if top == Some(Block::Paren) {
                     stack.pop();
+                    cmd_seen = true; // `( ... )` is a command
                 } else if !in_case {
                     return Err("a `)` without a matching `(`".into());
+                } else {
+                    cmd_seen = false; // `case` pattern
                 }
                 at_cmd = true;
+                cmd_start = i + 1;
             }
             Tok::Op(op @ (";;" | ";&" | ";|")) => {
                 if !in_case {
@@ -1629,6 +1645,7 @@ fn follow(
                     return Err(open.why(fn_pend && pend_paren && !redir_after_header));
                 }
                 at_cmd = true;
+                cmd_seen = false;
             }
             Tok::Op(op) if is_redirection(op) => {
                 // a redirection can be the whole body of `f()`
@@ -1636,9 +1653,16 @@ fn follow(
                     redir_after_header = true;
                 }
                 open.command();
+                cmd_seen = true;
                 i += 1; // the file name
             }
             Tok::Op(op) => {
+                if matches!(*op, "&" | "&|" | "&!" | "|" | "|&" | "&&" | "||")
+                    && !cmd_seen
+                    && !(fn_pend && !pend_paren)
+                {
+                    return Err(format!("a `{op}` without a command before it"));
+                }
                 // `&`, `&&`, `|`, `||`: fail closed, a pending header stays pending
                 if matches!(*op, "|" | "|&") {
                     open.pipe = true;
@@ -1646,9 +1670,11 @@ fn follow(
                 at_cmd = true;
                 cmd_start = i + 1;
                 repeat_mod = false;
+                cmd_seen = false;
             }
             Tok::Array { .. } => {
                 open.command();
+                cmd_seen = true;
                 at_cmd = false;
                 fn_pend = false;
                 rep = 0;
@@ -1683,10 +1709,12 @@ fn follow(
                 } else if p == "}" && stack.last() == Some(&Block::Brace) {
                     stack.pop();
                     at_cmd = false;
+                    cmd_seen = true; // `{ ... }` is a command
                 } else if p == "{" && (at_cmd || fn_pend) {
                     stack.push(Block::Brace);
                     at_cmd = true;
                     cmd_start = i + 1;
+                    cmd_seen = false;
                 } else if at_cmd {
                     match p {
                         "if" => stack.push(Block::If),
@@ -1722,6 +1750,13 @@ fn follow(
                 } else {
                     at_cmd = false;
                 }
+                if matches!(p, "time" | "!" | "coproc" | "nocorrect" | "noglob") && was_at_cmd {
+                    // prefixes: the command is still expected
+                } else if count_word {
+                    count_word = false;
+                } else {
+                    cmd_seen = true;
+                }
                 // a reserved word that starts a new command after it
                 if was_at_cmd
                     && matches!(
@@ -1735,7 +1770,6 @@ fn follow(
                             | "!"
                             | "time"
                             | "}"
-                            | "then"
                             | "fi"
                             | "done"
                             | "esac"
@@ -1744,10 +1778,18 @@ fn follow(
                 {
                     cmd_start = i + 1;
                 }
+                // a reserved word after which a new command is expected
+                if was_at_cmd && matches!(p, "{" | "then" | "else" | "elif" | "do") {
+                    cmd_seen = false;
+                }
+                if was_at_cmd && matches!(p, "}" | "fi" | "done" | "esac" | "end") {
+                    cmd_seen = true; // the compound command is complete
+                }
                 if p == "repeat" && was_at_cmd {
                     // handled above
                 } else if rep == 1 {
                     rep = 2; // the count
+                    count_word = true;
                 } else if rep == 2 {
                     rep = 0; // the sublist on the same line
                     repeat_mod = true;
@@ -5594,5 +5636,59 @@ mod tests {
             let imp = t(src);
             assert!(imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
         }
+    }
+
+    /// Round 9 (validator round 8): stray operators in command position inside
+    /// a line, and test gaps for `&!`, `|&` before a closer, `then`, `end`
+    /// and `;&` as closers, and the "; continues on line N" note.
+    #[test]
+    fn round9_operators_in_command_position_and_validator_test_gaps() {
+        for src in [
+            "alias a1=b; &\nalias ok=ls\n",
+            "alias a1=b & &\nalias ok=ls\n",
+            "alias a1=b; & &\nalias ok=ls\n",
+            "alias a1=b &&&\nalias ok=ls\n",
+            "alias a1=b\n| &\nalias ok=ls\n",
+            "{ & }\nalias ok=ls\n",
+            "{ && :; }\nalias ok=ls\n",
+            "coproc &\nalias ok=ls\n",
+            "f() |\ncat\nalias ok=ls\n",
+            "if true; then & fi\nalias ok=ls\n",
+            "time &\nalias ok=ls\n",
+            "! &\nalias ok=ls\n",
+            "case x in a) & ;; esac\nalias ok=ls\n",
+            // validator test gaps (code already correct)
+            "alias a1=b\n&!\nalias ok=ls\n",
+            "{\nalias zz=b |&\n}\nalias ok=ls\n",
+            "if true; then\nf()\nthen :; fi\nalias ok=ls\n",
+            "foreach i (1)\nf()\nend\nalias ok=ls\n",
+            "case x in a) f()\n;&\nb) :;;\nesac\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(!imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+            assert!(imp.stopped_at.is_some(), "{src:?}: {imp:?}");
+        }
+        // valid in zsh 5.9.2: ok is imported
+        for src in [
+            "alias a1=b &\nalias ok=ls\n",
+            "{ alias a1=b & }\nalias ok=ls\n",
+            "coproc alias a1=b &\nalias ok=ls\n",
+            "{ :; } &\nalias ok=ls\n",
+            "( : ) &\nalias ok=ls\n",
+            "alias a1=b | cat\nalias ok=ls\n",
+            "time alias a1=b &\nalias ok=ls\n",
+            "repeat 2 alias a1=b &\nalias ok=ls\n",
+            "case x in a) alias a1=b & ;; esac\nalias ok=ls\n",
+            "if false; then :; fi | cat\nalias ok=ls\n",
+            "{ :; } |& cat\nalias ok=ls\n",
+            "case x in a) f() { :; } ;; esac\nalias ok=ls\n",
+            "( f() { :; } )\nalias ok=ls\n",
+        ] {
+            let imp = t(src);
+            assert!(imp.aliases.contains_key("ok"), "{src:?}: {imp:?}");
+        }
+        let imp = t("false &&\nalias ok=ls\n");
+        let text = render(&imp, "t");
+        assert!(text.contains("; continues on line 2"), "{text}");
     }
 }

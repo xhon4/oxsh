@@ -508,3 +508,61 @@ fn round9_allow_list_leading_operators_do_repeat_and_operators_after_headers() {
         let _ = std::fs::remove_dir_all(&h);
     }
 }
+
+#[test]
+fn round9_operators_in_command_position_and_validator_test_gaps() {
+    // (input, ok imported?) compared with zsh 5.9.2
+    let cases: &[(&str, bool)] = &[
+        ("alias a1=b; &\nalias ok=ls\n", false),
+        ("alias a1=b & &\nalias ok=ls\n", false),
+        ("alias a1=b &&&\nalias ok=ls\n", false),
+        ("alias a1=b\n| &\nalias ok=ls\n", false),
+        ("{ & }\nalias ok=ls\n", false),
+        ("coproc &\nalias ok=ls\n", false),
+        ("f() |\ncat\nalias ok=ls\n", false),
+        ("alias a1=b\n&!\nalias ok=ls\n", false),
+        ("{\nalias zz=b |&\n}\nalias ok=ls\n", false),
+        ("if true; then\nf()\nthen :; fi\nalias ok=ls\n", false),
+        ("foreach i (1)\nf()\nend\nalias ok=ls\n", false),
+        ("case x in a) f()\n;&\nb) :;;\nesac\nalias ok=ls\n", false),
+        ("alias a1=b &\nalias ok=ls\n", true),
+        ("{ :; } &\nalias ok=ls\n", true),
+        ("case x in a) f() { :; } ;; esac\nalias ok=ls\n", true),
+    ];
+    for (n, (src, want_ok)) in cases.iter().enumerate() {
+        let h = home(&format!("r9b-{n}"));
+        let rc = h.join("z");
+        std::fs::write(&rc, src).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+            .args(["--import-zsh", "--from"])
+            .arg(&rc)
+            .env_clear()
+            .env("HOME", &h)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&h)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{src:?}");
+        assert_eq!(out.contains("\"ok\" = \"ls\""), *want_ok, "{src:?}: {out}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+    // the preview note of a continuation
+    let h = home("r9b-note");
+    let rc = h.join("z");
+    std::fs::write(&rc, "false &&\nalias ok=ls\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .args(["--import-zsh", "--from"])
+        .arg(&rc)
+        .env_clear()
+        .env("HOME", &h)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(&h)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("; continues on line 2"), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
