@@ -43,8 +43,10 @@ pub enum Choice {
 /// The outcome of the check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// zsh parsed the whole file without reporting an error.
-    Clean { zsh: String },
+    /// zsh parsed the whole file without a syntax error (exit status 0). It
+    /// may have printed diagnostics that do not stop it, such as a missing
+    /// module; those are kept in `notes`.
+    Clean { zsh: String, notes: Vec<String> },
     /// zsh reported an error on `line` (1-based): stop there.
     Error {
         line: usize,
@@ -109,13 +111,14 @@ pub struct Diagnostic {
 ///
 /// Each diagnostic is `<name>:<line>: <message>`. The name may itself hold
 /// `:`, digits or escaped newlines, so the match is anchored on the name as
-/// zsh prints it, never on splitting at `:`. Returns the first diagnostic, or
-/// `Err` with the first output line if there is output that is not a
-/// diagnostic for this file.
-pub fn parse_stderr(stderr: &[u8], name: &OsStr) -> Result<Option<Diagnostic>, String> {
+/// zsh prints it, never on splitting at `:`. Returns every diagnostic in
+/// order (empty if there is no output), or `Err` with the first output line
+/// that is not a diagnostic for this file.
+pub fn parse_stderr(stderr: &[u8], name: &OsStr) -> Result<Vec<Diagnostic>, String> {
     use std::os::unix::ffi::OsStrExt;
+    let mut found = Vec::new();
     if stderr.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(None);
+        return Ok(found);
     }
     let raw = name.as_bytes();
     let nice = nice_bytes(raw);
@@ -123,7 +126,6 @@ pub fn parse_stderr(stderr: &[u8], name: &OsStr) -> Result<Option<Diagnostic>, S
     if nice != raw {
         prefixes.push(raw.to_vec());
     }
-    let mut first: Option<Diagnostic> = None;
     let mut pos = 0;
     while pos < stderr.len() {
         let rest = &stderr[pos..];
@@ -159,29 +161,28 @@ pub fn parse_stderr(stderr: &[u8], name: &OsStr) -> Result<Option<Diagnostic>, S
             let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
             return Err(String::from_utf8_lossy(&rest[..end]).into_owned());
         };
-        if first.is_none() {
-            first = Some(Diagnostic {
-                line,
-                message: String::from_utf8_lossy(&msg).into_owned(),
-            });
-        }
+        found.push(Diagnostic {
+            line,
+            message: String::from_utf8_lossy(&msg).into_owned(),
+        });
         // advance past this message; the name may contain newlines, so skip
         // by the message end, not by lines
-        let consumed = plen + 1 + {
-            // recompute: prefix + ':' + digits + ':' + ' ' + msg
+        let digits = {
             let after = &rest[plen + 1..];
-            let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
-            digits + 2 + msg.len()
+            after.iter().take_while(|b| b.is_ascii_digit()).count()
         };
-        pos += consumed;
+        pos += plen + 1 + digits + 2 + msg.len();
         if stderr.get(pos) == Some(&b'\n') {
             pos += 1;
         }
     }
-    match first {
-        Some(d) => Ok(Some(d)),
-        None => Ok(None),
-    }
+    Ok(found)
+}
+
+/// A diagnostic that only says a loadable module is missing (`bindkey`,
+/// `zstyle`, ... load `zsh/zle` while parsing). zsh carries on after it.
+fn is_module_notice(message: &str) -> bool {
+    message.starts_with("failed to load module")
 }
 
 /// Is `p` an executable regular file?
@@ -387,27 +388,36 @@ pub fn check_with_timeout(
             why: format!("{zsh_s} -n -f exited with status {code}: {first}"),
         };
     }
+    let stdout_blank = run.stdout.iter().all(u8::is_ascii_whitespace);
     match parse_stderr(&run.stderr, abs.as_os_str()) {
-        Ok(Some(d)) => {
-            let total_hint = d.line.max(1);
-            Outcome::Error {
-                line: total_hint,
-                message: d.message,
-                zsh: zsh_s,
-            }
-        }
-        Ok(None) if code == 0 && run.stdout.iter().all(u8::is_ascii_whitespace) => {
-            Outcome::Clean { zsh: zsh_s }
-        }
-        Ok(None) if code == 0 => Outcome::NotPerformed {
+        // exit 0: zsh found no syntax error, whatever it printed (a missing
+        // module, for example). Never a stop.
+        Ok(diags) if code == 0 && stdout_blank => Outcome::Clean {
+            zsh: zsh_s,
+            notes: diags.into_iter().map(|d| d.message).collect(),
+        },
+        Ok(_) if code == 0 => Outcome::NotPerformed {
             why: format!("{zsh_s} -n -f wrote unexpected output"),
         },
-        Ok(None) => Outcome::Unclear {
-            why: format!("{zsh_s} -n -f exited with status {code} without an error line"),
-            zsh: zsh_s,
+        // non-zero: a syntax error if a diagnostic for this file says so;
+        // module notices are skipped, they did not cause the exit
+        Ok(diags) => match diags.iter().find(|d| !is_module_notice(&d.message)) {
+            Some(d) => Outcome::Error {
+                line: d.line.max(1),
+                message: d.message.clone(),
+                zsh: zsh_s,
+            },
+            // non-zero without a syntax diagnostic: fail closed
+            None => Outcome::Unclear {
+                why: format!("{zsh_s} -n -f exited with status {code} without a syntax error line"),
+                zsh: zsh_s,
+            },
         },
-        Err(other) if code == 0 => Outcome::NotPerformed {
-            why: format!("{zsh_s} -n -f wrote output that is not a zsh diagnostic: {other}"),
+        Err(_) if code == 0 => Outcome::NotPerformed {
+            why: format!(
+                "{zsh_s} -n -f wrote output that is not a zsh diagnostic: {}",
+                parse_stderr(&run.stderr, abs.as_os_str()).unwrap_err()
+            ),
         },
         Err(other) => Outcome::Unclear {
             why: format!(
@@ -424,7 +434,7 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     fn p(stderr: &str, name: &str) -> Result<Option<Diagnostic>, String> {
-        parse_stderr(stderr.as_bytes(), OsStr::new(name))
+        parse_stderr(stderr.as_bytes(), OsStr::new(name)).map(|v| v.into_iter().next())
     }
 
     #[test]
@@ -508,7 +518,7 @@ mod tests {
         for (i, (name, text)) in cases.iter().enumerate() {
             let d = parse_stderr(text.as_bytes(), OsStr::from_bytes(name))
                 .unwrap()
-                .unwrap();
+                .remove(0);
             assert_eq!(d.line, i + 2, "{:?}", String::from_utf8_lossy(name));
         }
         // a malicious name cannot smuggle its own `:1: ` into the result
@@ -517,7 +527,7 @@ mod tests {
             OsStr::from_bytes(b"/tmp/x\n/tmp/x:1: forged"),
         )
         .unwrap()
-        .unwrap();
+        .remove(0);
         assert_eq!(d.line, 8);
         // UTF-8 in the name is printed as it is
         let d = parse_stderr(
@@ -525,7 +535,7 @@ mod tests {
             OsStr::new("d/uni-\u{e9}"),
         )
         .unwrap()
-        .unwrap();
+        .remove(0);
         assert_eq!(d.line, 2);
     }
 
@@ -657,6 +667,66 @@ mod tests {
         assert!(locate(&Choice::Search, None).is_err());
         assert!(locate(&Choice::FromEnv("zsh".into()), Some(d.as_os_str())).is_ok());
         assert!(locate(&Choice::Explicit("".into()), None).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod exit_status_tests {
+    use super::*;
+
+    fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_diagnostic_with_exit_zero_is_not_a_syntax_error() {
+        let d = std::env::temp_dir().join(format!("oxsh-zshoracle-exit0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let rc = d.join("rc");
+        std::fs::write(&rc, "alias before=1\nbindkey -e\nalias after=1\n").unwrap();
+        let abs = std::path::absolute(&rc).unwrap();
+        let run = |z: PathBuf| check(&Choice::Explicit(z.into_os_string()), &rc, None);
+        let module = "failed to load module zsh/zle: cannot open shared object file";
+        // advocate r11 B1: diagnostic, exit 0
+        let z = fake(
+            &d,
+            "module0",
+            &format!("echo '{}:2: {module}' >&2; exit 0", abs.display()),
+        );
+        assert_eq!(
+            run(z),
+            Outcome::Clean {
+                zsh: d.join("module0").display().to_string(),
+                notes: vec![module.to_string()],
+            }
+        );
+        // the same diagnostic before a real error, exit 1: the real error's line
+        let z = fake(
+            &d,
+            "module1",
+            &format!(
+                "echo '{}:2: {module}' >&2; echo '{}:3: parse error near brace' >&2; exit 1",
+                abs.display(),
+                abs.display()
+            ),
+        );
+        assert!(matches!(run(z), Outcome::Error { line: 3, .. }));
+        // exit 1 with only a module notice: fail closed, never taken as no error
+        let z = fake(
+            &d,
+            "moduleonly1",
+            &format!("echo '{}:2: {module}' >&2; exit 1", abs.display()),
+        );
+        assert!(matches!(run(z), Outcome::Unclear { .. }));
+        // exit 0 with output that is not a diagnostic: not performed
+        let z = fake(&d, "garbage0", "echo nonsense >&2; exit 0");
+        assert!(matches!(run(z), Outcome::NotPerformed { .. }));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -172,7 +172,11 @@ def main():
                 continue
             zerr = z.stderr.decode(errors="replace")
             za_all = set(re.findall(r"^alias (a\d+|ok)=", z.stdout.decode(errors="replace"), re.M))
-            perr = bool(PARSE_ERR.search(zerr))
+            # zsh can report "parse error in command substitution" for a
+            # backtick substitution and still carry on with exit status 0
+            # (then later aliases are defined): only a non-zero exit means
+            # zsh stopped.
+            perr = bool(PARSE_ERR.search(zerr)) and z.returncode != 0
             za = set() if perr else za_all
             of = os.path.join(work, "drc-%d" % seed)
             with open(of, "w") as f:

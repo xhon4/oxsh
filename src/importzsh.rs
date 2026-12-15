@@ -3528,10 +3528,25 @@ fn apply_oracle(imp: &mut Import, bytes: &[u8], oracle: &crate::zshoracle::Outco
         *imp = translate_until(bytes, Some((line, why.as_str())));
     };
     match oracle {
-        Outcome::Clean { zsh } => format!(
-            "zsh syntax check: {} -n -f found no syntax error.",
-            esc(zsh)
-        ),
+        Outcome::Clean { zsh, notes } => {
+            let mut s = format!(
+                "zsh syntax check: {} -n -f found no syntax error.",
+                esc(zsh)
+            );
+            if let Some(first) = notes.first() {
+                s.push_str(&format!(
+                    " (zsh printed {} {}, not a syntax error: {})",
+                    notes.len(),
+                    if notes.len() == 1 {
+                        "message"
+                    } else {
+                        "messages"
+                    },
+                    short(first)
+                ));
+            }
+            s
+        }
         Outcome::Error { line, message, zsh } => {
             // zsh reports the end of the file for an unterminated construct:
             // a line past the last one means nothing after the file

@@ -1057,3 +1057,122 @@ fn round11_validator_r10_attached_brace_and_assignment_substitution() {
     // limitation: not seen by `zsh -n`; update this assertion if that changes
     assert!(out.contains("found no syntax error"), "{out}");
 }
+
+// ── advocate r11 B1: a diagnostic with exit status 0 is not a syntax error ──
+
+#[test]
+fn round11_b1_fake_zsh_diagnostic_with_exit_zero_does_not_stop() {
+    let h = home("r11-b1-fake");
+    std::fs::write(
+        h.join("z"),
+        "alias before=1\nbindkey -e\nalias after=1\nalias ll='ls -l'\n",
+    )
+    .unwrap();
+    let abs = std::fs::canonicalize(h.join("z")).unwrap();
+    let msg = "failed to load module zsh/zle: cannot open shared object file";
+    let run = |z: &Path| -> String {
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                z.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    // diagnostic on stderr, exit 0: everything is imported, and the message
+    // is shown as a note, not as a syntax error
+    let z0 = fake_zsh(
+        &h,
+        "diag0-zsh",
+        &format!("echo '{}:2: {msg}' >&2; exit 0", abs.display()),
+    );
+    let out = run(&z0);
+    for want in [
+        "\"before\" = \"1\"",
+        "\"after\" = \"1\"",
+        "\"ll\" = \"ls -l\"",
+        "vi_mode = false",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    assert!(!out.contains("not read past"), "{out}");
+    assert!(!out.contains("syntax error here"), "{out}");
+    assert!(out.contains("found no syntax error"), "{out}");
+    assert!(out.contains("not a syntax error"), "{out}");
+    // the same diagnostic, then a real error, exit 1: stop at the real error
+    let z1 = fake_zsh(
+        &h,
+        "diag1-zsh",
+        &format!(
+            "echo '{}:2: {msg}' >&2; echo '{}:3: parse error near brace' >&2; exit 1",
+            abs.display(),
+            abs.display()
+        ),
+    );
+    let out = run(&z1);
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(!out.contains("\"after\" = \"1\""), "{out}");
+    assert!(out.contains("reports an error on line 3"), "{out}");
+    // exit 1 with only the module notice: fail closed
+    let z2 = fake_zsh(
+        &h,
+        "diag2-zsh",
+        &format!("echo '{}:2: {msg}' >&2; exit 1", abs.display()),
+    );
+    let out = run(&z2);
+    assert!(!out.contains("\"before\" = \"1\""), "{out}");
+    assert!(out.contains("not read past line 1"), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn round11_b1_real_zsh_bindkey_and_zstyle_keep_later_items() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let cases = [
+        "alias before=1\nbindkey -e\nalias after=1\nalias ll='ls -l'\n",
+        "bindkey -v\nalias ll='ls -l'\nexport EDITOR=vim\n",
+        "alias before=1\nzstyle ':x' y z\nalias after=1\n",
+        "alias before=1\nzle -l\nalias after=1\n",
+        "alias before=1\nsched\nalias after=1\n",
+        // a module notice before a real syntax error: stop at the syntax error
+        "alias before=1\nbindkey -e\necho }\nalias after=1\n",
+    ];
+    for (n, src) in cases.iter().enumerate() {
+        let h = home(&format!("r11-b1-real-{n}"));
+        std::fs::write(h.join("z"), src).unwrap();
+        let run = |extra: &[&std::ffi::OsStr]| -> String {
+            let mut args: Vec<&std::ffi::OsStr> = os(&["--import-zsh", "--from", "z"]);
+            args.extend_from_slice(extra);
+            let o = oxsh_env(&h, &args, &[]);
+            assert_eq!(o.status.code(), Some(0));
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        let with = run(&[std::ffi::OsStr::new("--zsh"), zsh.as_os_str()]);
+        let without = run(&[std::ffi::OsStr::new("--no-zsh-check")]);
+        let items = |s: &str| -> Vec<String> {
+            s.lines()
+                .filter(|l| l.contains(" = ") && !l.starts_with('#'))
+                .map(str::to_string)
+                .collect()
+        };
+        if n < 5 {
+            assert_eq!(items(&with), items(&without), "{src:?}\n{with}\n{without}");
+            assert!(!with.contains("not read past"), "{src:?}: {with}");
+            assert!(!items(&with).is_empty(), "{src:?}: {with}");
+        } else {
+            assert!(with.contains("\"before\" = \"1\""), "{with}");
+            assert!(!with.contains("\"after\" = \"1\""), "{with}");
+            assert!(with.contains("reports an error on line 3"), "{with}");
+        }
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}
