@@ -2338,6 +2338,21 @@ pub fn translate(input: &[u8]) -> Import {
             }
         }
         let all_targets = line_targets(&toks);
+        // allow list: a `$(...)`, backtick or `${(...)` substitution that spans
+        // lines is not followed (its contents may hold a parse error); stop
+        if multi && multiline_substitution(&logical) {
+            st.stopped_at = Some(n);
+            stop = Some(format!(
+                "not followed: lines {buf_start}-{n} have a substitution that spans lines"
+            ));
+            st.skip(
+                buf_start,
+                &first_line_text,
+                stop.clone().unwrap(),
+                &all_targets,
+            );
+            continue;
+        }
         if toks.is_empty() {
             continue; // blank or comment
         }
@@ -2460,21 +2475,6 @@ pub fn translate(input: &[u8]) -> Import {
         }
         if let Some(why) = buf_bad {
             st.skip(buf_start, &first_line_text, why, &all_targets);
-            continue;
-        }
-        // allow list: a `$(...)`, backtick or `${(...)` substitution that spans
-        // lines is not followed (its contents may hold a parse error); stop
-        if multi && multiline_substitution(&logical) {
-            st.stopped_at = Some(n);
-            stop = Some(format!(
-                "not followed: lines {buf_start}-{n} have a substitution that spans lines"
-            ));
-            st.skip(
-                buf_start,
-                &first_line_text,
-                stop.clone().unwrap(),
-                &all_targets,
-            );
             continue;
         }
         if multi {
