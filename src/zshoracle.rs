@@ -379,8 +379,8 @@ fn run_zsh(zsh: &Path, file: &Path, timeout: Duration, work: &Path) -> Result<Ru
     })
 }
 
-/// Most prefix checks (`zsh -n -f` on the first k lines) for one error.
-const MAX_PREFIX_CHECKS: usize = 512;
+/// Most prefix checks (`zsh -n -f` on line prefixes) for one error.
+const MAX_PREFIX_CHECKS: usize = 4096;
 
 /// End offsets of the lines of `bytes`: `ends[k - 1]` is the offset just
 /// after line `k` (including its newline). A last line without a newline
@@ -435,15 +435,17 @@ fn check_prefix(zsh: &Path, checked: &Path, work: &Path, bytes: &[u8], left: Dur
     }
 }
 
-/// Spec v2.3: zsh can report a parse error on a line later than the start of
-/// the bad construct, even past the end of the file (`[[ a =~ ( ]]`,
-/// `{{{ : }}}`, a multi-line `[[ ... ]]`). Find the largest `k` such that the
-/// first `k` lines parse cleanly and every prefix of `1..=k` lines also does
-/// (prefixes are not monotone: `echo a |` alone is an error, with the next
-/// line it is not). Lines `1..=k` were parsed by zsh as complete input
-/// without an error, so they are kept; the stop is at line `k + 1`, or at
-/// zsh's reported line if that is earlier. If the prefix checks cannot be
-/// done within the limits, the result fails closed (stop at line 1).
+/// Spec v2.4: zsh can report a parse error on a line later than the start of
+/// the bad construct, even past the end of the file. Search backwards from
+/// the line before the reported error for the largest `k` whose first `k`
+/// lines parse cleanly as a complete file (`zsh -n -f` exit 0): lines 1..=k
+/// are then kept. Lines that are blank or comments are not checked (see
+/// `boundary`: the line before them decides). The search first looks at the
+/// candidates just below the reported line one by one, then doubles the
+/// step, so a bad construct that starts far above costs logarithmically many
+/// checks; once a clean prefix is found, the gap above it is searched the
+/// same way. If the budget or the cap runs out, the largest clean prefix
+/// found so far is used (line 1 if none): everything kept is proven clean.
 #[allow(clippy::too_many_arguments)]
 fn refine_error(
     line: usize,
@@ -458,44 +460,143 @@ fn refine_error(
     let ends = line_ends(parsed);
     let n = ends.len();
     let start = |k: usize| if k == 0 { 0 } else { ends[k - 1] };
+    let content = |k: usize| k >= 1 && !blank_or_comment(&parsed[start(k - 1)..ends[k - 1]]);
     // last line that is not blank or a comment
-    let last_content = (1..=n)
-        .rev()
-        .find(|&k| !blank_or_comment(&parsed[start(k - 1)..ends[k - 1]]))
-        .unwrap_or(0);
-    let unclear = |why: String| Outcome::Unclear {
-        why: format!("{why}; use --no-zsh-check to import with the built-in checks only"),
-        zsh: zsh_s.to_string(),
-    };
-    // candidates: prefixes of 1..hi lines, where hi is the last line that
-    // could be kept: before the reported line, and not after the file
+    let last_content = (1..=n).rev().find(|&k| content(k)).unwrap_or(0);
+    // candidates: prefixes of 1..hi lines
     let hi = line.saturating_sub(1).min(n);
-    let mut k_good = 0usize;
-    for k in 1..=hi {
-        if k > MAX_PREFIX_CHECKS {
-            return unclear(format!(
-                "{zsh_s} -n -f reports an error on line {line}, and finding where the bad construct starts would need more than {MAX_PREFIX_CHECKS} prefix checks"
-            ));
+    // the boundary at or below k: skip blank and comment lines, whose prefix
+    // says nothing new (a comment line does not end an open construct, and
+    // a prefix that ends in a comment is judged by the lines before it)
+    let boundary = |k: usize| -> usize {
+        let mut b = k;
+        while b >= 1 && !content(b) {
+            b -= 1;
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return unclear(format!(
-                "{zsh_s} -n -f reports an error on line {line}, and finding where the bad construct starts ran out of time"
-            ));
-        }
-        match check_prefix(zsh, checked, work, &parsed[..ends[k - 1]], left) {
-            Prefix::Clean => k_good = k,
-            Prefix::NotClean => {}
-            Prefix::Failed(why) => {
-                return unclear(format!(
-                    "{zsh_s} -n -f reports an error on line {line}, but {why}"
-                ));
+        b
+    };
+    let mut checks = 0usize;
+    let mut limited: Option<String> = None;
+    let mut clean: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    let mut best = 0usize; // largest boundary proven clean
+    // is the prefix of the first `b` lines clean? None: cannot check
+    let mut is_clean =
+        |b: usize, checks: &mut usize, limited: &mut Option<String>| -> Option<bool> {
+            if b == 0 {
+                return Some(true);
             }
+            if let Some(&c) = clean.get(&b) {
+                return Some(c);
+            }
+            if *checks >= MAX_PREFIX_CHECKS {
+                *limited = Some(format!(
+                    "more than {MAX_PREFIX_CHECKS} prefix checks would be needed"
+                ));
+                return None;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                *limited = Some("the time budget ran out".into());
+                return None;
+            }
+            *checks += 1;
+            match check_prefix(zsh, checked, work, &parsed[..ends[b - 1]], left) {
+                Prefix::Clean => {
+                    clean.insert(b, true);
+                    Some(true)
+                }
+                Prefix::NotClean => {
+                    clean.insert(b, false);
+                    Some(false)
+                }
+                Prefix::Failed(why) => {
+                    *limited = Some(why);
+                    None
+                }
+            }
+        };
+    // Search the boundaries in 0..=top for the largest clean one. `lo` is
+    // the largest boundary known clean (0 is clean: the empty prefix), and
+    // everything above `top` is known or assumed not clean.
+    let mut complete = true;
+    let mut top = boundary(hi);
+    let mut lo = 0usize;
+    'search: loop {
+        if top <= lo {
+            break;
+        }
+        // 1. look down from `top`, doubling the step, until a clean
+        // boundary is found
+        let mut step = 1usize;
+        let mut probe = top;
+        let found = loop {
+            match is_clean(probe, &mut checks, &mut limited) {
+                Some(true) => break probe,
+                Some(false) => {}
+                None => {
+                    complete = false;
+                    break 'search;
+                }
+            }
+            if probe <= lo {
+                break lo;
+            }
+            probe = boundary(probe.saturating_sub(step)).max(lo);
+            step = step.saturating_mul(2);
+        };
+        lo = lo.max(found);
+        best = best.max(found);
+        // 2. the largest clean boundary is in found..=top. Move `top` down
+        // to the boundary just below the lowest probe known not clean, and
+        // look up from `found`, doubling the step, while prefixes are clean.
+        let mut upper = boundary(top.saturating_sub(1));
+        // (boundaries between `upper` and `top` do not exist or are blank)
+        if upper <= found {
+            break;
+        }
+        step = 1;
+        let mut q = found;
+        loop {
+            let next = {
+                let mut x = (q + step).min(upper);
+                // move x up to a boundary (content line) if it is not one
+                while x < upper && !content(x) {
+                    x += 1;
+                }
+                x
+            };
+            if next <= q {
+                break;
+            }
+            match is_clean(next, &mut checks, &mut limited) {
+                Some(true) => {
+                    q = next;
+                    best = best.max(q);
+                    lo = lo.max(q);
+                    if q >= upper {
+                        break 'search;
+                    }
+                }
+                Some(false) => {
+                    // the largest clean boundary is below `next`
+                    top = boundary(next.saturating_sub(1));
+                    break;
+                }
+                None => {
+                    complete = false;
+                    break 'search;
+                }
+            }
+            step = step.saturating_mul(2);
+        }
+        if top <= lo {
+            break;
         }
     }
+    let k_good = best;
     let stop = (k_good + 1).min(line);
     let past_content = line > last_content;
-    if stop == line && !past_content {
+    if complete && stop == line && !past_content {
         return Outcome::Error {
             line,
             message,
@@ -503,15 +604,23 @@ fn refine_error(
             refined: None,
         };
     }
-    let refined = if past_content {
+    let mut refined = if past_content {
         format!(
             "zsh reports it on line {line}, past the last line with a command, so a construct is not terminated; the first {k_good} line(s) parse cleanly, so the translation stops at line {stop}"
         )
-    } else {
+    } else if stop < line {
         format!(
             "zsh reports it on line {line}, but only the first {k_good} line(s) parse cleanly as complete input, so the bad construct starts earlier and the translation stops at line {stop}"
         )
+    } else {
+        format!("zsh reports it on line {line}; the translation stops at line {stop}")
     };
+    if !complete {
+        let why = limited.unwrap_or_else(|| "the prefix checks stopped".into());
+        refined.push_str(&format!(
+            "; the search for where the bad construct starts stopped early ({why}), so it stops at the last prefix proven clean"
+        ));
+    }
     Outcome::Error {
         line: stop,
         message,

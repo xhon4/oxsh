@@ -3556,10 +3556,17 @@ fn apply_oracle(imp: &mut Import, bytes: &[u8], oracle: &crate::zshoracle::Outco
             // zsh reports the end of the file for an unterminated construct:
             // a line past the last one means nothing after the file
             let line = (*line).min(lines + 1);
-            let why = format!(
-                "not read past line {line}: zsh reports a syntax error here: {}",
-                short(message)
-            );
+            let why = match refined {
+                // the stop was moved before the line zsh reported (spec v2.4)
+                Some(_) => format!(
+                    "not read past line {line}: the bad construct starts here or earlier; zsh reports the syntax error later: {}",
+                    short(message)
+                ),
+                None => format!(
+                    "not read past line {line}: zsh reports a syntax error here: {}",
+                    short(message)
+                ),
+            };
             if line <= lines {
                 stop_at(imp, line, why);
             }

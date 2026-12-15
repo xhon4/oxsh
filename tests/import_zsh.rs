@@ -1738,3 +1738,84 @@ fn round12_relative_or_empty_tmpdir_still_runs_the_check() {
     }
     let _ = std::fs::remove_dir_all(&h);
 }
+
+// ── advocate r13 B1: long broken files must keep the items before the error ──
+
+fn r13_pairs(n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&format!("alias a{i}=1\nexport E{i}=v\n"));
+    }
+    s
+}
+
+fn r13_run(h: &Path, zsh: &Path, src: &str) -> (String, Duration) {
+    std::fs::write(h.join("z"), src).unwrap();
+    let t0 = Instant::now();
+    let o = oxsh_env(
+        h,
+        &[
+            std::ffi::OsStr::new("--import-zsh"),
+            std::ffi::OsStr::new("--from"),
+            std::ffi::OsStr::new("z"),
+            std::ffi::OsStr::new("--zsh"),
+            zsh.as_os_str(),
+        ],
+        &[],
+    );
+    let el = t0.elapsed();
+    assert_eq!(o.status.code(), Some(0));
+    (String::from_utf8_lossy(&o.stdout).into_owned(), el)
+}
+
+fn r13_items(out: &str) -> usize {
+    out.lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with('#') && (t.contains(" = ") || t.starts_with("\"~"))
+        })
+        .count()
+}
+
+#[test]
+fn round13_long_broken_files_keep_the_items_before_the_error() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r13-long");
+    // advocate r13: 522 lines, 260 alias/export pairs, alias ok=ls, `)`
+    let src = format!("{}alias ok=ls\n)\n", r13_pairs(260));
+    let (out, el) = r13_run(&h, &zsh, &src);
+    assert_eq!(r13_items(&out), 521, "{out}");
+    assert!(out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(el < Duration::from_secs(10), "{el:?}");
+    // 4000 and 40000 lines followed by a multi-line `[[` that leaks `mid`
+    for pairs in [2000usize, 20000] {
+        let src = format!(
+            "{}[[ a ==\nalias mid=1\n]]\nalias ok=ls\n",
+            r13_pairs(pairs)
+        );
+        let (out, el) = r13_run(&h, &zsh, &src);
+        assert_eq!(
+            r13_items(&out),
+            2 * pairs,
+            "pairs {pairs}: {}",
+            &out[..out.len().min(600)]
+        );
+        assert!(!out.contains("\"mid\" = \"1\""), "pairs {pairs}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "pairs {pairs}");
+        assert!(el < Duration::from_secs(15), "pairs {pairs}: {el:?}");
+    }
+    // the bad construct starts far above the reported line
+    let src = format!(
+        "{}[[ a ==\n{}]]\nalias ok=ls\n",
+        r13_pairs(2000),
+        "alias mid=1\n".repeat(3000)
+    );
+    let (out, el) = r13_run(&h, &zsh, &src);
+    assert_eq!(r13_items(&out), 4000, "{}", &out[..out.len().min(600)]);
+    assert!(!out.contains("\"mid\" = \"1\""));
+    assert!(el < Duration::from_secs(15), "{el:?}");
+    let _ = std::fs::remove_dir_all(&h);
+}
