@@ -34,6 +34,8 @@ mod highlight;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod importzsh;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod zshoracle;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod loginshell;
 mod parser;
 mod prompt;
@@ -164,9 +166,17 @@ fn main() {
             }))
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        cli::Action::ImportZsh { from, write } => {
-            std::process::exit(importzsh::run_import_zsh(importzsh::Opts { from, write }))
-        }
+        cli::Action::ImportZsh {
+            from,
+            write,
+            zsh,
+            no_zsh_check,
+        } => std::process::exit(importzsh::run_import_zsh(importzsh::Opts {
+            from,
+            write,
+            zsh,
+            no_zsh_check,
+        })),
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         cli::Action::Doctor
         | cli::Action::Uninstall { .. }
@@ -414,7 +424,7 @@ fn print_usage() {
     println!(
         "                          already is your login shell); needs a terminal even with --yes"
     );
-    println!("  oxsh --import-zsh [--from FILE] [--write]");
+    println!("  oxsh --import-zsh [--from FILE] [--write] [--zsh PATH | --no-zsh-check]");
     println!(
         "                          Translate ~/.zshrc (or FILE) as text, never running it, into"
     );
@@ -422,7 +432,16 @@ fn print_usage() {
         "                          ~/.oxshrc-from-zsh.toml: shows a preview and lists what it skips;"
     );
     println!(
-        "                          writes only after you confirm or with --write (backup first)"
+        "                          writes only after you confirm or with --write (backup first)."
+    );
+    println!(
+        "                          If zsh is found (PATH, --zsh PATH or OXSH_IMPORT_ZSH), it checks"
+    );
+    println!(
+        "                          the file parse-only first (`zsh -n -f`) and stops at the first"
+    );
+    println!(
+        "                          syntax error zsh reports; --no-zsh-check turns that off"
     );
     println!("  oxsh --version          Show version");
     println!("  oxsh --help             Show this help");
@@ -431,7 +450,7 @@ fn print_usage() {
     println!("--doctor, --uninstall, --set-login-shell and --import-zsh must be the only action");
     println!("(--dry-run goes with --setup, --uninstall or --set-login-shell; --purge only with");
     println!("--uninstall; --yes with --uninstall or --set-login-shell; --from FILE and --write");
-    println!("only with --import-zsh). They exit 0 on success, 1");
+    println!("only with --import-zsh, as are --zsh PATH and --no-zsh-check). They exit 0 on success, 1");
     println!("when a step fails or is refused, 2 for a usage error. --setup refuses user-writable");
     println!("or temporary binary paths.");
     println!();

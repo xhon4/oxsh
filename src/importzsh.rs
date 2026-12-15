@@ -1108,6 +1108,26 @@ fn assign_name(w: &Word) -> Option<String> {
     is_name(name).then(|| name.to_string())
 }
 
+/// The word is unquoted literal text.
+fn unquoted_lit(w: &Tok) -> bool {
+    matches!(w, Tok::Word(parts) if parts.iter().all(|p| matches!(p, Part::Lit { quoted: false, .. })))
+}
+
+/// `1=2`: a `=` whose left side is not a variable name. zsh takes it as a
+/// command name, but not one that a following `&` can rely on here.
+fn looks_like_assignment(w: &Tok) -> bool {
+    let Tok::Word(parts) = w else { return false };
+    let Some(Part::Lit {
+        text,
+        quoted: false,
+    }) = parts.first()
+    else {
+        return false;
+    };
+    text.find('=')
+        .is_some_and(|i| i > 0 && !is_name(text[..i].strip_suffix('+').unwrap_or(&text[..i])))
+}
+
 /// A word like `-r` / `+o` (literal, starts with a sign).
 fn flag_text(w: &Tok) -> Option<String> {
     let Tok::Word(w) = w else { return None };
@@ -1495,6 +1515,10 @@ fn follow(
     // has started. zsh rejects `&`, `&|`, `&!` after an assignment-only or
     // redirection-only command (`x=1 &`, `>x &`), but accepts `&&`, `||`, `|`.
     let mut cmd_word = false;
+    let mut paren_cmd = false;
+    // inside a `[[ ... ]]` / `(( ... ))` that follows assignments only
+    let mut arg_group = false;
+    let mut prev_close_paren = false;
     // the `repeat N` count is not a command
     let mut count_word = false;
     // start of the current simple command (after the last separator)
@@ -1620,10 +1644,32 @@ fn follow(
             Tok::Op("(") if matches!(toks.get(i + 1), Some(Tok::Op(")"))) => {
                 return Err("an unrecognized function definition".into());
             }
+            // `(( ... ))` that is an argument (`x=1 (( 1 )) &`): its words
+            // are not command words
+            Tok::Op("(")
+                if !cmd_word && !at_cmd && matches!(toks.get(i + 1), Some(Tok::Op("("))) =>
+            {
+                let mut j = i + 2;
+                while j < toks.len()
+                    && !(matches!(toks[j], Tok::Op(")"))
+                        && matches!(toks.get(j + 1), Some(Tok::Op(")"))))
+                {
+                    j += 1;
+                }
+                if j >= toks.len() {
+                    return Err("a `((` without a matching `))`".into());
+                }
+                i = j + 2;
+                at_cmd = false;
+                continue;
+            }
             Tok::Op("(") => {
                 if at_cmd {
                     open.command();
                 }
+                // a subshell in command position is a command; one that is an
+                // argument (`x=1 ( : ) &`) is not
+                paren_cmd = at_cmd && !in_case;
                 if at_cmd && !in_case {
                     stack.push(Block::Paren);
                 } else if !in_case {
@@ -1642,10 +1688,16 @@ fn follow(
                 }
                 if loose > 0 && top != Some(Block::Paren) {
                     loose -= 1;
+                    if loose == 0 && !paren_cmd {
+                        // closed an argument subshell (`x=1 ( : ) &`)
+                        cmd_word = false;
+                    }
                 } else if top == Some(Block::Paren) {
                     stack.pop();
                     cmd_seen = true; // `( ... )` is a command
-                    cmd_word = true;
+                    // an argument subshell does not make the command before
+                    // it a command word (`x=1 ( : ) &`)
+                    cmd_word = paren_cmd;
                 } else if !in_case {
                     return Err("a `)` without a matching `(`".into());
                 } else {
@@ -1797,7 +1849,31 @@ fn follow(
                     // a file-descriptor prefix (`2>x`) is not a command word
                     || (at_cmd_fd(p)
                         && matches!(toks.get(i + 1), Some(Tok::Op(op)) if is_redirection(op)));
+                // only a word that can be a command counts: not a reserved
+                // word (`do`, `then`, `repeat`, ...), `[[`, `((`, nor a word
+                // like `1=2` that only looks like an assignment
+                if arg_group {
+                    // inside a `[[ ... ]]` or `(( ... ))` that is an argument
+                    if unquoted_lit(w) && matches!(p, "]]") || (p == ")" && prev_close_paren) {
+                        arg_group = false;
+                    }
+                    prev_close_paren = p == ")";
+                    at_cmd = false;
+                    i += 1;
+                    continue;
+                }
+                if !cmd_word && unquoted_lit(w) && p == "[[" {
+                    arg_group = true;
+                    prev_close_paren = false;
+                    at_cmd = false;
+                    i += 1;
+                    continue;
+                }
+                let not_command = (unquoted_lit(w)
+                    && (RESERVED.contains(&p) || matches!(p, "[[" | "((")))
+                    || looks_like_assignment(w);
                 if !assign
+                    && !not_command
                     && !count_word
                     && !(matches!(p, "time" | "!" | "coproc" | "nocorrect" | "noglob")
                         && was_at_cmd)
@@ -1845,8 +1921,10 @@ fn follow(
                 if was_at_cmd && matches!(p, "fi" | "done" | "esac" | "end") {
                     cmd_word = true;
                 }
-                if p == "repeat" && was_at_cmd {
-                    // handled above
+                if p == "repeat" && (was_at_cmd || (unquoted_lit(w) && !cmd_word)) {
+                    // `repeat` in command position, or after assignments only
+                    // (`x=1 repeat 2 &`): the next word is its count
+                    rep = 1;
                 } else if rep == 1 {
                     rep = 2; // the count
                     count_word = true;
@@ -2196,6 +2274,14 @@ fn multiline_substitution(text: &str) -> bool {
 }
 
 pub fn translate(input: &[u8]) -> Import {
+    translate_until(input, None)
+}
+
+/// [`translate`], but as if the file ended before line `limit`: when the
+/// built-in checks have not stopped earlier, translation stops at `limit`
+/// with the reason `why`, and the lines from there on are handled exactly as
+/// after any other stop (what they visibly set is dropped above).
+fn translate_until(input: &[u8], limit: Option<(usize, &str)>) -> Import {
     let mut st = State::default();
     let mut stack: Vec<Block> = Vec::new();
     let mut opened_at: Option<usize> = None;
@@ -2226,6 +2312,14 @@ pub fn translate(input: &[u8]) -> Import {
         let n = idx + 1;
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         let text = String::from_utf8_lossy(raw);
+        if stop.is_none()
+            && let Some((l, why)) = limit
+            && n >= l
+        {
+            st.stopped_at = Some(n);
+            stop = Some(why.to_string());
+            st.skip(n, &text, why.to_string(), &[]);
+        }
         if stop.is_some() {
             if !text.trim().is_empty() {
                 rest = Some((rest.map_or(n, |r: (usize, usize)| r.0), n));
@@ -3421,6 +3515,58 @@ fn write_target_with(
     Ok(backup)
 }
 
+/// Apply the zsh syntax check (spec v2.0) to the translation. Returns the
+/// line for the preview that says what the check found.
+fn apply_oracle(imp: &mut Import, bytes: &[u8], oracle: &crate::zshoracle::Outcome) -> String {
+    use crate::zshoracle::Outcome;
+    let lines = bytes.split(|b| *b == b'\n').count();
+    let stop_at = |imp: &mut Import, line: usize, why: String| {
+        // an earlier built-in stop stays: it is already fail closed
+        if imp.stopped_at.is_some_and(|s| s <= line) {
+            return;
+        }
+        *imp = translate_until(bytes, Some((line, why.as_str())));
+    };
+    match oracle {
+        Outcome::Clean { zsh } => format!(
+            "zsh syntax check: {} -n -f found no syntax error.",
+            esc(zsh)
+        ),
+        Outcome::Error { line, message, zsh } => {
+            // zsh reports the end of the file for an unterminated construct:
+            // a line past the last one means nothing after the file
+            let line = (*line).min(lines + 1);
+            let why = format!(
+                "not read past line {line}: zsh reports a syntax error here: {}",
+                short(message)
+            );
+            if line <= lines {
+                stop_at(imp, line, why);
+            }
+            format!(
+                "zsh syntax check: {} -n -f reports an error on line {line}: {}",
+                esc(zsh),
+                short(message)
+            )
+        }
+        Outcome::Unclear { why, .. } => {
+            let note = format!(
+                "not read past line 1: the zsh syntax check failed closed ({})",
+                short(why)
+            );
+            stop_at(imp, 1, note);
+            format!(
+                "zsh syntax check: {}; nothing is imported (fail closed).",
+                short(why)
+            )
+        }
+        Outcome::NotPerformed { why } => format!(
+            "The zsh syntax check was not performed ({}); only the built-in checks were used.",
+            short(why)
+        ),
+    }
+}
+
 // ── the command ──────────────────────────────────────────────────────────
 
 /// What the command line asked for.
@@ -3428,6 +3574,10 @@ fn write_target_with(
 pub struct Opts {
     pub from: Option<String>,
     pub write: bool,
+    /// `--zsh PATH`: the zsh for the parse-only syntax check.
+    pub zsh: Option<String>,
+    /// `--no-zsh-check`: skip the zsh syntax check.
+    pub no_zsh_check: bool,
 }
 
 macro_rules! wl {
@@ -3523,13 +3673,32 @@ fn run_steps(
             return 1;
         }
     };
-    let imp = translate(&bytes);
+    let mut imp = translate(&bytes);
+    // spec v2.0: ask zsh, parse-only, where it would stop with a syntax error
+    let oracle = {
+        use crate::zshoracle::{Choice, ENV_ZSH};
+        let choice = if opts.no_zsh_check {
+            Choice::Disabled
+        } else if let Some(z) = &opts.zsh {
+            Choice::Explicit(z.into())
+        } else if let Some(z) = std::env::var_os(ENV_ZSH) {
+            Choice::FromEnv(z)
+        } else {
+            Choice::Search
+        };
+        crate::zshoracle::check(&choice, &source, std::env::var_os("PATH").as_deref())
+    };
+    let check_note = apply_oracle(&mut imp, &bytes, &oracle);
     let text = render(&imp, &source.display().to_string());
     if let Err(why) = verify(&imp, &text) {
         wl!(err, "oxsh: --import-zsh: {why}; nothing written");
         return 1;
     }
-    wl!(out, "Preview of {tgt_s} (from {src_s}; nothing was run):");
+    wl!(
+        out,
+        "Preview of {tgt_s} (from {src_s}; nothing in it was run):"
+    );
+    wl!(out, "{check_note}");
     wl!(out, "");
     let _ = out.write_all(text.as_bytes());
     wl!(out, "");
@@ -4153,6 +4322,9 @@ mod tests {
         let no = |w| Opts {
             from: None,
             write: w,
+            zsh: None,
+            // these tests exercise the built-in checks only
+            no_zsh_check: true,
         };
         // no terminal, no --write: a preview only
         let (rc, out, _) = run(&home, no(false), None);
@@ -4187,6 +4359,9 @@ mod tests {
             Opts {
                 from: Some(home.join("other").display().to_string()),
                 write: false,
+                zsh: None,
+                // these tests exercise the built-in checks only
+                no_zsh_check: true,
             },
             None,
         );
@@ -4197,6 +4372,9 @@ mod tests {
             Opts {
                 from: Some(home.join("missing").display().to_string()),
                 write: true,
+                zsh: None,
+                // these tests exercise the built-in checks only
+                no_zsh_check: true,
             },
             None,
         );
@@ -4210,6 +4388,9 @@ mod tests {
             Opts {
                 from: Some(home.join("empty").display().to_string()),
                 write: true,
+                zsh: None,
+                // these tests exercise the built-in checks only
+                no_zsh_check: true,
             },
             None,
         );
@@ -4236,6 +4417,9 @@ mod tests {
             &Opts {
                 from: None,
                 write: false,
+                zsh: None,
+                // these tests exercise the built-in checks only
+                no_zsh_check: true,
             },
             None,
             &mut o,
@@ -5595,6 +5779,9 @@ mod tests {
             Opts {
                 from: None,
                 write: false,
+                zsh: None,
+                // these tests exercise the built-in checks only
+                no_zsh_check: true,
             },
             None,
         );
@@ -5609,6 +5796,9 @@ mod tests {
             Opts {
                 from: None,
                 write: false,
+                zsh: None,
+                // these tests exercise the built-in checks only
+                no_zsh_check: true,
             },
             None,
         );
@@ -5683,7 +5873,12 @@ mod tests {
             let ans: Option<&mut dyn std::io::BufRead> = if write { None } else { Some(&mut yes) };
             let rc = run_with(
                 Some(&home),
-                &Opts { from: None, write },
+                &Opts {
+                    from: None,
+                    write,
+                    zsh: None,
+                    no_zsh_check: true,
+                },
                 ans,
                 &mut Broken,
                 &mut err,
@@ -5700,6 +5895,9 @@ mod tests {
             &Opts {
                 from: None,
                 write: true,
+                zsh: None,
+                // these tests exercise the built-in checks only
+                no_zsh_check: true,
             },
             None,
             &mut Broken,

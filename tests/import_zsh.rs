@@ -636,3 +636,389 @@ fn round10_assignments_redirections_brace_substitutions_and_conditions() {
         let _ = std::fs::remove_dir_all(&h);
     }
 }
+
+// ── round 11: the zsh syntax check (spec v2.0) ────────────────────────────
+
+fn oxsh_env(home: &Path, args: &[&std::ffi::OsStr], extra: &[(&str, &std::ffi::OsStr)]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_oxsh"));
+    c.args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(home)
+        .stdin(Stdio::null());
+    for (k, v) in extra {
+        c.env(k, v);
+    }
+    c.output().unwrap()
+}
+
+fn os<'a>(v: &'a [&'a str]) -> Vec<&'a std::ffi::OsStr> {
+    v.iter().map(std::ffi::OsStr::new).collect()
+}
+
+/// A real zsh: `OXSH_TEST_ZSH`, else `zsh` on this process's PATH.
+fn real_zsh() -> Option<PathBuf> {
+    if let Some(z) = std::env::var_os("OXSH_TEST_ZSH") {
+        let z = PathBuf::from(z);
+        return z.is_file().then_some(z);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("zsh"))
+        .find(|c| c.is_file())
+}
+
+fn fake_zsh(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+const R10_LEAKS: &[&str] = &[
+    // B1: `}` attached to a word or in a context the built-in check misses
+    "echo x}\n",
+    "echo ${x}}\n",
+    "echo ${x:-}}\n",
+    "cat <<<}\n",
+    "echo $}\n",
+    "echo $(echo })\n",
+    "echo `echo }`\n",
+    "a=( } )\n",
+    "a=(x})\n",
+    "x=(\n}\n)\n",
+    "{ echo x} ; }\n",
+    "for i in 1; do echo x}; done\n",
+    "case x in a) echo x};; esac\n",
+    "( echo x} )\n",
+    "function f() { echo x} }\n",
+    // validator r10: `}` attached to a `${...}` expansion
+    "echo ${x}}\n",
+    // B2: a non-command word after an assignment, then `&`
+    "x=1 ! &\n",
+    "x=1 time &\n",
+    "x=1 coproc &\n",
+    "x=1 nocorrect &\n",
+    "x=1 repeat 2 &\n",
+    "x=1 do &\n",
+    "x=1 [[ a ]] &\n",
+    "x=1 (( 1 )) &\n",
+    "x=1 ( : ) &\n",
+    "1=2 &\n",
+    "x[1]=(2) &\n",
+    "if x=1 &\nthen :; fi\n",
+    // B3: errors inside spans, as far as `zsh -n` reports them
+    "echo $[\n&\n]\n",
+    "echo ${\n}\n",
+    "echo ${\n(j:,:)a}\n",
+    "cat <<EOF\n$(\n&\n)\nEOF\n",
+    "cat <<EOF\n$(echo\n})\nEOF\n",
+];
+
+#[test]
+fn round11_oracle_stops_at_the_zsh_syntax_error_r10_repros() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    for (n, bad) in R10_LEAKS.iter().enumerate() {
+        let h = home(&format!("r11-oracle-{n}"));
+        let rc = h.join("z");
+        std::fs::write(&rc, format!("alias before=1\n{bad}alias ok=ls\n")).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{bad:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{bad:?}: {out}");
+        assert!(out.contains("\"before\" = \"1\""), "{bad:?}: {out}");
+        // either the zsh check stopped here, or a built-in check stopped at
+        // the same line or earlier
+        assert!(
+            out.contains("zsh reports a syntax error here") || out.contains("not read past line"),
+            "{bad:?}: {out}"
+        );
+        assert!(
+            out.contains("-n -f reports an error on line"),
+            "{bad:?}: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}
+
+#[test]
+fn round11_oracle_keeps_valid_files_and_quoted_heredocs() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    for (n, src) in [
+        "alias ok=ls\nexport EDITOR=vim\n",
+        "cat <<'EOF'\n$(\n&\n)\nEOF\nalias ok=ls\n",
+        "echo '}'\nalias ok=ls\n",
+        "x=1 cmd &\nalias ok=ls\n",
+        "repeat 3 { alias zz=b }\nalias ok=ls\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let h = home(&format!("r11-valid-{n}"));
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+        assert!(out.contains("found no syntax error"), "{src:?}: {out}");
+        assert!(!out.contains("not read past"), "{src:?}: {out}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}
+
+#[test]
+fn round11_oracle_runs_nothing_from_the_zshrc() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r11-noexec");
+    let m = h.join("MARKER");
+    std::fs::write(h.join("s.sh"), format!("touch {}\n", m.display())).unwrap();
+    std::fs::write(
+        h.join("z"),
+        format!(
+            "$(touch {m})\n`touch {m}`\nprint hi > {m}\nsource {h}/s.sh\neval 'touch {m}'\nzmodload zsh/system\nautoload -Uz compinit\nexec touch {m}\nalias a='touch {m}'\na\nalias ok=ls\n",
+            m = m.display(),
+            h = h.display()
+        ),
+    )
+    .unwrap();
+    let o = oxsh_env(
+        &h,
+        &[
+            std::ffi::OsStr::new("--import-zsh"),
+            std::ffi::OsStr::new("--from"),
+            std::ffi::OsStr::new("z"),
+            std::ffi::OsStr::new("--zsh"),
+            zsh.as_os_str(),
+        ],
+        &[],
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(!m.exists(), "the syntax check ran code: {out}");
+    assert!(out.contains("\"ok\" = \"ls\""), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn round11_fallback_when_the_zsh_check_cannot_be_done() {
+    let h = home("r11-fallback");
+    // a file the built-in checks import to the end
+    std::fs::write(h.join("z"), "echo x}\nalias ok=ls\n").unwrap();
+    let base = ["--import-zsh", "--from", "z"];
+    // no zsh on PATH
+    let o = oxsh_env(&h, &os(&base), &[]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("The zsh syntax check was not performed (zsh `zsh` was not found on PATH)"),
+        "{out}"
+    );
+    // --no-zsh-check
+    let mut a = base.to_vec();
+    a.push("--no-zsh-check");
+    let o = oxsh_env(&h, &os(&a), &[]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("not performed (disabled by --no-zsh-check)"),
+        "{out}"
+    );
+    // missing --zsh
+    let miss = h.join("no-such-zsh");
+    let o = oxsh_env(
+        &h,
+        &[
+            std::ffi::OsStr::new("--import-zsh"),
+            std::ffi::OsStr::new("--from"),
+            std::ffi::OsStr::new("z"),
+            std::ffi::OsStr::new("--zsh"),
+            miss.as_os_str(),
+        ],
+        &[],
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("is not an executable file"), "{out}");
+    assert!(
+        out.contains("\"ok\" = \"ls\""),
+        "fallback keeps built-in result: {out}"
+    );
+
+    let with = |z: &Path| -> String {
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                z.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    // a fake zsh that hangs: timeout, not performed, built-in result kept
+    let hang = fake_zsh(&h, "hang-zsh", "exec sleep 60");
+    let t0 = Instant::now();
+    let out = with(&hang);
+    assert!(
+        t0.elapsed() < Duration::from_secs(30),
+        "timeout not enforced"
+    );
+    assert!(out.contains("did not finish within"), "{out}");
+    assert!(out.contains("\"ok\" = \"ls\""), "{out}");
+    // garbage, exit 0: not performed
+    let g0 = fake_zsh(&h, "garbage0-zsh", "echo nonsense");
+    let out = with(&g0);
+    assert!(out.contains("not performed"), "{out}");
+    assert!(out.contains("\"ok\" = \"ls\""), "{out}");
+    // garbage, exit 1: fail closed, stop at line 1
+    let g1 = fake_zsh(&h, "garbage1-zsh", "echo nonsense; exit 1");
+    let out = with(&g1);
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(out.contains("not read past line 1"), "{out}");
+    // exit 1 without a line number: fail closed
+    let s1 = fake_zsh(&h, "silent1-zsh", "exit 1");
+    let out = with(&s1);
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(out.contains("not read past line 1"), "{out}");
+    // the environment variable names the zsh too
+    let o = oxsh_env(&h, &os(&base), &[("OXSH_IMPORT_ZSH", s1.as_os_str())]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("not read past line 1"), "{out}");
+    // odd file names: a colon and a newline in the name, with a real diagnostic
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn round11_builtin_prefix_and_assignment_background_gaps() {
+    // validator r10 test gap (prefixes_are_cmdword) and refuter r10 B2
+    let cases: &[(&str, bool)] = &[
+        ("time x=1 &\nalias ok=ls\n", false),
+        ("time >x &\nalias ok=ls\n", false),
+        ("! >x &\nalias ok=ls\n", false),
+        ("x=1 ! &\nalias ok=ls\n", false),
+        ("x=1 time &\nalias ok=ls\n", false),
+        ("x=1 repeat 2 &\nalias ok=ls\n", false),
+        ("x=1 do &\nalias ok=ls\n", false),
+        ("x=1 [[ a ]] &\nalias ok=ls\n", false),
+        ("x=1 (( 1 )) &\nalias ok=ls\n", false),
+        ("x=1 ( : ) &\nalias ok=ls\n", false),
+        ("1=2 &\nalias ok=ls\n", false),
+        ("x[1]=(2) &\nalias ok=ls\n", false),
+        ("x=1 cmd &\nalias ok=ls\n", true),
+        ("time echo a &\nalias ok=ls\n", true),
+    ];
+    for (n, (src, want_ok)) in cases.iter().enumerate() {
+        let h = home(&format!("r11-b2-{n}"));
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &os(&["--import-zsh", "--from", "z", "--no-zsh-check"]),
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(out.contains("\"ok\" = \"ls\""), *want_ok, "{src:?}: {out}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}
+
+#[test]
+fn round11_oracle_with_odd_file_names() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    for (n, name) in ["a:b:3: c", "new\nline:1: x", "sp ace", "tab\there"]
+        .iter()
+        .enumerate()
+    {
+        let h = home(&format!("r11-names-{n}"));
+        std::fs::write(h.join(name), "alias before=1\necho x}\nalias ok=ls\n").unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new(name),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(!out.contains("\"ok\" = \"ls\""), "{name:?}: {out}");
+        assert!(out.contains("\"before\" = \"1\""), "{name:?}: {out}");
+        assert!(
+            out.contains("-n -f reports an error on line 2"),
+            "{name:?}: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}
+
+/// Known limitation of `zsh -n` (documented in spec v2.0): errors that zsh
+/// only raises when it evaluates the line are not reported by the parse-only
+/// run, so the oracle does not stop there. This test pins the current
+/// behaviour; if a later change closes it, update the test and the docs.
+#[test]
+fn round11_oracle_does_not_see_evaluation_time_errors_limitation() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    for (n, src) in [
+        "x=$((\n&\n))\nalias ok=ls\n",
+        "x=\"${(f)\n}\"\nalias ok=ls\n",
+        "cat <<-EOF\n`\n&\n`\n\tEOF\nalias ok=ls\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let h = home(&format!("r11-limit-{n}"));
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{src:?}: {out}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+}

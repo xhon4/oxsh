@@ -1,0 +1,662 @@
+//! The zsh syntax oracle for `--import-zsh` (spec v2.0).
+//!
+//! Every leak found in rounds 7-10 had one shape: the zshrc already held a
+//! zsh syntax error before the imported line, so zsh aborted sourcing and
+//! never defined the later aliases, while oxsh's own (deliberately partial)
+//! follower kept reading. Instead of rebuilding zsh's grammar, oxsh asks zsh
+//! itself, in parse-only mode: `<zsh> -n -f -- <absolute path>`. Under `-n`
+//! (NO_EXEC) zsh parses the file without running any command; `-f` (NO_RCS)
+//! skips the startup files. The command is run directly (no shell), with
+//! standard input from `/dev/null`, a minimal environment, its own process
+//! group, a hard timeout and capped output.
+//!
+//! The oracle never decides that a file is fine when it could not check it:
+//! every failure (no zsh, cannot start, timeout, unreadable output) is
+//! reported as "not performed", and a non-zero exit without a readable error
+//! line stops the translation at line 1 (fail closed).
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Hard limit for the zsh run.
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+/// Most bytes kept from zsh's standard output and standard error.
+pub const OUTPUT_CAP: usize = 256 * 1024;
+/// Environment variable naming the zsh to use (an absolute path, or a name
+/// looked up on `PATH`). `--zsh PATH` takes precedence.
+pub const ENV_ZSH: &str = "OXSH_IMPORT_ZSH";
+
+/// What the command line and environment say about the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// `--no-zsh-check`.
+    Disabled,
+    /// `--zsh PATH`.
+    Explicit(OsString),
+    /// `OXSH_IMPORT_ZSH`.
+    FromEnv(OsString),
+    /// Look for `zsh` on `PATH`.
+    Search,
+}
+
+/// The outcome of the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// zsh parsed the whole file without reporting an error.
+    Clean { zsh: String },
+    /// zsh reported an error on `line` (1-based): stop there.
+    Error {
+        line: usize,
+        message: String,
+        zsh: String,
+    },
+    /// zsh failed without a readable error line: stop at line 1.
+    Unclear { why: String, zsh: String },
+    /// The check was not performed; the built-in checks are the only guard.
+    NotPerformed { why: String },
+}
+
+/// How zsh prints a file name in its messages (`nicezputs`): `\`, newline
+/// and tab as backslash escapes, other control bytes as `^X`, bytes that are
+/// not part of a valid UTF-8 sequence as `\M-` plus the 7-bit form.
+fn nice_bytes(name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut i = 0;
+    while i < name.len() {
+        let b = name[i];
+        // a valid multi-byte UTF-8 sequence is printed as it is
+        let len = match b {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 1,
+        };
+        if len > 1 && i + len <= name.len() && std::str::from_utf8(&name[i..i + len]).is_ok() {
+            out.extend_from_slice(&name[i..i + len]);
+            i += len;
+            continue;
+        }
+        let mut c = b;
+        if c & 0x80 != 0 {
+            out.extend_from_slice(b"\\M-");
+            c &= 0x7f;
+        }
+        match c {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0..=31 => {
+                out.push(b'^');
+                out.push(c + 64);
+            }
+            127 => out.extend_from_slice(b"^?"),
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// One parsed diagnostic: the line it names and its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub line: usize,
+    pub message: String,
+}
+
+/// Read zsh's standard error for the file `name` (as passed to zsh).
+///
+/// Each diagnostic is `<name>:<line>: <message>`. The name may itself hold
+/// `:`, digits or escaped newlines, so the match is anchored on the name as
+/// zsh prints it, never on splitting at `:`. Returns the first diagnostic, or
+/// `Err` with the first output line if there is output that is not a
+/// diagnostic for this file.
+pub fn parse_stderr(stderr: &[u8], name: &OsStr) -> Result<Option<Diagnostic>, String> {
+    use std::os::unix::ffi::OsStrExt;
+    if stderr.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let raw = name.as_bytes();
+    let nice = nice_bytes(raw);
+    let mut prefixes: Vec<Vec<u8>> = vec![nice.clone()];
+    if nice != raw {
+        prefixes.push(raw.to_vec());
+    }
+    let mut first: Option<Diagnostic> = None;
+    let mut pos = 0;
+    while pos < stderr.len() {
+        let rest = &stderr[pos..];
+        if rest.iter().all(|b| b.is_ascii_whitespace()) {
+            break;
+        }
+        let mut matched = None;
+        for p in &prefixes {
+            if let Some(after) = rest.strip_prefix(p.as_slice())
+                && let Some(after) = after.strip_prefix(b":")
+            {
+                let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
+                if digits > 0
+                    && digits <= 12
+                    && after.get(digits) == Some(&b':')
+                    && after.get(digits + 1) == Some(&b' ')
+                {
+                    let line: usize = std::str::from_utf8(&after[..digits])
+                        .ok()
+                        .and_then(|d| d.parse().ok())
+                        .unwrap_or(0);
+                    let msg_start = digits + 2;
+                    let msg_end = after[msg_start..]
+                        .iter()
+                        .position(|b| *b == b'\n')
+                        .map_or(after.len(), |k| k + msg_start);
+                    matched = Some((line, after[msg_start..msg_end].to_vec(), p.len()));
+                    break;
+                }
+            }
+        }
+        let Some((line, msg, plen)) = matched else {
+            let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+            return Err(String::from_utf8_lossy(&rest[..end]).into_owned());
+        };
+        if first.is_none() {
+            first = Some(Diagnostic {
+                line,
+                message: String::from_utf8_lossy(&msg).into_owned(),
+            });
+        }
+        // advance past this message; the name may contain newlines, so skip
+        // by the message end, not by lines
+        let consumed = plen + 1 + {
+            // recompute: prefix + ':' + digits + ':' + ' ' + msg
+            let after = &rest[plen + 1..];
+            let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
+            digits + 2 + msg.len()
+        };
+        pos += consumed;
+        if stderr.get(pos) == Some(&b'\n') {
+            pos += 1;
+        }
+    }
+    match first {
+        Some(d) => Ok(Some(d)),
+        None => Ok(None),
+    }
+}
+
+/// Is `p` an executable regular file?
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Find the zsh to run. `path_env` is the `PATH` to search.
+pub fn locate(choice: &Choice, path_env: Option<&OsStr>) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let lookup = |name: &OsStr, what: &str| -> Result<PathBuf, String> {
+        let n = Path::new(name);
+        if n.components().count() > 1 || name.as_bytes().contains(&b'/') {
+            let abs = std::path::absolute(n).map_err(|e| format!("{what}: {e}"))?;
+            return if is_executable(&abs) {
+                Ok(abs)
+            } else {
+                Err(format!(
+                    "{what} {} is not an executable file",
+                    abs.display()
+                ))
+            };
+        }
+        let Some(path) = path_env else {
+            return Err(format!("{what}: PATH is not set"));
+        };
+        for dir in std::env::split_paths(path) {
+            // never look in the current directory or a relative directory
+            if !dir.is_absolute() {
+                continue;
+            }
+            let cand = dir.join(n);
+            if is_executable(&cand) {
+                return Ok(cand);
+            }
+        }
+        Err(format!(
+            "{what} `{}` was not found on PATH",
+            name.to_string_lossy()
+        ))
+    };
+    match choice {
+        Choice::Disabled => Err("disabled by --no-zsh-check".into()),
+        Choice::Explicit(p) if p.is_empty() => Err("--zsh: the path is empty".into()),
+        Choice::Explicit(p) => lookup(p, "--zsh"),
+        Choice::FromEnv(p) if p.is_empty() => Err(format!("{ENV_ZSH} is empty")),
+        Choice::FromEnv(p) => lookup(p, ENV_ZSH),
+        Choice::Search => lookup(OsStr::new("zsh"), "zsh"),
+    }
+}
+
+struct Run {
+    code: Option<i32>,
+    signal: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_cut: bool,
+    stderr_cut: bool,
+    timed_out: bool,
+}
+
+fn read_capped<R: std::io::Read>(mut r: R) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut cut = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = OUTPUT_CAP.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+                if n > room {
+                    cut = true; // keep draining so zsh never blocks on a full pipe
+                }
+            }
+        }
+    }
+    (kept, cut)
+}
+
+fn run_zsh(zsh: &Path, file: &Path, timeout: Duration) -> Result<Run, String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(zsh)
+        .arg("-n")
+        .arg("-f")
+        .arg("--")
+        .arg(file)
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", zsh.display()))?;
+    let so = child.stdout.take().expect("stdout is piped");
+    let se = child.stderr.take().expect("stderr is piped");
+    let t_out = std::thread::spawn(move || read_capped(so));
+    let t_err = std::thread::spawn(move || read_capped(se));
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                timed_out = true;
+                unsafe extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                // SAFETY: plain syscall; the child is not reaped yet, so its
+                // pid (= its process group id) cannot belong to anybody else.
+                unsafe {
+                    kill(-(child.id() as i32), 9);
+                }
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+    let (stdout, stdout_cut) = t_out.join().unwrap_or((Vec::new(), true));
+    let (stderr, stderr_cut) = t_err.join().unwrap_or((Vec::new(), true));
+    use std::os::unix::process::ExitStatusExt;
+    Ok(Run {
+        code: status.and_then(|s| s.code()),
+        signal: status.is_some_and(|s| s.signal().is_some()),
+        stdout,
+        stderr,
+        stdout_cut,
+        stderr_cut,
+        timed_out,
+    })
+}
+
+/// Run the syntax check on `file` (the zshrc that was read).
+pub fn check(choice: &Choice, file: &Path, path_env: Option<&OsStr>) -> Outcome {
+    check_with_timeout(choice, file, path_env, TIMEOUT)
+}
+
+pub fn check_with_timeout(
+    choice: &Choice,
+    file: &Path,
+    path_env: Option<&OsStr>,
+    timeout: Duration,
+) -> Outcome {
+    if *choice == Choice::Disabled {
+        return Outcome::NotPerformed {
+            why: "disabled by --no-zsh-check".into(),
+        };
+    }
+    let zsh = match locate(choice, path_env) {
+        Ok(z) => z,
+        Err(why) => return Outcome::NotPerformed { why },
+    };
+    let zsh_s = zsh.display().to_string();
+    // an absolute path never starts with `-` and does not depend on zsh's cwd
+    let abs = match std::path::absolute(file) {
+        Ok(a) => a,
+        Err(e) => {
+            return Outcome::NotPerformed {
+                why: format!("cannot make the path of {} absolute: {e}", file.display()),
+            };
+        }
+    };
+    let run = match run_zsh(&zsh, &abs, timeout) {
+        Ok(r) => r,
+        Err(why) => return Outcome::NotPerformed { why },
+    };
+    if run.timed_out {
+        return Outcome::NotPerformed {
+            why: format!(
+                "{zsh_s} -n -f did not finish within {} s",
+                timeout.as_secs_f32()
+            ),
+        };
+    }
+    if run.signal {
+        return Outcome::NotPerformed {
+            why: format!("{zsh_s} -n -f was killed by a signal"),
+        };
+    }
+    if run.stderr_cut || run.stdout_cut {
+        return Outcome::NotPerformed {
+            why: format!(
+                "{zsh_s} -n -f wrote more than {} KiB of output",
+                OUTPUT_CAP / 1024
+            ),
+        };
+    }
+    let code = run.code.unwrap_or(-1);
+    if code == 127 || code == 126 {
+        // zsh could not open the file, or the program is not runnable
+        let first = String::from_utf8_lossy(&run.stderr)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        return Outcome::NotPerformed {
+            why: format!("{zsh_s} -n -f exited with status {code}: {first}"),
+        };
+    }
+    match parse_stderr(&run.stderr, abs.as_os_str()) {
+        Ok(Some(d)) => {
+            let total_hint = d.line.max(1);
+            Outcome::Error {
+                line: total_hint,
+                message: d.message,
+                zsh: zsh_s,
+            }
+        }
+        Ok(None) if code == 0 && run.stdout.iter().all(u8::is_ascii_whitespace) => {
+            Outcome::Clean { zsh: zsh_s }
+        }
+        Ok(None) if code == 0 => Outcome::NotPerformed {
+            why: format!("{zsh_s} -n -f wrote unexpected output"),
+        },
+        Ok(None) => Outcome::Unclear {
+            why: format!("{zsh_s} -n -f exited with status {code} without an error line"),
+            zsh: zsh_s,
+        },
+        Err(other) if code == 0 => Outcome::NotPerformed {
+            why: format!("{zsh_s} -n -f wrote output that is not a zsh diagnostic: {other}"),
+        },
+        Err(other) => Outcome::Unclear {
+            why: format!(
+                "{zsh_s} -n -f exited with status {code}; its output is not a zsh diagnostic: {other}"
+            ),
+            zsh: zsh_s,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn p(stderr: &str, name: &str) -> Result<Option<Diagnostic>, String> {
+        parse_stderr(stderr.as_bytes(), OsStr::new(name))
+    }
+
+    #[test]
+    fn reads_the_line_number_and_message_of_the_first_error() {
+        let d = p("/h/.zshrc:12: parse error near `}'\n", "/h/.zshrc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.line, 12);
+        assert_eq!(d.message, "parse error near `}'");
+        // several diagnostics: the first one counts
+        let d = p(
+            "./c.zsh:6: parse error near `&'\n./c.zsh:6: parse error\n./c.zsh:2: x\n",
+            "./c.zsh",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((d.line, d.message.as_str()), (6, "parse error near `&'"));
+        // errors that are not called "parse error"
+        for (text, line, msg) in [
+            ("./c.zsh:1: bad substitution\n", 1, "bad substitution"),
+            (
+                "./c.zsh:3: bad math expression: operand expected at `&\\n'\n",
+                3,
+                "bad math expression: operand expected at `&\\n'",
+            ),
+            ("./c.zsh:2: unmatched \"\n", 2, "unmatched \""),
+            (
+                "./c.zsh:1: error in flags near position 5 in '${(j)\\n}'\n",
+                1,
+                "error in flags near position 5 in '${(j)\\n}'",
+            ),
+        ] {
+            let d = p(text, "./c.zsh").unwrap().unwrap();
+            assert_eq!((d.line, d.message.as_str()), (line, msg), "{text:?}");
+        }
+        // no output: no error
+        assert_eq!(p("", "./c.zsh"), Ok(None));
+        assert_eq!(p("\n", "./c.zsh"), Ok(None));
+    }
+
+    #[test]
+    fn file_names_with_colons_digits_and_spaces_do_not_confuse_the_line_number() {
+        for name in [
+            "d/a:b:3: c.zsh",
+            "d/:1: x",
+            "d/9:9: 9:9: ",
+            "/h/sp ace/z:shrc",
+            "d/quote'q",
+            "d/bt`q",
+        ] {
+            let text = format!("{name}:17: parse error near `}}'\n");
+            let d = p(&text, name).unwrap().unwrap();
+            assert_eq!(d.line, 17, "{name:?}");
+            // a name that is a prefix of another name is not a match either
+            let other = format!("{name}x:4: parse error\n");
+            assert!(p(&other, name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn file_names_with_newlines_and_control_bytes_are_matched_as_zsh_prints_them() {
+        // zsh prints a newline in the name as `\n`, a tab as `\t`, other
+        // control bytes as `^X`, a backslash doubled, invalid bytes as `\M-`
+        let cases: [(&[u8], &str); 6] = [
+            (
+                b"d/new\nline:1: x.zsh",
+                "d/new\\nline:1: x.zsh:2: parse error near `}'\n",
+            ),
+            (b"d/tab\there", "d/tab\\there:3: parse error near `}'\n"),
+            (b"d/cr\rhere", "d/cr^Mhere:4: parse error near `}'\n"),
+            (b"d/esc\x1bhere", "d/esc^[here:5: parse error near `}'\n"),
+            (
+                b"d/back\\slash",
+                "d/back\\\\slash:6: parse error near `}'\n",
+            ),
+            (
+                b"d/\xff-latin1",
+                "d/\\M-^?-latin1:7: parse error near `}'\n",
+            ),
+        ];
+        for (i, (name, text)) in cases.iter().enumerate() {
+            let d = parse_stderr(text.as_bytes(), OsStr::from_bytes(name))
+                .unwrap()
+                .unwrap();
+            assert_eq!(d.line, i + 2, "{:?}", String::from_utf8_lossy(name));
+        }
+        // a malicious name cannot smuggle its own `:1: ` into the result
+        let d = parse_stderr(
+            b"/tmp/x\\n/tmp/x:1: forged:8: parse error near `}'\n",
+            OsStr::from_bytes(b"/tmp/x\n/tmp/x:1: forged"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(d.line, 8);
+        // UTF-8 in the name is printed as it is
+        let d = parse_stderr(
+            "d/uni-\u{e9}:2: bad substitution\n".as_bytes(),
+            OsStr::new("d/uni-\u{e9}"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(d.line, 2);
+    }
+
+    #[test]
+    fn garbage_output_is_not_taken_for_a_diagnostic() {
+        for text in [
+            "hello\n",
+            "Segmentation fault\n",
+            "./other.zsh:1: parse error\n",
+            "./c.zsh: parse error\n",
+            "./c.zsh:x: parse error\n",
+            "./c.zsh:1:parse error\n",
+            "./c.zsh:99999999999999999999: parse error\n",
+            "./c.zsh:1: parse error\ngarbage after\n",
+            "zsh:1: command not found: zsh\n",
+        ] {
+            assert!(p(text, "./c.zsh").is_err(), "{text:?}");
+        }
+        // not UTF-8
+        assert!(parse_stderr(b"\xff\xfe\n", OsStr::new("./c.zsh")).is_err());
+    }
+
+    fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "oxsh-zshoracle-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn fake_zsh_failures_are_reported_never_taken_as_no_error() {
+        let d = tmp("fake");
+        let rc = d.join("rc");
+        std::fs::write(&rc, "alias a=b\n").unwrap();
+        let abs = std::path::absolute(&rc).unwrap();
+        let run = |z: PathBuf| {
+            check_with_timeout(
+                &Choice::Explicit(z.into_os_string()),
+                &rc,
+                None,
+                Duration::from_millis(700),
+            )
+        };
+        // hangs: timeout, not performed
+        let z = fake(&d, "hang", "sleep 30");
+        let t0 = Instant::now();
+        assert!(matches!(run(z), Outcome::NotPerformed { why } if why.contains("did not finish")));
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        // hangs with a child holding the pipes
+        let z = fake(&d, "hang2", "sleep 30 & sleep 30");
+        assert!(matches!(run(z), Outcome::NotPerformed { .. }));
+        // garbage, exit 0: not performed
+        let z = fake(&d, "garbage0", "echo garbage");
+        assert!(matches!(run(z), Outcome::NotPerformed { .. }));
+        // garbage, exit 1: fail closed
+        let z = fake(&d, "garbage1", "echo garbage; exit 1");
+        assert!(matches!(run(z), Outcome::Unclear { .. }));
+        // exit 1 without output: fail closed
+        let z = fake(&d, "silent1", "exit 1");
+        assert!(matches!(run(z), Outcome::Unclear { .. }));
+        // exit 0, silent: clean
+        let z = fake(&d, "clean", "exit 0");
+        assert!(matches!(run(z), Outcome::Clean { .. }));
+        // a diagnostic for this file
+        let z = fake(
+            &d,
+            "err",
+            &format!("echo '{}:1: parse error near x' >&2; exit 1", abs.display()),
+        );
+        assert!(matches!(run(z), Outcome::Error { line: 1, .. }));
+        // floods output: capped, not performed
+        let z = fake(
+            &d,
+            "flood",
+            "i=0; while [ $i -lt 20000 ]; do echo 0123456789012345678901234567890123456789 >&2; i=$((i+1)); done",
+        );
+        assert!(matches!(run(z), Outcome::NotPerformed { why } if why.contains("more than")));
+        // arguments: -n -f -- and the absolute path, nothing else
+        let z = fake(
+            &d,
+            "args",
+            &format!(
+                "[ \"$1\" = -n ] && [ \"$2\" = -f ] && [ \"$3\" = -- ] && [ \"$4\" = '{}' ] && [ $# = 4 ] || {{ echo bad args >&2; exit 3; }}",
+                abs.display()
+            ),
+        );
+        assert!(matches!(run(z), Outcome::Clean { .. }));
+        // cannot open the file (exit 127): not performed
+        let z = fake(
+            &d,
+            "noopen",
+            "echo \"zsh: can't open input file\" >&2; exit 127",
+        );
+        assert!(matches!(run(z), Outcome::NotPerformed { .. }));
+        // missing binary
+        assert!(matches!(
+            run(d.join("does-not-exist")),
+            Outcome::NotPerformed { .. }
+        ));
+        // disabled
+        assert_eq!(
+            check(&Choice::Disabled, &rc, None),
+            Outcome::NotPerformed {
+                why: "disabled by --no-zsh-check".into()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn zsh_is_looked_up_only_in_absolute_path_directories() {
+        let d = tmp("path");
+        let z = fake(&d, "zsh", "exit 0");
+        let found = locate(&Choice::Search, Some(d.as_os_str())).unwrap();
+        assert_eq!(found, z);
+        assert!(locate(&Choice::Search, Some(OsStr::new(".:relative"))).is_err());
+        assert!(locate(&Choice::Search, None).is_err());
+        assert!(locate(&Choice::FromEnv("zsh".into()), Some(d.as_os_str())).is_ok());
+        assert!(locate(&Choice::Explicit("".into()), None).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

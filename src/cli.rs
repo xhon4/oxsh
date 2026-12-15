@@ -64,6 +64,10 @@ pub enum Action {
     ImportZsh {
         from: Option<String>,
         write: bool,
+        /// `--zsh PATH`: the zsh used for the parse-only syntax check.
+        zsh: Option<String>,
+        /// `--no-zsh-check`: do not run zsh at all.
+        no_zsh_check: bool,
     },
 }
 
@@ -106,10 +110,12 @@ fn allowed_modifiers(primary: &str) -> &'static [&'static str] {
 fn flag_action(args: &[String]) -> Result<Action, UsageError> {
     let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
     let nothing = "(nothing was changed)";
-    if rest
-        .iter()
-        .any(|a| matches!(*a, "--import-zsh" | "--from" | "--write"))
-    {
+    if rest.iter().any(|a| {
+        matches!(
+            *a,
+            "--import-zsh" | "--from" | "--write" | "--zsh" | "--no-zsh-check"
+        )
+    }) {
         return import_action(&rest);
     }
     let Some(primary) = rest.iter().copied().find(|a| PRIMARY.contains(a)) else {
@@ -176,28 +182,38 @@ fn flag_action(args: &[String]) -> Result<Action, UsageError> {
 fn import_action(rest: &[&str]) -> Result<Action, UsageError> {
     let nothing = "(nothing was changed)";
     let (mut primary, mut from, mut write) = (false, None::<String>, false);
+    let (mut zsh, mut no_zsh_check) = (None::<String>, false);
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
             "--import-zsh" if !primary => primary = true,
             "--write" if !write => write = true,
-            "--from" if from.is_none() => match rest.get(i + 1) {
-                Some(f) => {
-                    from = Some((*f).to_string());
-                    i += 1;
+            "--no-zsh-check" if !no_zsh_check => no_zsh_check = true,
+            f @ ("--from" | "--zsh")
+                if (f == "--from" && from.is_none()) || (f == "--zsh" && zsh.is_none()) =>
+            {
+                match rest.get(i + 1) {
+                    Some(v) => {
+                        if f == "--from" {
+                            from = Some((*v).to_string());
+                        } else {
+                            zsh = Some((*v).to_string());
+                        }
+                        i += 1;
+                    }
+                    None => {
+                        return Err(UsageError(format!(
+                            "{f}: option requires an argument {nothing}"
+                        )));
+                    }
                 }
-                None => {
-                    return Err(UsageError(format!(
-                        "--from: option requires an argument {nothing}"
-                    )));
-                }
-            },
-            a @ ("--import-zsh" | "--write" | "--from") => {
+            }
+            a @ ("--import-zsh" | "--write" | "--from" | "--zsh" | "--no-zsh-check") => {
                 return Err(UsageError(format!("{a} given twice {nothing}")));
             }
             _ => {
                 return Err(UsageError(format!(
-                    "--import-zsh accepts only --from FILE and --write {nothing}"
+                    "--import-zsh accepts only --from FILE, --write, --zsh PATH and --no-zsh-check {nothing}"
                 )));
             }
         }
@@ -205,10 +221,20 @@ fn import_action(rest: &[&str]) -> Result<Action, UsageError> {
     }
     if !primary {
         return Err(UsageError(format!(
-            "--from and --write need --import-zsh {nothing}"
+            "--from, --write, --zsh and --no-zsh-check need --import-zsh {nothing}"
         )));
     }
-    Ok(Action::ImportZsh { from, write })
+    if zsh.is_some() && no_zsh_check {
+        return Err(UsageError(format!(
+            "--zsh and --no-zsh-check cannot be used together {nothing}"
+        )));
+    }
+    Ok(Action::ImportZsh {
+        from,
+        write,
+        zsh,
+        no_zsh_check,
+    })
 }
 
 /// Parse `args` (`args[0]` is the program name).
@@ -231,7 +257,8 @@ pub fn parse(args: &[String]) -> Result<Action, UsageError> {
             "--version" | "-v" => return Ok(Action::Version),
             "--help" | "-h" => return Ok(Action::Help),
             "--init" | "--init-force" | "--setup" | "--doctor" | "--uninstall" | "--dry-run"
-            | "--purge" | "--yes" | "--set-login-shell" | "--import-zsh" | "--from" | "--write" => {
+            | "--purge" | "--yes" | "--set-login-shell" | "--import-zsh" | "--from" | "--write"
+            | "--zsh" | "--no-zsh-check" => {
                 return flag_action(args);
             }
             _ if a.starts_with('-') && a != "-" => {
@@ -549,7 +576,14 @@ mod tests {
             }
             // `--import-zsh`: exactly the flag, `--write` at most once and
             // `--from` at most once with the argument after it; nothing else.
-            if let Ok(Action::ImportZsh { from, write }) = &r {
+            if let Ok(Action::ImportZsh {
+                from,
+                write,
+                zsh,
+                no_zsh_check,
+            }) = &r
+            {
+                assert!(zsh.is_none() && !no_zsh_check, "{l:?}");
                 let (mut prim, mut w, mut f) = (0, 0, None);
                 let mut k = 0;
                 while k < l.len() {
@@ -804,7 +838,9 @@ mod tests {
                 parse(&argv(l)),
                 Ok(Action::ImportZsh {
                     from: from.map(str::to_string),
-                    write
+                    write,
+                    zsh: None,
+                    no_zsh_check: false,
                 }),
                 "{l:?}"
             );
@@ -864,5 +900,58 @@ mod tests {
                 args: vec!["--import-zsh".into(), "--write".into()]
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod import_zsh_oracle_option_tests {
+    use super::*;
+
+    fn p(l: &[&str]) -> Result<Action, UsageError> {
+        let mut a = vec!["oxsh".to_string()];
+        a.extend(l.iter().map(|s| s.to_string()));
+        parse(&a)
+    }
+
+    #[test]
+    fn import_zsh_takes_zsh_and_no_zsh_check() {
+        assert_eq!(
+            p(&["--import-zsh", "--zsh", "/bin/zsh", "--from", "f"]),
+            Ok(Action::ImportZsh {
+                from: Some("f".into()),
+                write: false,
+                zsh: Some("/bin/zsh".into()),
+                no_zsh_check: false,
+            })
+        );
+        assert_eq!(
+            p(&["--no-zsh-check", "--write", "--import-zsh"]),
+            Ok(Action::ImportZsh {
+                from: None,
+                write: true,
+                zsh: None,
+                no_zsh_check: true,
+            })
+        );
+        // `--zsh` takes the next argument, whatever it looks like
+        assert_eq!(
+            p(&["--import-zsh", "--zsh", "--write"]),
+            Ok(Action::ImportZsh {
+                from: None,
+                write: false,
+                zsh: Some("--write".into()),
+                no_zsh_check: false,
+            })
+        );
+        for bad in [
+            vec!["--zsh", "/bin/zsh"],
+            vec!["--no-zsh-check"],
+            vec!["--import-zsh", "--zsh"],
+            vec!["--import-zsh", "--zsh", "a", "--zsh", "b"],
+            vec!["--import-zsh", "--no-zsh-check", "--no-zsh-check"],
+            vec!["--import-zsh", "--zsh", "a", "--no-zsh-check"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
     }
 }
