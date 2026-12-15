@@ -5923,6 +5923,10 @@ mod tests {
             "{ >x & }\nalias ok=ls\n",
             ">x & >y\nalias ok=ls\n",
             ">x & echo a\nalias ok=ls\n",
+            // validator r9 variants of B2
+            "<x &\nalias ok=ls\n",
+            ">>x &\nalias ok=ls\n",
+            "2>/dev/null &\nalias ok=ls\n",
             // B3: `}` as an argument with no open `{`
             "echo }\nalias ok=ls\n",
             "echo }\nalias zz=b\n}\nalias ok=ls\n",
@@ -6003,6 +6007,17 @@ mod tests {
         let imp = t("; alias ok=ls\n");
         let text = render(&imp, "t");
         assert!(text.contains("starts with a separator"), "{text}");
+    }
+
+    /// Round 10 (validator r9 test gap): `{ f() <()` / `}` stops (over-skip:
+    /// zsh 5.9.2 defines ok). The mutant that drops the check after the
+    /// header imported ok.
+    #[test]
+    fn round10_process_substitution_after_a_header_inside_braces_stops() {
+        let src = "{ f() <()\n}\nalias ok=ls\n";
+        let imp = t(src);
+        assert!(!imp.aliases.contains_key("ok"), "{imp:?}");
+        assert!(imp.stopped_at.is_some(), "{imp:?}");
     }
 
     /// Round 10 (differential fuzz): a multi-line substitution swallowed by a
