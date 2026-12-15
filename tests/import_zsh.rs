@@ -661,7 +661,10 @@ fn os<'a>(v: &'a [&'a str]) -> Vec<&'a std::ffi::OsStr> {
 fn real_zsh() -> Option<PathBuf> {
     if let Some(z) = std::env::var_os("OXSH_TEST_ZSH") {
         let z = PathBuf::from(z);
-        return z.is_file().then_some(z);
+        // OXSH_TEST_ZSH says a zsh is there: a missing binary is a failure,
+        // not a silent skip
+        assert!(z.is_file(), "OXSH_TEST_ZSH={} is not a file", z.display());
+        return Some(z);
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -749,8 +752,13 @@ fn round11_oracle_stops_at_the_zsh_syntax_error_r10_repros() {
             out.contains("zsh reports a syntax error here") || out.contains("not read past line"),
             "{bad:?}: {out}"
         );
+        // the check line names the reported line, or, when the stop was
+        // moved before it (spec v2.3/v2.4), says "reports an error:" and
+        // then the reported line
         assert!(
-            out.contains("-n -f reports an error on line"),
+            out.contains("-n -f reports an error on line")
+                || (out.contains("-n -f reports an error: ")
+                    && out.contains("zsh reports it on line ")),
             "{bad:?}: {out}"
         );
         let _ = std::fs::remove_dir_all(&h);
@@ -1817,5 +1825,58 @@ fn round13_long_broken_files_keep_the_items_before_the_error() {
     assert_eq!(r13_items(&out), 4000, "{}", &out[..out.len().min(600)]);
     assert!(!out.contains("\"mid\" = \"1\""));
     assert!(el < Duration::from_secs(15), "{el:?}");
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+// ── refuter r13 B1: aliases whose body is shell syntax ───────────────────
+
+#[test]
+fn round13_alias_bodies_that_are_syntax_stop_at_their_use() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r13-alias");
+    let run = |src: &str| -> String {
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    for src in [
+        "alias before=1\nalias ob='{'\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\nalias op='('\nop\nalias mid=1\n)\n[[ a =~ ( ]]\nalias ok=ls\n",
+        "alias before=1\nalias i='if true; then'\ni\nalias mid=1\n{{{ : }}}\nfi\nalias ok=ls\n",
+        "alias before=1\nalias op='('\nop\nalias mid=1\n)\necho x}\nalias ok=ls\n",
+        "alias before=1\nalias cb='}'\ncb\nalias ok=ls\n",
+        "alias before=1\nalias cf='fi'\ncf\nalias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+        assert!(
+            out.contains("has a body that is shell syntax"),
+            "{src:?}: {out}"
+        );
+    }
+    // a syntax alias that is never used does not stop anything
+    let out = run("alias before=1\nalias ob='{'\nalias mid=1\nalias ok=ls\n");
+    assert!(out.contains("\"mid\" = \"1\""), "{out}");
+    assert!(out.contains("\"ok\" = \"ls\""), "{out}");
+    // grammar-neutral bodies keep working
+    let out = run("alias before=1\nalias ll='ls -l'\nll\nalias ok=ls\n");
+    assert!(out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(out.contains("\"ll\" = \"ls -l\""), "{out}");
     let _ = std::fs::remove_dir_all(&h);
 }
