@@ -457,6 +457,31 @@ fn refine_error(
     checked: &Path,
     deadline: Instant,
 ) -> Outcome {
+    refine_error_with_cap(
+        line,
+        message,
+        zsh,
+        zsh_s,
+        parsed,
+        work,
+        checked,
+        deadline,
+        MAX_PREFIX_CHECKS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_error_with_cap(
+    line: usize,
+    message: String,
+    zsh: &Path,
+    zsh_s: &str,
+    parsed: &[u8],
+    work: &Path,
+    checked: &Path,
+    deadline: Instant,
+    max_checks: usize,
+) -> Outcome {
     let ends = line_ends(parsed);
     let n = ends.len();
     let start = |k: usize| if k == 0 { 0 } else { ends[k - 1] };
@@ -488,9 +513,9 @@ fn refine_error(
             if let Some(&c) = clean.get(&b) {
                 return Some(c);
             }
-            if *checks >= MAX_PREFIX_CHECKS {
+            if *checks >= max_checks {
                 *limited = Some(format!(
-                    "more than {MAX_PREFIX_CHECKS} prefix checks would be needed"
+                    "more than {max_checks} prefix checks would be needed"
                 ));
                 return None;
             }
@@ -1245,6 +1270,45 @@ mod copy_tests {
         );
         assert!(matches!(out, Outcome::Clean { .. }), "{out:?}");
         assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "600");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prefix_check_cap_stops_early_and_keeps_proven_clean() {
+        let d = tmp("cap");
+        let checked = d.join("input.zsh");
+        // Fake zsh: clean only on <= 2 lines, fails on >= 3 lines.
+        let z = fake(
+            &d,
+            "cap-zsh",
+            r#"n=$(wc -l < "$4"); [ "$n" -le 2 ] && exit 0; exit 1"#,
+        );
+        let parsed = b"alias a1=1\nalias a2=2\nbad3\nbad4\nbad5\nbad6\nbad7\nbad8\n";
+        let out = refine_error_with_cap(
+            9,
+            "parse error".into(),
+            &z,
+            "cap-zsh",
+            parsed,
+            &d,
+            &checked,
+            Instant::now() + Duration::from_secs(5),
+            2,
+        );
+        match out {
+            Outcome::Error {
+                line,
+                refined: Some(r),
+                ..
+            } => {
+                assert!(line <= 3, "stop must not exceed clean prefix: line={line}");
+                assert!(
+                    r.contains("more than 2 prefix checks would be needed"),
+                    "{r}"
+                );
+            }
+            other => panic!("expected capped Error, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1942,9 +1942,16 @@ fn round14_alias_definitions_in_other_forms_and_heredoc_bodies_do_not_leak() {
         assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
         assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
     }
-    // `command alias` defines nothing in zsh: later aliases stay
+    // spec v2.6 (refuter r15 B6): `command` can be shadowed by a function,
+    // so `command alias` is no longer exempt and stops at that line
     let out = run(&format!("alias before=1\ncommand alias ob='{{'\n{tail}"));
-    assert!(out.contains("\"mid\" = \"1\""), "{out}");
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(!out.contains("\"mid\" = \"1\""), "{out}");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(
+        out.contains("outside a plain `alias name=body` command"),
+        "{out}"
+    );
     // forms that were already handled stay handled
     for def in [
         "\\alias ob='{'",
@@ -1959,14 +1966,20 @@ fn round14_alias_definitions_in_other_forms_and_heredoc_bodies_do_not_leak() {
         assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
         assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
     }
-    // advocate follow-up: a non-global syntax alias named only as an
-    // argument is not a use
+    // spec v2.6 (refuter r15 B6 / validator r15 B3): any later word matching
+    // a non-simple alias stops at that line (closes `nocorrect`, `repeat N`,
+    // trailing-space aliases without a fragile keyword list)
     for src in [
         "alias before=1\nalias ob='{'\necho ob\nalias ok=ls\n",
         "alias before=1\nalias p='echo {x}'\necho p\nalias ok=ls\n",
     ] {
         let out = run(src);
-        assert!(out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+        assert!(
+            out.contains("has a body that is shell syntax"),
+            "{src:?}: {out}"
+        );
     }
     // simple bodies keep working, `<<<` included
     for src in [
@@ -1984,5 +1997,163 @@ fn round14_alias_definitions_in_other_forms_and_heredoc_bodies_do_not_leak() {
         out.contains("--no-zsh-check to import with the weaker built-in checks only"),
         "{out}"
     );
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+// ── round 15 (spec v2.6): hardened alias rule and mutant coverage ────────
+
+#[test]
+fn round15_refuter_and_validator_alias_bypasses_do_not_leak() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r15-alias");
+    let run = |src: &str| -> String {
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let tail = "ob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n";
+
+    // Refuter B1: quoted or escaped `=` in alias definition
+    for def in ["alias 'ob={'", "alias \"ob={\"", "alias ob\\='{'"] {
+        let src = format!("alias before=1\n{def}\n{tail}");
+        let out = run(&src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    // `alias $'ob={'` also fails closed (built-in importer drops `before` too on opaque alias arg)
+    let out = run(&format!("alias before=1\nalias $'ob={{'\n{tail}"));
+    assert!(!out.contains("\"mid\" = \"1\""), "{out}");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(out.contains("cannot be classified"), "{out}");
+
+    // Refuter B2: quoted options (`-g`, `-s`)
+    for src in [
+        "alias before=1\nalias '-g' ob='; {'\necho ob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\nalias -'g' ob='; {'\necho ob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\nalias \"-g\" ob='; {'\necho ob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\nalias \\-g ob='; {'\necho ob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\nalias '-s' txt='{'\na.txt\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+
+    // Refuter B3: redirection inside an `alias` command
+    for def in [
+        "alias >/dev/null ob='{'",
+        "alias 2>/dev/null ob='{'",
+        "alias x=1 >/dev/null ob='{'",
+    ] {
+        let src = format!("alias before=1\n{def}\n{tail}");
+        let out = run(&src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+
+    // Refuter B4: `$'...'` ANSI-C escapes in command name
+    for src in [
+        format!("alias before=1\n$'\\x61lias' ob='{{'\n{tail}"),
+        format!("alias before=1\nbuiltin $'\\x61lias' ob='{{'\n{tail}"),
+    ] {
+        let out = run(&src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    // Refuter B4: `$'...'` inside `alias` arguments fails closed at the `alias` line
+    for src in [
+        format!("alias before=1\nalias ob=$'\\x7b'\n{tail}"),
+        format!("alias before=1\nalias ob=$'\\173'\n{tail}"),
+        "alias before=1\nalias c=$'cat \\x3c\\x3cEOF'\nc\nalias mid=1\nEOF\n[[ a =~ ( ]]\nalias ok=ls\n".into(),
+        "alias before=1\nalias sp=$'echo\\x20'\nalias ob='; {'\nsp ob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n".into(),
+    ] {
+        let out = run(&src);
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+        assert!(out.contains("cannot be classified"), "{src:?}: {out}");
+    }
+    // Normal `$'...'` outside `alias` commands stays allowed
+    let out = run("alias before=1\nIFS=$'\n'\nalias ok=ls\n");
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(out.contains("\"ok\" = \"ls\""), "{out}");
+
+    // Refuter B5: forward alias references and untaken-branch / uncalled-function redefs
+    for src in [
+        "alias before=1\nalias x=ob\nalias ob='{'\nx\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\nalias -g G='ob'\nalias ob='{'\nG\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\nalias ob='{'\nif false; then\n  alias ob=ls\nfi\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\nalias ob='{'\nf() { alias ob=ls; }\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+
+    // Refuter B6: `nocorrect`, `repeat N`, and `command()` shadowing
+    for src in [
+        "alias before=1\nalias ob='{'\nnocorrect ob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\nalias ob='{'\nrepeat 1 ob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\ncommand() { builtin \"$@\"; }\ncommand alias ob='{'\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+
+    // Validator B1-B3: Gate (a) error-free zsh files with heredoc aliases
+    for src in [
+        "alias before=1\nalias 'c=cat <<EOF >/dev/null'\nc\nalias ok=ls\nEOF\n",
+        "alias before=1\nalias \"c=cat <<EOF >/dev/null\"\nc\nalias ok=ls\nEOF\n",
+        "alias before=1\nalias '-g' c='<<EOF >/dev/null'\ncat c\nalias ok=ls\nEOF\n",
+        "alias before=1\nalias c='cat <<EOF >/dev/null'\nnocorrect c\nalias ok=ls\nEOF\n",
+        "alias before=1\nalias c='cat <<EOF >/dev/null'\nrepeat 1 c\nalias ok=ls\nEOF\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+
+    // Validator r15 surviving mutants:
+    // - body_trailing_space_allowed
+    let out = run("alias before=1\nalias sp='echo '\nsp hello\nalias ok=ls\n");
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    // - def_unknown_opt_classified
+    let out = run("alias before=1\nalias -z x=1\nalias ok=ls\n");
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    // - def_global_no_stop_at_def (unused global syntax alias still stops at def)
+    let out = run("alias before=1\nalias -g G='| grep'\nalias ok=ls\n");
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    // - use_opaque_cmdpos_ignored (opaque expansion in command position while syntax alias active)
+    for src in [
+        "alias before=1\nalias ob='{'\n$cmd\nalias ok=ls\n",
+        "alias before=1\nalias ob='{'\n$(echo x)\nalias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
     let _ = std::fs::remove_dir_all(&h);
 }
