@@ -2098,7 +2098,46 @@ impl OpenCmd {
 /// Here-documents started on a line: `(delimiter, strip leading tabs)`.
 fn heredocs(toks: &[Tok]) -> Result<Vec<(String, bool)>, String> {
     let mut v = Vec::new();
+    // spec v2.8: `<<` inside an arithmetic command `(( ... ))` is a shift
+    let mut arith: Vec<bool> = vec![false; toks.len()];
+    let mut k = 0;
+    while k + 1 < toks.len() {
+        if toks[k] == Tok::Op("(") && toks[k + 1] == Tok::Op("(") {
+            // find matching `))` at depth 0
+            let mut depth = 0usize;
+            let mut m = k + 2;
+            let mut end = None;
+            while m < toks.len() {
+                match &toks[m] {
+                    Tok::Op("(") => depth += 1,
+                    Tok::Op(")") => {
+                        if depth > 0 {
+                            depth -= 1;
+                        } else if toks.get(m + 1) == Some(&Tok::Op(")")) {
+                            end = Some(m + 1);
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                m += 1;
+            }
+            if let Some(e) = end {
+                for a in arith.iter_mut().take(e + 1).skip(k) {
+                    *a = true;
+                }
+                k = e + 1;
+                continue;
+            }
+        }
+        k += 1;
+    }
     for (k, t) in toks.iter().enumerate() {
+        if arith[k] {
+            continue;
+        }
         if let Tok::Op(op @ ("<<" | "<<-")) = t {
             let Some(Tok::Word(w)) = toks.get(k + 1) else {
                 return Err("a here-document without a delimiter".into());
@@ -2310,6 +2349,7 @@ fn translate_until(input: &[u8], limit: Option<(usize, &str)>) -> Import {
     }
     for (idx, raw) in lines.iter().enumerate() {
         let n = idx + 1;
+        let raw_with_cr = raw;
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         let text = String::from_utf8_lossy(raw);
         if stop.is_none()
@@ -2338,10 +2378,12 @@ fn translate_until(input: &[u8], limit: Option<(usize, &str)>) -> Import {
         }
         // here-document body: data, never commands
         if let Some((d, tabs, from)) = pending_heredocs.front().cloned() {
+            // spec v2.8: zsh does not ignore a trailing `\r` on the delimiter line
+            let body = String::from_utf8_lossy(raw_with_cr);
             let cmp = if tabs {
-                text.trim_start_matches('\t')
+                body.trim_start_matches('\t')
             } else {
-                &text
+                &body
             };
             if cmp == d {
                 pending_heredocs.pop_front();
@@ -4033,6 +4075,91 @@ fn decode_dollar_single(cs: &[char], i: &mut usize, line: &mut usize) -> (Option
     (None, false)
 }
 
+/// If `cs[start] == '('` and `cs[start + 1] == '('`, and a matching `))`
+/// closes it (nested `(...)`, quotes and backslashes respected), return the
+/// index just after that `))`. Otherwise None: the `(`s are subshell parens.
+fn arith_command_end(cs: &[char], start: usize) -> Option<usize> {
+    if cs.get(start) != Some(&'(') || cs.get(start + 1) != Some(&'(') {
+        return None;
+    }
+    let mut i = start + 2;
+    let mut depth = 0usize;
+    while i < cs.len() {
+        match cs[i] {
+            '\\' => i += 1,
+            '\'' => {
+                i += 1;
+                while i < cs.len() && cs[i] != '\'' {
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < cs.len() && cs[i] != '"' {
+                    if cs[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            '(' => depth += 1,
+            ')' => {
+                if depth > 0 {
+                    depth -= 1;
+                } else if cs.get(i + 1) == Some(&')') {
+                    return Some(i + 2);
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// If `cs[start..]` starts with `$[`, return the index just after the
+/// matching `]` (nested brackets, quotes and backslashes respected).
+/// `Some(None)` means `$[` is not closed.
+fn dollar_bracket_end(cs: &[char], start: usize) -> Option<Option<usize>> {
+    if cs.get(start) != Some(&'$') || cs.get(start + 1) != Some(&'[') {
+        return None;
+    }
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < cs.len() {
+        match cs[i] {
+            '\\' => i += 1,
+            '\'' => {
+                i += 1;
+                while i < cs.len() && cs[i] != '\'' {
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < cs.len() && cs[i] != '"' {
+                    if cs[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(Some(i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(None)
+}
+
 /// Tokenize the file for the alias rule. Newlines inside quotes stay inside
 /// the word. Backslash-newline is removed (continuation). Returns None-like
 /// hidden entries for regions it does not model.
@@ -4239,6 +4366,35 @@ fn alias_scan(text: &str) -> Scan {
                 });
                 continue;
             }
+            '$' if i + 1 < cs.len() && cs[i + 1] == '[' => {
+                // spec v2.8: `$[ ... ]` is arithmetic; `<<` inside is a shift
+                let l0 = line;
+                match dollar_bracket_end(&cs, i) {
+                    Some(Some(end)) => {
+                        let inner: String = cs[i..end].iter().collect();
+                        for ch in &cs[i..end] {
+                            if *ch == '\n' {
+                                line += 1;
+                            }
+                        }
+                        if contains_alias_word(&inner) {
+                            hidden.push((l0, "an `alias` word inside `$[ ]`".into()));
+                        }
+                        i = end;
+                        in_word = true;
+                        if word.is_empty() && lit.is_empty() {
+                            word_line = l0;
+                        }
+                        end_lit!();
+                        word.push(Piece::Opaque);
+                    }
+                    _ => {
+                        hidden.push((l0, "a `$[` that is not closed".into()));
+                        i = cs.len();
+                    }
+                }
+                continue;
+            }
             '$' if i + 1 < cs.len() && cs[i + 1] == '\'' => {
                 if !in_word {
                     in_word = true;
@@ -4333,15 +4489,12 @@ fn alias_scan(text: &str) -> Scan {
                         while i < cs.len() && cs[i] != '\n' {
                             i += 1;
                         }
-                        let mut text: String = cs[start..i].iter().collect();
+                        let text: String = cs[start..i].iter().collect();
                         let had_nl = i < cs.len();
                         if had_nl {
                             i += 1;
                         }
                         line += 1;
-                        if text.ends_with('\r') {
-                            text.pop();
-                        }
                         let cmp = if strip {
                             text.trim_start_matches('\t')
                         } else {
@@ -4382,6 +4535,26 @@ fn alias_scan(text: &str) -> Scan {
                 }
                 toks.push((ATok::Op(op), line));
                 i += 1;
+                continue;
+            }
+            '(' if !in_word && arith_command_end(&cs, i).is_some() => {
+                // spec v2.8: `(( ... ))` is an arithmetic command; `<<` inside
+                // is a shift, not a here-document
+                end_word!();
+                heredoc_delim_missing!();
+                let end = arith_command_end(&cs, i).unwrap();
+                let l0 = line;
+                let inner: String = cs[i..end].iter().collect();
+                for ch in &cs[i..end] {
+                    if *ch == '\n' {
+                        line += 1;
+                    }
+                }
+                if contains_alias_word(&inner) {
+                    hidden.push((l0, "an `alias` word inside `(( ))`".into()));
+                }
+                toks.push((ATok::Word(vec![Piece::Opaque]), l0));
+                i = end;
                 continue;
             }
             '(' | ')' => {
