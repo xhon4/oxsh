@@ -2223,3 +2223,121 @@ fn round16_heredoc_bodies_do_not_desync_the_alias_scan() {
     assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
     let _ = std::fs::remove_dir_all(&h);
 }
+
+// ── round 17: arithmetic `<<` and CR on here-document delimiter lines ───
+
+#[test]
+fn round17_arithmetic_shifts_and_cr_delimiters_do_not_leak() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r17-arith");
+    let run = |src: &str| -> String {
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let phantom_tail = "alias c='cat <<END >/dev/null'\n2\nc\nalias phantom=1\nEND\n";
+    // refuter r17 B1 and validator r17 B1: `<<` in arithmetic is a shift
+    for src in [
+        "alias before=1\n(( 1 << true ))\nalias c='cat <<END >/dev/null'\ntrue\nc\nalias phantom=1\nEND\n".to_string(),
+        "alias before=1\n(( 1 << true ))\nalias ob='{'\ntrue\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n".to_string(),
+        "alias before=1\n(( 1 << 2 ))\nalias ob='{'\n2\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n".to_string(),
+        format!("(( 1 << 2 ))\n{phantom_tail}"),
+        format!("(( x = 1 << 2 ))\n{phantom_tail}"),
+        format!("echo $[ 1 << 2 ]\n{phantom_tail}"),
+        "[[ 1 -lt 2 ]] && (( 4 << 5 ))\nalias c='cat <<END >/dev/null'\n5\nc\nalias phantom=1\nEND\n".to_string(),
+        format!("for ((i=1 << 2; i<0; i++)); do :; done\n{phantom_tail}"),
+        format!("if (( 1 << 2 )); then :; fi\n{phantom_tail}"),
+        format!("while (( 0 << 2 )); do :; done\n{phantom_tail}"),
+        "(( 1 << two ))\nalias c='cat <<END >/dev/null'\ntwo\nc\nalias phantom=1\nEND\n".to_string(),
+        "(( 1 << 2 ))\nalias ob='{'\n2\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n".to_string(),
+    ] {
+        let out = run(&src);
+        assert!(!out.contains("\"phantom\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    // arithmetic shifts no longer stop valid files
+    for src in [
+        "(( x = 1 << 2 ))\nalias ok=ls\n",
+        "(( 1 << 2 ))\nalias ok=ls\n",
+        "echo $[ 1 << 2 ]\nalias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    // subshell fallback `((cmd <<EOF); :)`: the here-document is still tracked
+    let out = run(
+        "alias before=1\n((cat <<EOF); :)\n'\nEOF\nalias ob='{' # '\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+    );
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(!out.contains("\"mid\" = \"1\""), "{out}");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+
+    // refuter r17 B2: zsh does not ignore a trailing CR on the delimiter line
+    for src in [
+        "alias before=1\ncat <<EOF >/dev/null\nEOF\r\nalias phantom=1\nEOF\n",
+        "alias before=1\r\ncat <<EOF >/dev/null\r\nEOF\r\nalias phantom=1\r\nEOF\r\n",
+        "alias before=1\ncat <<EOF\nEOF\r\nalias mid=1\nEOF\n{{{ : }}}\nalias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"phantom\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+    }
+
+    // surviving heredoc mutants
+    // prefix match: `EOFX` does not close `<<EOF`
+    let out = run("alias before=1\ncat <<EOF >/dev/null\nEOFX\nalias phantom=1\nEOF\n");
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(!out.contains("\"phantom\" = \"1\""), "{out}");
+    // unterminated body and pending here-document at EOF fail closed
+    let out = run("alias before=1\ncat <<EOF\nalias phantom=1\n");
+    assert!(!out.contains("\"phantom\" = \"1\""), "{out}");
+    assert!(
+        out.contains("here-document that is not terminated"),
+        "{out}"
+    );
+    // a here-document opened on the last line, with no body: the aliases
+    // before it are defined by zsh and stay; the stop is recorded there
+    let out = run("alias before=1\nalias ok=ls\ncat <<EOF\n");
+    assert!(out.contains("\"before\" = \"1\""), "{out}");
+    assert!(out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(
+        out.contains("here-document that is not terminated"),
+        "{out}"
+    );
+    // opaque delimiter fails closed
+    let out = run("alias before=1\ncat <<$D\nalias ok=ls\n$D\n");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    assert!(
+        out.contains("delimiter is not literal") || out.contains("delimiter cannot be classified"),
+        "{out}"
+    );
+    // missing delimiter at a newline or at an operator fails closed
+    for src in [
+        "alias before=1\ncat <<\nalias ok=ls\n",
+        "alias before=1\ncat << ; alias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+        assert!(
+            out.contains("here-document without a delimiter"),
+            "{src:?}: {out}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&h);
+}
