@@ -2157,3 +2157,69 @@ fn round15_refuter_and_validator_alias_bypasses_do_not_leak() {
     }
     let _ = std::fs::remove_dir_all(&h);
 }
+
+// ── round 16 (refuter r16 B1): here-document bodies in the alias scan ────
+
+#[test]
+fn round16_heredoc_bodies_do_not_desync_the_alias_scan() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r16-heredoc");
+    let run = |src: &str| -> String {
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    // the four refuter repros: leaks before the fix
+    for src in [
+        "alias before=1\ncat <<EOF >/dev/null\n'\nEOF\nalias c='cat <<END >/dev/null' # '\nc\nalias phantom=1\nEND\n",
+        "alias before=1\ncat <<EOF >/dev/null\n\"\nEOF\nalias c=\"cat <<END >/dev/null\" # \"\nc\nalias phantom=1\nEND\n",
+        "alias before=1\ncat <<EOF\n'\nEOF\nalias ob='{' # '\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+        "alias before=1\ncat <<EOF\n\"\nEOF\nalias ob=\"{\" # \"\nob\nalias mid=1\n{{{ : }}}\nalias ok=ls\n}\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"phantom\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    // valid files with here-documents keep their later aliases
+    for src in [
+        // <<- with a tab-indented closing delimiter
+        "alias before=1\ncat <<-EOF\n\tbody\n\tEOF\nalias ok=ls\n",
+        // quoted and escaped delimiters
+        "alias before=1\ncat <<'EOF'\n'\nEOF\nalias ok=ls\n",
+        "alias before=1\ncat <<\"EOF\"\n\"\nEOF\nalias ok=ls\n",
+        "alias before=1\ncat <<\\EOF\n'\nEOF\nalias ok=ls\n",
+        // several here-documents on one line, consumed in order
+        "alias before=1\ncat <<A <<B\n'\nA\n\"\nB\nalias ok=ls\n",
+        // <<< is a here-string, not a here-document
+        "alias before=1\ncat <<<'x'\nalias ok=ls\n",
+        // alias text, quotes, backticks and comments inside a body are data
+        "alias before=1\ncat <<'EOF'\nalias inbody=1\ndon't \" ` $( #\nEOF\nalias ok=ls\n",
+        // a newline after a continuation does not start the body
+        "alias before=1\ncat <<\\\nEOF\n'\nEOF\nalias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+        assert!(!out.contains("\"inbody\""), "{src:?}: {out}");
+    }
+    // `<<` inside an `alias` command still fails closed at that line
+    let out = run("alias before=1\nalias <<EOF x=1\nalias ok=ls\nEOF\n");
+    assert!(!out.contains("\"ok\" = \"ls\""), "{out}");
+    let _ = std::fs::remove_dir_all(&h);
+}
