@@ -2350,6 +2350,7 @@ fn translate_until(input: &[u8], limit: Option<(usize, &str)>) -> Import {
     for (idx, raw) in lines.iter().enumerate() {
         let n = idx + 1;
         let raw_with_cr = raw;
+        let ends_with_cr = raw.ends_with(b"\r");
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         let text = String::from_utf8_lossy(raw);
         if stop.is_none()
@@ -2455,7 +2456,21 @@ fn translate_until(input: &[u8], limit: Option<(usize, &str)>) -> Import {
                 continue;
             }
         };
-        match heredocs(&toks) {
+        // spec v2.9: `\r` is an ordinary byte in zsh, so a `\r` right after
+        // the delimiter word belongs to the delimiter (`cat <<EOF\r`)
+        let cr_toks;
+        let hd_toks = if ends_with_cr {
+            match lex(&format!("{logical}\r")) {
+                Ok(t) => {
+                    cr_toks = t;
+                    &cr_toks
+                }
+                Err(Open) => &toks,
+            }
+        } else {
+            &toks
+        };
+        match heredocs(hd_toks) {
             Ok(h) => {
                 for (d, t) in h {
                     pending_heredocs.push_back((d, t, n));
@@ -4516,7 +4531,8 @@ fn alias_scan(text: &str) -> Scan {
                 }
                 continue;
             }
-            c if c.is_whitespace() => {
+            // spec v2.9: `\r` is not whitespace in zsh; it stays in the word
+            c if c != '\r' && c.is_whitespace() => {
                 end_word!();
                 i += 1;
                 continue;
