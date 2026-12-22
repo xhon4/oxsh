@@ -2341,3 +2341,64 @@ fn round17_arithmetic_shifts_and_cr_delimiters_do_not_leak() {
     }
     let _ = std::fs::remove_dir_all(&h);
 }
+
+// ── round 18: `\r` right after a here-document delimiter word ────────────
+
+#[test]
+fn round18_cr_after_the_heredoc_delimiter_word_is_part_of_it() {
+    let Some(zsh) = real_zsh() else {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+        return;
+    };
+    let h = home("r18-cr");
+    let run = |src: &str| -> String {
+        std::fs::write(h.join("z"), src).unwrap();
+        let o = oxsh_env(
+            &h,
+            &[
+                std::ffi::OsStr::new("--import-zsh"),
+                std::ffi::OsStr::new("--from"),
+                std::ffi::OsStr::new("z"),
+                std::ffi::OsStr::new("--zsh"),
+                zsh.as_os_str(),
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    // refuter r18 B1: the delimiter is `EOF\r`, so a line `EOF` does not close it
+    for src in [
+        "alias before=1\ncat <<EOF\r\nbody\nEOF\nalias phantom=1\n",
+        "alias before=1\ncat <<'EOF'\r\nbody\nEOF\nalias phantom=1\n",
+        "alias before=1\ncat <<-EOF\r\nbody\nEOF\nalias phantom=1\n",
+        "alias before=1\ncat <<EOF\r\nbody\nEOF\nalias mid=1\n{{{ : }}}\nalias ok=ls\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"phantom\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"mid\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"ok\" = \"ls\""), "{src:?}: {out}");
+    }
+    // advocate r18 B1: CRLF files close the body at `EOF\r`
+    for src in [
+        "cat <<EOF\r\nx\r\nEOF\r\nalias after=1\r\n",
+        "cat <<-EOF\r\nx\r\n\tEOF\r\nalias after=1\r\n",
+        "cat <<'EOF'\r\nx\r\nEOF\r\nalias after=1\r\n",
+        "alias before=1\ncat <<EOF\r\nbody\nEOF\r\nalias after=1\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"after\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("not terminated"), "{src:?}: {out}");
+    }
+    // refuter r17 B2 stays fixed: `\r` after a redirection is not in the delimiter
+    for src in [
+        "alias before=1\ncat <<EOF >/dev/null\nEOF\r\nalias phantom=1\nEOF\n",
+        "alias before=1\r\ncat <<EOF >/dev/null\r\nEOF\r\nalias phantom=1\r\nEOF\r\n",
+    ] {
+        let out = run(src);
+        assert!(out.contains("\"before\" = \"1\""), "{src:?}: {out}");
+        assert!(!out.contains("\"phantom\" = \"1\""), "{src:?}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&h);
+}
