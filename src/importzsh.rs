@@ -3847,7 +3847,7 @@ pub fn run_import_zsh(opts: Opts) -> i32 {
     )
 }
 
-// ── alias expansion and the syntax check (spec v2.5) ─────────────────────
+// ── alias expansion and the syntax check (spec v2.6) ─────────────────────
 
 /// A shell word of the file, as a sequence of pieces. `alias` written with
 /// quotes or backslashes (`\alias`, `'alias'`) is the word `alias`.
@@ -3883,9 +3883,6 @@ impl ATok {
             },
             _ => None,
         }
-    }
-    fn is_op(&self, ops: &[&str]) -> bool {
-        matches!(self, ATok::Op(o) if ops.contains(&o.as_str()))
     }
 }
 
@@ -3929,6 +3926,111 @@ fn contains_alias_word(s: &str) -> bool {
         from = i + 1;
     }
     false
+}
+
+/// Decode a `$'...'` ANSI-C quoted string starting at `cs[*i] == '$'`,
+/// `cs[*i + 1] == '\''`. Returns `(decoded, closed)`: `decoded` is `None` if
+/// an escape is unknown or malformed (caller treats it as opaque).
+fn decode_dollar_single(cs: &[char], i: &mut usize, line: &mut usize) -> (Option<String>, bool) {
+    *i += 2;
+    let mut s = String::new();
+    let mut malformed = false;
+    while *i < cs.len() {
+        let c = cs[*i];
+        if c == '\'' {
+            *i += 1;
+            return (if malformed { None } else { Some(s) }, true);
+        }
+        if c == '\n' {
+            *line += 1;
+            s.push('\n');
+            *i += 1;
+            continue;
+        }
+        if c != '\\' {
+            s.push(c);
+            *i += 1;
+            continue;
+        }
+        *i += 1;
+        if *i >= cs.len() {
+            return (None, false);
+        }
+        let esc = cs[*i];
+        *i += 1;
+        match esc {
+            'a' => s.push('\x07'),
+            'b' => s.push('\x08'),
+            'e' | 'E' => s.push('\x1b'),
+            'f' => s.push('\x0c'),
+            'n' => s.push('\n'),
+            'r' => s.push('\r'),
+            't' => s.push('\t'),
+            'v' => s.push('\x0b'),
+            '\\' => s.push('\\'),
+            '\'' => s.push('\''),
+            '"' => s.push('"'),
+            '?' => s.push('?'),
+            'x' | 'u' | 'U' => {
+                let max = match esc {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let mut val = 0u32;
+                let mut n = 0;
+                while n < max && *i < cs.len() {
+                    let Some(d) = cs[*i].to_digit(16) else {
+                        break;
+                    };
+                    val = val * 16 + d;
+                    *i += 1;
+                    n += 1;
+                }
+                if n == 0 {
+                    malformed = true;
+                } else if let Some(ch) = char::from_u32(val) {
+                    s.push(ch);
+                } else {
+                    malformed = true;
+                }
+            }
+            '0'..='7' => {
+                let mut val = esc.to_digit(8).unwrap();
+                let mut n = 1;
+                while n < 3 && *i < cs.len() {
+                    let Some(d) = cs[*i].to_digit(8) else {
+                        break;
+                    };
+                    val = val * 8 + d;
+                    *i += 1;
+                    n += 1;
+                }
+                if val <= 255 {
+                    s.push(char::from_u32(val).unwrap());
+                } else {
+                    malformed = true;
+                }
+            }
+            'c' => {
+                if *i < cs.len() && cs[*i] != '\'' {
+                    let x = cs[*i];
+                    *i += 1;
+                    if x == '?' {
+                        s.push('\x7f');
+                    } else if x.is_ascii() {
+                        s.push(((x as u8) & 0x1f) as char);
+                    } else {
+                        malformed = true;
+                    }
+                } else {
+                    malformed = true;
+                }
+            }
+            _ => malformed = true,
+        }
+    }
+    (None, false)
 }
 
 /// Tokenize the file for the alias rule. Newlines inside quotes stay inside
@@ -4121,23 +4223,15 @@ fn alias_scan(text: &str) -> Scan {
                     word_line = line;
                 }
                 end_lit!();
-                let mut s = String::new();
-                i += 2;
-                while i < cs.len() && cs[i] != '\'' {
-                    if cs[i] == '\\' && i + 1 < cs.len() {
-                        s.push(cs[i]);
-                        s.push(cs[i + 1]);
-                        i += 2;
-                        continue;
+                let l0 = line;
+                match decode_dollar_single(&cs, &mut i, &mut line) {
+                    (Some(s), true) => word.push(Piece::DollarSingle(s)),
+                    (_, false) => {
+                        hidden.push((l0, "a quote that is not closed".into()));
+                        word.push(Piece::Opaque);
                     }
-                    if cs[i] == '\n' {
-                        line += 1;
-                    }
-                    s.push(cs[i]);
-                    i += 1;
+                    (None, true) => word.push(Piece::Opaque),
                 }
-                i += 1;
-                word.push(Piece::DollarSingle(s));
                 continue;
             }
             '$' if i + 1 < cs.len() && cs[i + 1] == '(' => {
@@ -4296,7 +4390,6 @@ fn alias_scan(text: &str) -> Scan {
     if backtick || brace_param > 0 || depth_paren > 0 && cmd_sub_start.is_some() {
         hidden.push((line, "a backquote, `$(` or `${` that is not closed".into()));
     }
-    let _ = is_name_start;
     Scan { toks, hidden }
 }
 
@@ -4341,15 +4434,8 @@ fn alias_body_is_simple(body: &str) -> bool {
                         }
                     }
                     o if o.starts_with('<') || o.starts_with('>') => {
-                        if o.contains('<')
-                            && o.matches('<').count() >= 2
-                            && o != "<<<"
-                            && o != "<<<"
-                        {
-                            return false; // here-document
-                        }
                         if o.starts_with("<<") && !o.starts_with("<<<") {
-                            return false;
+                            return false; // here-document
                         }
                         expect_redir_target = true;
                         last_op = None;
@@ -4435,69 +4521,51 @@ fn alias_body_is_simple(body: &str) -> bool {
     !matches!(last_op, Some("|") | Some("||") | Some("&&"))
 }
 
-/// The value of an alias definition argument: name and body, from a word
-/// whose text contains `=`.
-fn def_of_word(w: &AWord) -> Option<(String, String)> {
-    // find the first unquoted `=` in literal pieces
-    let mut name = String::new();
-    let mut body: AWord = Vec::new();
-    let mut found = false;
-    for p in w {
-        if found {
-            body.push(p.clone());
-            continue;
-        }
-        match p {
-            Piece::Lit {
-                text,
-                quoted: false,
-            } if text.contains('=') => {
-                let e = text.find('=').unwrap();
-                name.push_str(&text[..e]);
-                if e + 1 < text.len() {
-                    body.push(Piece::Lit {
-                        text: text[e + 1..].to_string(),
-                        quoted: false,
-                    });
-                }
-                found = true;
-            }
-            Piece::Lit { text, .. } => name.push_str(text),
-            Piece::Single(t) | Piece::Double(t) | Piece::DollarSingle(t) => name.push_str(t),
-            Piece::Opaque => return None,
-        }
-    }
-    if !found || name.is_empty() {
+/// Classify a plain `name=body` definition argument. Only an unquoted name
+/// followed by an unquoted `=` is accepted (`alias 'ob={'`, `alias "ob={"`,
+/// `alias ob\='{'` return `None` and fail closed). Returns `(name, body)`
+/// where `body` is `None` if the body contains an opaque expansion.
+fn def_of_word(w: &AWord) -> Option<(String, Option<String>)> {
+    let Piece::Lit {
+        text,
+        quoted: false,
+    } = w.first()?
+    else {
+        return None;
+    };
+    let eq = text.find('=')?;
+    let name = &text[..eq];
+    if name.is_empty() || name.contains('$') {
         return None;
     }
-    // the body as written text (quotes removed). A body with a substitution
-    // or backquote is returned with a marker that is never simple.
-    let body_text = match simple_text(&body) {
-        Some(t) => t,
-        None => {
-            let mut t = String::from("`");
-            for p in &body {
-                match p {
-                    Piece::Lit { text, .. } => t.push_str(text),
-                    Piece::Single(x) | Piece::Double(x) | Piece::DollarSingle(x) => t.push_str(x),
-                    Piece::Opaque => t.push('`'),
-                }
-            }
-            t
-        }
-    };
-    Some((name, body_text))
+    let mut body: AWord = Vec::new();
+    if eq + 1 < text.len() {
+        body.push(Piece::Lit {
+            text: text[eq + 1..].to_string(),
+            quoted: false,
+        });
+    }
+    body.extend(w[1..].iter().cloned());
+    Some((name.to_string(), simple_text(&body)))
 }
 
 /// Does a word contain an expansion or substitution the scan cannot model?
 fn word_is_opaque(w: &AWord) -> bool {
-    w.iter().any(|p| matches!(p, Piece::Opaque))
+    w.iter().any(|p| match p {
+        Piece::Opaque => true,
+        Piece::Lit {
+            text,
+            quoted: false,
+        } => text.contains('$'),
+        _ => false,
+    })
 }
 
-/// Words after which the next word is in command position.
-const CMD_POS_AFTER: &[&str] = &[
-    ";", ";;", ";&", ";&", "|", "||", "|&", "&", "&&", "&|", "(", "{", "{|", "\n", ")", "}", "if",
-    "then", "elif", "else", "do", "while", "until", "!", "time", "coproc", "{",
+/// Tokens after which `alias` starts a plain `alias` command (and an opaque
+/// word is in command position). Anything else fails closed if it is `alias`.
+const PLAIN_ALIAS_AFTER: &[&str] = &[
+    ";", ";;", ";&", "|", "||", "|&", "&", "&&", "&|", "(", "{", "{|", "\n", ")", "}", "if",
+    "then", "elif", "else", "do", "while", "until", "!", "time", "coproc",
 ];
 
 fn is_assignment_word(t: &ATok) -> bool {
@@ -4512,7 +4580,25 @@ fn is_assignment_word(t: &ATok) -> bool {
     })
 }
 
-/// Spec v2.5. `zsh -n` does not expand aliases, sourced zsh does. Returns
+/// Extract word texts from an alias body for transitive-closure checks.
+fn body_words(body: &str) -> Vec<String> {
+    let mut words: Vec<String> = body
+        .split(|c: char| c.is_whitespace() || ";|&()".contains(c))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for (t, _) in alias_scan(body).toks {
+        if let ATok::Word(w) = t
+            && let Some(s) = simple_text(&w)
+            && !words.contains(&s)
+        {
+            words.push(s);
+        }
+    }
+    words
+}
+
+/// Spec v2.6. `zsh -n` does not expand aliases, sourced zsh does. Returns
 /// the line at which the translation must stop because an alias whose body
 /// is not simple may be expanded from there, or because an `alias` word
 /// appears in a form the scan cannot classify, with the reason.
@@ -4535,8 +4621,12 @@ fn alias_grammar_stop(bytes: &[u8]) -> Option<(usize, String)> {
             &mut best,
         );
     }
-    // syntax aliases defined so far: (name, definition line, global, suffix)
-    let mut syntax: Vec<(String, usize, bool)> = Vec::new();
+    // Non-simple aliases seen so far: name -> earliest line it became non-simple.
+    // Monotonic: a redefinition never removes a name (untaken branches / uncalled functions).
+    let mut syntax: BTreeMap<String, usize> = BTreeMap::new();
+    // All alias definitions seen so far: (name, body_words, global, suffix)
+    // for forward-reference transitive closure.
+    let mut all_defs: Vec<(String, Vec<String>, bool, bool)> = Vec::new();
     let mut cmd_pos = true;
     let mut k = 0;
     while k < toks.len() {
@@ -4549,69 +4639,88 @@ fn alias_grammar_stop(bytes: &[u8]) -> Option<(usize, String)> {
                     k += 2;
                     continue;
                 }
-                cmd_pos = CMD_POS_AFTER.contains(&o.as_str()) || cmd_pos && o == "\n";
-                if o == "\n" {
-                    cmd_pos = true;
-                }
+                cmd_pos = PLAIN_ALIAS_AFTER.contains(&o.as_str());
                 k += 1;
                 continue;
             }
             ATok::Word(w) => {
                 let plain = t.plain();
-                // `alias` as a word anywhere
-                let is_alias_word = simple_text(w).as_deref() == Some("alias");
+                let word_text = simple_text(w);
+                let is_alias_word = word_text.as_deref() == Some("alias");
                 if is_alias_word && cmd_pos {
-                    // classify the command: options, then name=body args,
-                    // until the end of the command
+                    // Classify the plain `alias` command until its terminator.
                     let mut j = k + 1;
                     let mut global = false;
                     let mut suffix = false;
                     let mut classified = true;
-                    let mut defs: Vec<(String, String)> = Vec::new();
+                    let mut defs: Vec<(String, Option<String>)> = Vec::new();
                     let mut no_more_opts = false;
                     while j < toks.len() {
                         let (a, _) = &toks[j];
-                        if matches!(a, ATok::Op(_)) && !a.is_op(&["\n"]) || a.is_op(&["\n"]) {
-                            break;
-                        }
-                        if a.is_op(&[]) {
-                            break;
-                        }
-                        let ATok::Word(aw) = a else { break };
-                        let p = simple_text(aw);
-                        if !no_more_opts && p.as_deref() == Some("--") {
-                            no_more_opts = true;
-                            j += 1;
-                            continue;
-                        }
-                        if !no_more_opts
-                            && let Some(p) = &p
-                            && p.len() > 1
-                            && (p.starts_with('-') || p.starts_with('+'))
-                            && aw.len() == 1
-                            && matches!(&aw[0], Piece::Lit { quoted: false, .. })
-                        {
-                            for f in p.chars().skip(1) {
-                                match f {
-                                    'g' => global = p.starts_with('-'),
-                                    's' => suffix = p.starts_with('-'),
-                                    'r' | 'm' | 'L' => {}
-                                    _ => classified = false,
-                                }
+                        match a {
+                            ATok::Op(o) if o.starts_with('<') || o.starts_with('>') => {
+                                // B3: redirection inside `alias` command fails closed;
+                                // keep scanning to the command terminator.
+                                classified = false;
+                                j += 1;
+                                continue;
                             }
-                            j += 1;
-                            continue;
-                        }
-                        match def_of_word(aw) {
-                            Some(d) => defs.push(d),
-                            None => {
-                                // `alias NAME` prints; an opaque word cannot be classified
-                                if word_is_opaque(aw) || p.is_none() && simple_text(aw).is_none() {
+                            ATok::Op(_) => break,
+                            ATok::Word(aw) => {
+                                // B4: any `$'...'` or opaque word inside `alias` fails closed.
+                                if aw.iter().any(|p| matches!(p, Piece::DollarSingle(_))) {
+                                    classified = false;
+                                    j += 1;
+                                    continue;
+                                }
+                                let is_unquoted_plain = aw.len() == 1
+                                    && matches!(&aw[0], Piece::Lit { quoted: false, .. });
+                                let Some(decoded) = simple_text(aw) else {
+                                    // Opaque piece: still allow plain `name=opaque_body`
+                                    // (marks `name` non-simple without stopping if unused).
+                                    match def_of_word(aw) {
+                                        Some(d) => defs.push(d),
+                                        None => classified = false,
+                                    }
+                                    j += 1;
+                                    continue;
+                                };
+                                if !no_more_opts
+                                    && (decoded.starts_with('-') || decoded.starts_with('+'))
+                                {
+                                    if !is_unquoted_plain {
+                                        // B2: quoted/escaped option fails closed.
+                                        classified = false;
+                                    } else if decoded == "--" {
+                                        no_more_opts = true;
+                                    } else if decoded.len() == 1 {
+                                        classified = false;
+                                    } else {
+                                        for f in decoded.chars().skip(1) {
+                                            match f {
+                                                'g' => global = decoded.starts_with('-'),
+                                                's' => suffix = decoded.starts_with('-'),
+                                                'r' | 'm' | 'L' => {}
+                                                _ => classified = false,
+                                            }
+                                        }
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
+                                if decoded.contains('=') {
+                                    // B1: definition must have unquoted name and unquoted `=`.
+                                    match def_of_word(aw) {
+                                        Some(d) => defs.push(d),
+                                        None => classified = false,
+                                    }
+                                } else if !is_unquoted_plain || decoded.contains('$') {
+                                    // Non-definition arg: only plain unquoted `alias NAME` allowed.
                                     classified = false;
                                 }
+                                j += 1;
                             }
                         }
-                        j += 1;
                     }
                     if !classified {
                         consider(
@@ -4622,18 +4731,15 @@ fn alias_grammar_stop(bytes: &[u8]) -> Option<(usize, String)> {
                             &mut best,
                         );
                     }
-                    for (name, body) in defs {
-                        let words: Vec<String> = body
-                            .split(|c: char| c.is_whitespace() || ";|&()".contains(c))
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect();
-                        let names_syntax =
-                            words.iter().any(|x| syntax.iter().any(|(n, _, _)| n == x));
+                    let mut newly_bad = false;
+                    for (name, body_opt) in defs {
+                        let words = body_opt.as_deref().map(body_words).unwrap_or_default();
+                        let names_syntax = words.iter().any(|x| syntax.contains_key(x));
                         let body_alias = words.iter().any(|x| x == "alias");
-                        let bad = !alias_body_is_simple(&body) || names_syntax || body_alias;
-                        // a redefinition replaces the old body
-                        syntax.retain(|(n, _, _)| *n != name);
+                        let bad = body_opt.as_deref().is_none_or(|b| !alias_body_is_simple(b))
+                            || names_syntax
+                            || body_alias;
+                        all_defs.push((name.clone(), words, global, suffix));
                         if bad {
                             if global || suffix {
                                 consider(
@@ -4645,7 +4751,40 @@ fn alias_grammar_stop(bytes: &[u8]) -> Option<(usize, String)> {
                                     &mut best,
                                 );
                             }
-                            syntax.push((name, line, global));
+                            if let std::collections::btree_map::Entry::Vacant(e) =
+                                syntax.entry(name)
+                            {
+                                e.insert(line);
+                                newly_bad = true;
+                            }
+                        }
+                    }
+                    // B5: transitive closure over earlier definitions that mention
+                    // any alias now in `syntax` (forward references).
+                    if newly_bad {
+                        loop {
+                            let mut changed = false;
+                            for (dname, dwords, dglob, dsuff) in &all_defs {
+                                if !syntax.contains_key(dname)
+                                    && dwords.iter().any(|x| syntax.contains_key(x))
+                                {
+                                    syntax.insert(dname.clone(), line);
+                                    changed = true;
+                                    if *dglob || *dsuff {
+                                        consider(
+                                            line,
+                                            format!(
+                                                "not read past line {line}: the {} alias `{dname}` expands to a non-simple alias defined here, and zsh expands it when the file is sourced, which `zsh -n` does not; the zsh syntax check cannot be trusted from here",
+                                                if *dglob { "global" } else { "suffix" }
+                                            ),
+                                            &mut best,
+                                        );
+                                    }
+                                }
+                            }
+                            if !changed {
+                                break;
+                            }
                         }
                     }
                     cmd_pos = false;
@@ -4653,54 +4792,34 @@ fn alias_grammar_stop(bytes: &[u8]) -> Option<(usize, String)> {
                     continue;
                 }
                 if is_alias_word {
-                    // not in command position: `command alias` defines
-                    // nothing in zsh; anything else is not classifiable
-                    let prev_command = k > 0 && toks[k - 1].0.plain() == Some("command");
-                    // is `command` itself in command position?
-                    let command_ok = prev_command
-                        && {
-                            // walk back over nothing: command must be the command word
-                            let mut m = k - 1;
-                            let mut ok = true;
-                            while m > 0 {
-                                let (p, _) = &toks[m - 1];
-                                if is_assignment_word(p) {
-                                    m -= 1;
-                                    continue;
-                                }
-                                ok = p.is_op(CMD_POS_AFTER)
-                                    || matches!(p, ATok::Word(w) if simple_text(w).is_some_and(|s| CMD_POS_AFTER.contains(&s.as_str())));
-                                break;
-                            }
-                            ok
-                        };
-                    if !command_ok {
-                        consider(
-                            line,
-                            format!(
-                                "not read past line {line}: the word `alias` appears here in a form that is not a plain `alias name=body` command (for example after `builtin`, `noglob`, or an alias that expands to `alias`); the zsh syntax check cannot be trusted from here"
-                            ),
-                            &mut best,
-                        );
-                    }
+                    // B6: any `alias` word outside a plain `alias` command fails closed
+                    // (no `command alias` exemption, since `command()` can shadow it).
+                    consider(
+                        line,
+                        format!(
+                            "not read past line {line}: the word `alias` appears here outside a plain `alias name=body` command, so the alias check cannot tell whether it defines an alias; the zsh syntax check cannot be trusted from here"
+                        ),
+                        &mut best,
+                    );
                     cmd_pos = false;
                     k += 1;
                     continue;
                 }
-                // uses of syntax aliases
-                for (name, def_line, global) in &syntax {
-                    if line < *def_line || (line == *def_line && k == 0) {
-                        continue;
-                    }
-                    let hit = if *global {
-                        simple_text(w).as_deref() == Some(name.as_str())
-                            || w.iter().any(|p| matches!(p, Piece::Opaque))
-                    } else {
-                        cmd_pos && simple_text(w).as_deref() == Some(name.as_str())
-                    };
-                    // an opaque word in command position may expand to the name
-                    let unsure = !*global && cmd_pos && word_is_opaque(w);
-                    if (hit || unsure) && !(line == *def_line && same_command_as_def(toks, k)) {
+                // B6: any later word matching a non-simple alias stops at this line;
+                // an opaque word in command position also stops while non-simple aliases exist.
+                if !syntax.is_empty() {
+                    if let Some(wt) = &word_text
+                        && let Some(&def_line) = syntax.get(wt)
+                    {
+                        consider(
+                            line,
+                            format!(
+                                "not read past line {line}: the alias `{wt}` defined on line {def_line} has a body that is shell syntax, and zsh expands it when the file is sourced, which `zsh -n` does not; the zsh syntax check cannot be trusted from here"
+                            ),
+                            &mut best,
+                        );
+                    } else if cmd_pos && word_is_opaque(w) {
+                        let (name, def_line) = syntax.iter().next().unwrap();
                         consider(
                             line,
                             format!(
@@ -4710,43 +4829,14 @@ fn alias_grammar_stop(bytes: &[u8]) -> Option<(usize, String)> {
                         );
                     }
                 }
-                // command position for the next word
-                if cmd_pos {
-                    if is_assignment_word(t) {
-                        // stays in command position
-                    } else {
-                        cmd_pos = plain.is_some_and(|p| CMD_POS_AFTER.contains(&p));
-                    }
+                if cmd_pos && !is_assignment_word(t) {
+                    cmd_pos = plain.is_some_and(|p| PLAIN_ALIAS_AFTER.contains(&p));
                 }
                 k += 1;
             }
         }
     }
     best
-}
-
-/// Is token `k` part of the `alias` command that defines on `def_line`?
-/// The arguments of a definition (`alias ob='{'`) are not uses.
-fn same_command_as_def(toks: &[(ATok, usize)], k: usize) -> bool {
-    let mut m = k;
-    while m > 0 {
-        m -= 1;
-        let (t, _) = &toks[m];
-        if matches!(t, ATok::Op(_)) {
-            return false;
-        }
-        if simple_text_tok(t) == Some("alias".into()) {
-            return true;
-        }
-    }
-    false
-}
-
-fn simple_text_tok(t: &ATok) -> Option<String> {
-    match t {
-        ATok::Word(w) => simple_text(w),
-        ATok::Op(_) => None,
-    }
 }
 
 #[cfg(test)]
