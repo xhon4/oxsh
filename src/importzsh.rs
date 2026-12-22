@@ -4051,6 +4051,11 @@ fn alias_scan(text: &str) -> Scan {
     let mut lit_quoted = false;
     let mut in_word = false;
     let mut word_line = 1usize;
+    // spec v2.7: pending here-documents (delimiter, strip leading tabs, start line), FIFO
+    let mut pending_heredocs: std::collections::VecDeque<(String, bool, usize)> =
+        std::collections::VecDeque::new();
+    // a `<<`/`<<-` was seen; the next word is its delimiter
+    let mut expect_delim: Option<(bool, usize)> = None;
     macro_rules! end_lit {
         () => {
             if !lit.is_empty() {
@@ -4062,11 +4067,28 @@ fn alias_scan(text: &str) -> Scan {
             }
         };
     }
+    macro_rules! heredoc_delim_missing {
+        () => {
+            if let Some((_, l0)) = expect_delim.take() {
+                hidden.push((l0, "a here-document without a delimiter word".into()));
+            }
+        };
+    }
     macro_rules! end_word {
         () => {
             end_lit!();
             if in_word {
-                toks.push((ATok::Word(std::mem::take(&mut word)), word_line));
+                let w = std::mem::take(&mut word);
+                if let Some((strip, l0)) = expect_delim.take() {
+                    match simple_text(&w) {
+                        Some(d) if !d.is_empty() => pending_heredocs.push_back((d, strip, l0)),
+                        _ => hidden.push((
+                            l0,
+                            "a here-document whose delimiter cannot be classified".into(),
+                        )),
+                    }
+                }
+                toks.push((ATok::Word(w), word_line));
                 in_word = false;
             }
             word.clear();
@@ -4296,9 +4318,49 @@ fn alias_scan(text: &str) -> Scan {
             }
             '\n' => {
                 end_word!();
+                if let Some((strip, l0)) = expect_delim.take() {
+                    let _ = strip;
+                    hidden.push((l0, "a here-document without a delimiter word".into()));
+                }
                 toks.push((ATok::Op("\n".into()), line));
                 line += 1;
                 i += 1;
+                // here-document bodies: verbatim lines until the delimiter line
+                while let Some((delim, strip, l0)) = pending_heredocs.pop_front() {
+                    let mut found = false;
+                    while i < cs.len() {
+                        let start = i;
+                        while i < cs.len() && cs[i] != '\n' {
+                            i += 1;
+                        }
+                        let mut text: String = cs[start..i].iter().collect();
+                        let had_nl = i < cs.len();
+                        if had_nl {
+                            i += 1;
+                        }
+                        line += 1;
+                        if text.ends_with('\r') {
+                            text.pop();
+                        }
+                        let cmp = if strip {
+                            text.trim_start_matches('\t')
+                        } else {
+                            text.as_str()
+                        };
+                        if cmp == delim {
+                            found = true;
+                            break;
+                        }
+                        if !had_nl {
+                            break;
+                        }
+                    }
+                    if !found {
+                        hidden.push((l0, "a here-document that is not terminated".into()));
+                        pending_heredocs.clear();
+                        break;
+                    }
+                }
                 continue;
             }
             c if c.is_whitespace() => {
@@ -4308,6 +4370,7 @@ fn alias_scan(text: &str) -> Scan {
             }
             ';' | '|' | '&' => {
                 end_word!();
+                heredoc_delim_missing!();
                 let mut op = c.to_string();
                 if i + 1 < cs.len()
                     && (cs[i + 1] == c
@@ -4323,6 +4386,7 @@ fn alias_scan(text: &str) -> Scan {
             }
             '(' | ')' => {
                 end_word!();
+                heredoc_delim_missing!();
                 toks.push((ATok::Op(c.to_string()), line));
                 i += 1;
                 continue;
@@ -4352,7 +4416,22 @@ fn alias_scan(text: &str) -> Scan {
                     op.push(cs[i]);
                     i += 1;
                 }
+                // `<<-` : the `-` is not part of the operator characters above
+                if op == "<<" && i < cs.len() && cs[i] == '-' {
+                    op.push('-');
+                    i += 1;
+                }
+                if op == "<<" || op == "<<-" {
+                    expect_delim = Some((op == "<<-", line));
+                }
                 toks.push((ATok::Op(op), line));
+                continue;
+            }
+            '{' | '}' if expect_delim.is_some() && !in_word => {
+                end_word!();
+                heredoc_delim_missing!();
+                toks.push((ATok::Op(c.to_string()), line));
+                i += 1;
                 continue;
             }
             '{' | '}' => {
@@ -4386,6 +4465,10 @@ fn alias_scan(text: &str) -> Scan {
         }
     }
     end_word!();
+    heredoc_delim_missing!();
+    if let Some((_, _, l0)) = pending_heredocs.front() {
+        hidden.push((*l0, "a here-document that is not terminated".into()));
+    }
     let _ = (in_word, lit_quoted);
     if backtick || brace_param > 0 || depth_paren > 0 && cmd_sub_start.is_some() {
         hidden.push((line, "a backquote, `$(` or `${` that is not closed".into()));
