@@ -3664,10 +3664,10 @@ fn apply_oracle(imp: &mut Import, bytes: &[u8], oracle: &crate::zshoracle::Outco
 /// What the command line asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opts {
-    pub from: Option<String>,
+    pub from: Option<PathBuf>,
     pub write: bool,
     /// `--zsh PATH`: the zsh for the parse-only syntax check.
-    pub zsh: Option<String>,
+    pub zsh: Option<std::ffi::OsString>,
     /// `--no-zsh-check`: skip the zsh syntax check.
     pub no_zsh_check: bool,
 }
@@ -3748,7 +3748,7 @@ fn run_steps(
         return 1;
     };
     let source = match &opts.from {
-        Some(f) => PathBuf::from(f),
+        Some(f) => f.clone(),
         None => home.join(".zshrc"),
     };
     let target = home.join(TARGET_NAME);
@@ -3772,7 +3772,7 @@ fn run_steps(
         let choice = if opts.no_zsh_check {
             Choice::Disabled
         } else if let Some(z) = &opts.zsh {
-            Choice::Explicit(z.into())
+            Choice::Explicit(z.clone())
         } else if let Some(z) = std::env::var_os(ENV_ZSH) {
             Choice::FromEnv(z)
         } else {
@@ -5672,7 +5672,7 @@ mod tests {
         let (rc, out, _) = run(
             &home,
             Opts {
-                from: Some(home.join("other").display().to_string()),
+                from: Some(home.join("other")),
                 write: false,
                 zsh: None,
                 // these tests exercise the built-in checks only
@@ -5685,7 +5685,7 @@ mod tests {
         let (rc, _, err) = run(
             &home,
             Opts {
-                from: Some(home.join("missing").display().to_string()),
+                from: Some(home.join("missing")),
                 write: true,
                 zsh: None,
                 // these tests exercise the built-in checks only
@@ -5701,7 +5701,7 @@ mod tests {
         let (rc, out, _) = run(
             &home,
             Opts {
-                from: Some(home.join("empty").display().to_string()),
+                from: Some(home.join("empty")),
                 write: true,
                 zsh: None,
                 // these tests exercise the built-in checks only

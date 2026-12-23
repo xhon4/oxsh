@@ -2402,3 +2402,56 @@ fn round18_cr_after_the_heredoc_delimiter_word_is_part_of_it() {
     }
     let _ = std::fs::remove_dir_all(&h);
 }
+
+#[cfg(unix)]
+#[test]
+fn issue49_import_zsh_preserves_non_utf8_from_and_zsh_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let h = home("issue49-non-utf8");
+    let raw_name = OsStr::from_bytes(b"caf\xe9.zshrc");
+    let src_path = h.join(raw_name);
+    std::fs::write(&src_path, "alias ll='ls -la'\nexport EDITOR=vim\n").unwrap();
+
+    // Exact raw bytes for --from must open the real file (not ENOENT from lossy U+FFFD).
+    let o = oxsh_env(
+        &h,
+        &[
+            OsStr::new("--import-zsh"),
+            OsStr::new("--from"),
+            src_path.as_os_str(),
+            OsStr::new("--no-zsh-check"),
+        ],
+        &[],
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "out={out}\nerr={err}");
+    assert!(out.contains("\"ll\" = \"ls -la\""), "{out}");
+    assert!(out.contains("\"EDITOR\" = \"vim\""), "{out}");
+
+    // If real zsh is available, also verify non-UTF-8 --from and --zsh symlink path with the oracle.
+    if let Some(zsh) = real_zsh() {
+        let non_utf8_zsh = h.join(OsStr::from_bytes(b"z\xe9-bin"));
+        std::os::unix::fs::symlink(&zsh, &non_utf8_zsh).unwrap();
+        let o2 = oxsh_env(
+            &h,
+            &[
+                OsStr::new("--import-zsh"),
+                OsStr::new("--from"),
+                src_path.as_os_str(),
+                OsStr::new("--zsh"),
+                non_utf8_zsh.as_os_str(),
+            ],
+            &[],
+        );
+        let out2 = String::from_utf8_lossy(&o2.stdout);
+        let err2 = String::from_utf8_lossy(&o2.stderr);
+        assert_eq!(o2.status.code(), Some(0), "out={out2}\nerr={err2}");
+        assert!(out2.contains("\"ll\" = \"ls -la\""), "{out2}");
+        assert!(!out2.contains("not performed"), "{out2}");
+    }
+
+    let _ = std::fs::remove_dir_all(&h);
+}
