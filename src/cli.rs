@@ -1,8 +1,9 @@
-//! Command-line parsing for `oxsh` (issue #38, debt B17).
+//! Command-line parsing for `oxsh` (issue #38, debt B17, issue #49).
 //!
-//! Pure: [`parse`] only looks at its argument list. It reads no file, writes
-//! none, and starts nothing, so a decision to run first-time setup is made on
-//! one structure before anything with a side effect happens (invariants I2, I5).
+//! Pure: [`parse_os`] (and its UTF-8 wrapper [`parse`]) only look at their
+//! argument list. They read no file, write none, and start nothing, so a
+//! decision to run first-time setup is made on one structure before anything
+//! with a side effect happens (invariants I2, I5).
 //!
 //! Rules (the same convention as bash, dash and zsh unless noted):
 //! - Options are recognised only before the first operand. With `-c`, the
@@ -19,12 +20,19 @@
 //!   `--yes` (with `--uninstall`), each at most once, in any order.
 //! - `--doctor` only reads, but follows the same rule: it is the sole argument.
 //! - `--import-zsh [--from FILE] [--write]` (PR-I5) follows the same rule:
-//!   besides the action flag only `--from FILE` and `--write` are allowed,
-//!   each at most once. `--from` always takes the next argument as the file
-//!   name, whatever it looks like (`--from --init` reads a file named
-//!   `--init`); it never becomes an action.
+//!   besides the action flag only `--from FILE`, `--write`, `--zsh PATH` and
+//!   `--no-zsh-check` are allowed, each at most once. `--from` and `--zsh`
+//!   always take the next argument as raw OS bytes, whatever it looks like
+//!   (`--from --init` reads a file named `--init`); they never become an
+//!   action and preserve non-UTF-8 paths verbatim.
+//! - Non-UTF-8 arguments never panic (issue #49): unknown/non-UTF-8 options,
+//!   non-UTF-8 `-c` scripts, and non-UTF-8 operands without `-c` fail closed
+//!   with exit status 2.
 //! - An unknown option, a missing `-c` script, or an operand is a usage error
 //!   (exit status 2).
+
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 /// What the command line asks `oxsh` to do.
 #[derive(Debug, PartialEq, Eq)]
@@ -34,7 +42,7 @@ pub enum Action {
     /// `-c SCRIPT [ARG...]`: run `script`; `args` become `$1`, `$2`, ...
     Command {
         script: String,
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
     Version,
     Help,
@@ -62,10 +70,10 @@ pub enum Action {
     /// `--import-zsh [--from FILE] [--write]`: translate a zshrc (text only)
     /// into a separate TOML file; a preview unless confirmed or `--write`.
     ImportZsh {
-        from: Option<String>,
+        from: Option<PathBuf>,
         write: bool,
         /// `--zsh PATH`: the zsh used for the parse-only syntax check.
-        zsh: Option<String>,
+        zsh: Option<OsString>,
         /// `--no-zsh-check`: do not run zsh at all.
         no_zsh_check: bool,
     },
@@ -107,22 +115,28 @@ fn allowed_modifiers(primary: &str) -> &'static [&'static str] {
 /// The command line contains one of the action flags as an option: the whole
 /// line must be that action, optionally with its modifiers (each once, any
 /// order). Anything else is a usage error and nothing runs.
-fn flag_action(args: &[String]) -> Result<Action, UsageError> {
-    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+fn flag_action_os(args: &[OsString]) -> Result<Action, UsageError> {
+    let rest = args.get(1..).unwrap_or(&[]);
     let nothing = "(nothing was changed)";
     if rest.iter().any(|a| {
-        matches!(
-            *a,
-            "--import-zsh" | "--from" | "--write" | "--zsh" | "--no-zsh-check"
-        )
+        a.to_str().is_some_and(|s| {
+            matches!(
+                s,
+                "--import-zsh" | "--from" | "--write" | "--zsh" | "--no-zsh-check"
+            )
+        })
     }) {
-        return import_action(&rest);
+        return import_action_os(rest);
     }
-    let Some(primary) = rest.iter().copied().find(|a| PRIMARY.contains(a)) else {
+    let Some(primary) = rest
+        .iter()
+        .filter_map(|a| a.to_str())
+        .find(|a| PRIMARY.contains(a))
+    else {
         // Only modifiers (and whatever else): there is nothing to modify.
         let m = rest
             .iter()
-            .copied()
+            .filter_map(|a| a.to_str())
             .find(|a| MODIFIERS.contains(a))
             .unwrap_or("--dry-run");
         let needs = if m == "--dry-run" {
@@ -137,7 +151,12 @@ fn flag_action(args: &[String]) -> Result<Action, UsageError> {
     let allowed = allowed_modifiers(primary);
     let mut seen: Vec<&str> = Vec::new();
     let mut primary_seen = false;
-    for a in rest.iter().copied() {
+    for raw in rest {
+        let Some(a) = raw.to_str() else {
+            return Err(UsageError(format!(
+                "{primary} must be the only argument {nothing}"
+            )));
+        };
         if a == primary && !primary_seen {
             primary_seen = true;
             continue;
@@ -177,27 +196,28 @@ fn flag_action(args: &[String]) -> Result<Action, UsageError> {
     })
 }
 
-/// `--import-zsh [--from FILE] [--write]`, in any order, each at most once;
-/// `--from` consumes the next argument. Anything else is a usage error.
-fn import_action(rest: &[&str]) -> Result<Action, UsageError> {
+/// `--import-zsh [--from FILE] [--write] [--zsh PATH | --no-zsh-check]`, in
+/// any order, each at most once; `--from` and `--zsh` consume the next
+/// argument as raw OS bytes. Anything else is a usage error.
+fn import_action_os(rest: &[OsString]) -> Result<Action, UsageError> {
     let nothing = "(nothing was changed)";
-    let (mut primary, mut from, mut write) = (false, None::<String>, false);
-    let (mut zsh, mut no_zsh_check) = (None::<String>, false);
+    let (mut primary, mut from, mut write) = (false, None::<PathBuf>, false);
+    let (mut zsh, mut no_zsh_check) = (None::<OsString>, false);
     let mut i = 0;
     while i < rest.len() {
-        match rest[i] {
-            "--import-zsh" if !primary => primary = true,
-            "--write" if !write => write = true,
-            "--no-zsh-check" if !no_zsh_check => no_zsh_check = true,
-            f @ ("--from" | "--zsh")
+        match rest[i].to_str() {
+            Some("--import-zsh") if !primary => primary = true,
+            Some("--write") if !write => write = true,
+            Some("--no-zsh-check") if !no_zsh_check => no_zsh_check = true,
+            Some(f @ ("--from" | "--zsh"))
                 if (f == "--from" && from.is_none()) || (f == "--zsh" && zsh.is_none()) =>
             {
                 match rest.get(i + 1) {
                     Some(v) => {
                         if f == "--from" {
-                            from = Some((*v).to_string());
+                            from = Some(PathBuf::from(v));
                         } else {
-                            zsh = Some((*v).to_string());
+                            zsh = Some(v.clone());
                         }
                         i += 1;
                     }
@@ -208,7 +228,7 @@ fn import_action(rest: &[&str]) -> Result<Action, UsageError> {
                     }
                 }
             }
-            a @ ("--import-zsh" | "--write" | "--from" | "--zsh" | "--no-zsh-check") => {
+            Some(a @ ("--import-zsh" | "--write" | "--from" | "--zsh" | "--no-zsh-check")) => {
                 return Err(UsageError(format!("{a} given twice {nothing}")));
             }
             _ => {
@@ -237,14 +257,15 @@ fn import_action(rest: &[&str]) -> Result<Action, UsageError> {
     })
 }
 
-/// Parse `args` (`args[0]` is the program name).
-pub fn parse(args: &[String]) -> Result<Action, UsageError> {
+/// Parse raw OS `args` (`args[0]` is the program name). Never panics on
+/// non-UTF-8 arguments (issue #49).
+pub fn parse_os(args: &[OsString]) -> Result<Action, UsageError> {
     let mut want_script = false;
     let mut i = 1;
     while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--" => {
+        let raw = args[i].as_os_str();
+        match raw.to_str() {
+            Some("--") => {
                 i += 1;
                 break;
             }
@@ -252,33 +273,53 @@ pub fn parse(args: &[String]) -> Result<Action, UsageError> {
             // the same as the letters given separately. `-i` and `-l` are
             // accepted and ignored, as before: terminals, `su`, `ssh` and
             // wrappers such as `$SHELL -lc '...'` pass them.
-            _ if is_short_cluster(a) => want_script |= a.contains('c'),
-            "--login" => {}
-            "--version" | "-v" => return Ok(Action::Version),
-            "--help" | "-h" => return Ok(Action::Help),
-            "--init" | "--init-force" | "--setup" | "--doctor" | "--uninstall" | "--dry-run"
-            | "--purge" | "--yes" | "--set-login-shell" | "--import-zsh" | "--from" | "--write"
-            | "--zsh" | "--no-zsh-check" => {
-                return flag_action(args);
+            Some(a) if is_short_cluster(a) => want_script |= a.contains('c'),
+            Some("--login") => {}
+            Some("--version" | "-v") => return Ok(Action::Version),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(
+                "--init" | "--init-force" | "--setup" | "--doctor" | "--uninstall" | "--dry-run"
+                | "--purge" | "--yes" | "--set-login-shell" | "--import-zsh" | "--from" | "--write"
+                | "--zsh" | "--no-zsh-check",
+            ) => {
+                return flag_action_os(args);
             }
-            _ if a.starts_with('-') && a != "-" => {
+            Some(a) if a.starts_with('-') && a != "-" => {
                 return Err(UsageError(format!("unknown option: {a}")));
+            }
+            None if raw.as_encoded_bytes().starts_with(b"-") => {
+                return Err(UsageError(format!(
+                    "unknown option: {}",
+                    raw.to_string_lossy()
+                )));
             }
             _ => break, // first operand
         }
         i += 1;
     }
     match args.get(i) {
-        Some(operand) if want_script => Ok(Action::Command {
-            script: operand.clone(),
-            args: args[i + 1..].to_vec(),
-        }),
+        Some(operand) if want_script => match operand.to_str() {
+            Some(script) => Ok(Action::Command {
+                script: script.to_string(),
+                args: args[i + 1..].to_vec(),
+            }),
+            None => Err(UsageError("-c: command string is not valid UTF-8".into())),
+        },
         None if want_script => Err(UsageError("-c: option requires an argument".into())),
         Some(operand) => Err(UsageError(format!(
-            "{operand}: script files are not supported (use -c)"
+            "{}: script files are not supported (use -c)",
+            operand.to_string_lossy()
         ))),
         None => Ok(Action::Interactive),
     }
+}
+
+/// Parse UTF-8 `args` (`args[0]` is the program name). Thin wrapper over
+/// [`parse_os`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse(args: &[String]) -> Result<Action, UsageError> {
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    parse_os(&os_args)
 }
 
 #[cfg(test)]
@@ -295,7 +336,7 @@ mod tests {
     fn cmd(script: &str, args: &[&str]) -> Result<Action, UsageError> {
         Ok(Action::Command {
             script: script.into(),
-            args: args.iter().map(|s| s.to_string()).collect(),
+            args: args.iter().map(OsString::from).collect(),
         })
     }
 
@@ -592,7 +633,7 @@ mod tests {
                         "--write" => w += 1,
                         "--from" => {
                             assert!(f.is_none(), "{l:?}");
-                            f = Some(l[k + 1].to_string());
+                            f = Some(PathBuf::from(l[k + 1]));
                             k += 1;
                         }
                         other => panic!("{other:?} rides along in {l:?}"),
@@ -609,7 +650,7 @@ mod tests {
                 let k = l.len() - args.len();
                 assert_eq!(
                     &l[k..],
-                    &args.iter().map(String::as_str).collect::<Vec<_>>()[..],
+                    &args.iter().map(|a| a.to_str().unwrap()).collect::<Vec<_>>()[..],
                     "{l:?}"
                 );
                 assert_eq!(l[k - 1], script, "{l:?}");
@@ -837,7 +878,7 @@ mod tests {
             assert_eq!(
                 parse(&argv(l)),
                 Ok(Action::ImportZsh {
-                    from: from.map(str::to_string),
+                    from: from.map(PathBuf::from),
                     write,
                     zsh: None,
                     no_zsh_check: false,
@@ -952,6 +993,153 @@ mod import_zsh_oracle_option_tests {
             vec!["--import-zsh", "--zsh", "a", "--no-zsh-check"],
         ] {
             assert!(p(&bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod non_utf8_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn os(b: &[u8]) -> OsString {
+        OsStr::from_bytes(b).to_os_string()
+    }
+
+    fn argv_bytes(items: &[&[u8]]) -> Vec<OsString> {
+        std::iter::once(os(b"oxsh"))
+            .chain(items.iter().map(|b| os(b)))
+            .collect()
+    }
+
+    #[test]
+    fn empty_argv_is_interactive_without_panic() {
+        assert_eq!(parse_os(&[]), Ok(Action::Interactive));
+    }
+
+    #[test]
+    fn non_utf8_argv0_never_panics() {
+        assert_eq!(parse_os(&[os(b"-ox\xffsh")]), Ok(Action::Interactive));
+        assert_eq!(
+            parse_os(&[os(b"ox\xe9sh"), os(b"--version")]),
+            Ok(Action::Version)
+        );
+        assert_eq!(
+            parse_os(&[os(b"ox\xe9sh"), os(b"-c"), os(b"echo hi")]),
+            Ok(Action::Command {
+                script: "echo hi".into(),
+                args: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn non_utf8_positional_args_preserve_raw_bytes() {
+        assert_eq!(
+            parse_os(&argv_bytes(&[b"-c", b"echo hi", b"caf\xe9", b"ok"])),
+            Ok(Action::Command {
+                script: "echo hi".into(),
+                args: vec![os(b"caf\xe9"), os(b"ok")],
+            })
+        );
+    }
+
+    #[test]
+    fn import_zsh_preserves_raw_non_utf8_from_and_zsh_paths() {
+        let from_raw = b"/tmp/caf\xe9.zshrc";
+        let zsh_raw = b"/tmp/z\xe9/zsh";
+        assert_eq!(
+            parse_os(&argv_bytes(&[
+                b"--import-zsh",
+                b"--from",
+                from_raw,
+                b"--zsh",
+                zsh_raw,
+            ])),
+            Ok(Action::ImportZsh {
+                from: Some(PathBuf::from(OsStr::from_bytes(from_raw))),
+                write: false,
+                zsh: Some(os(zsh_raw)),
+                no_zsh_check: false,
+            })
+        );
+        // `--from` before `--import-zsh` and starting with `-`
+        let dash_raw = b"--caf\xe9";
+        assert_eq!(
+            parse_os(&argv_bytes(&[b"--from", dash_raw, b"--import-zsh"])),
+            Ok(Action::ImportZsh {
+                from: Some(PathBuf::from(OsStr::from_bytes(dash_raw))),
+                write: false,
+                zsh: None,
+                no_zsh_check: false,
+            })
+        );
+    }
+
+    #[test]
+    fn non_utf8_options_fail_closed_as_unknown_option() {
+        for bad in [
+            vec![b"--caf\xe9".as_slice()],
+            vec![b"-\xe9".as_slice()],
+            vec![b"-c\xe9".as_slice()],
+            vec![b"--caf\xe9".as_slice(), b"--init".as_slice()],
+        ] {
+            let err = parse_os(&argv_bytes(&bad)).unwrap_err();
+            assert!(
+                err.0.starts_with("unknown option: "),
+                "unexpected error for {bad:?}: {}",
+                err.0
+            );
+        }
+    }
+
+    #[test]
+    fn non_utf8_dash_c_script_fails_closed() {
+        for bad in [
+            vec![b"-c".as_slice(), b"caf\xe9".as_slice()],
+            vec![b"-c".as_slice(), b"--".as_slice(), b"caf\xe9".as_slice()],
+            vec![b"-lc".as_slice(), b"rm caf\xe9".as_slice()],
+        ] {
+            assert_eq!(
+                parse_os(&argv_bytes(&bad)),
+                Err(UsageError("-c: command string is not valid UTF-8".into())),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_utf8_operand_without_dash_c_fails_closed() {
+        for bad in [
+            vec![b"caf\xe9".as_slice()],
+            vec![b"--".as_slice(), b"caf\xe9".as_slice()],
+            vec![b"caf\xe9".as_slice(), b"--init".as_slice()],
+        ] {
+            let err = parse_os(&argv_bytes(&bad)).unwrap_err();
+            assert!(
+                err.0.contains("script files are not supported (use -c)"),
+                "unexpected error for {bad:?}: {}",
+                err.0
+            );
+        }
+    }
+
+    #[test]
+    fn non_utf8_extra_arg_with_action_flag_fails_closed() {
+        for bad in [
+            vec![b"--init".as_slice(), b"caf\xe9".as_slice()],
+            vec![b"--setup".as_slice(), b"--caf\xe9".as_slice()],
+            vec![b"--dry-run".as_slice(), b"caf\xe9".as_slice()],
+            vec![b"--import-zsh".as_slice(), b"caf\xe9".as_slice()],
+            vec![b"--import-zsh".as_slice(), b"--caf\xe9".as_slice()],
+        ] {
+            let err = parse_os(&argv_bytes(&bad)).unwrap_err();
+            assert!(
+                err.0.contains("(nothing was changed)"),
+                "unexpected error for {bad:?}: {}",
+                err.0
+            );
         }
     }
 }

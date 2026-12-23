@@ -731,9 +731,8 @@ fn nesting_ladder() {
     }
 }
 
-/// I3 debt (kept by PR-A): main reads argv with std::env::args(), which panics on non-UTF-8.
+/// Issue #49 (fixed debt B-UTF8): non-UTF-8 -c scripts fail closed with exit 2, never panic 101.
 #[test]
-#[ignore = "debt B-UTF8 (docs/design/expansion.md, Debt): non-UTF-8 argv panics in std::env::args(), as on main 1dbfa00; enable when fixed"]
 fn non_utf8_is_robust() {
     check_gen(
         "non-utf8",

@@ -1338,3 +1338,156 @@ fn help_mentions_the_backup_of_init_force() {
         .expect("help lists --init-force");
     assert!(line.contains(".bak"), "{line}");
 }
+
+// ── Issue #49: non-UTF-8 argv must never panic (exit 101) ──
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_positional_arg_after_dash_c_succeeds_without_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command as StdCommand, Stdio};
+
+    let home = tempfile::tempdir().unwrap();
+    let bad = OsStr::from_bytes(b"caf\xe9");
+    let o = StdCommand::new(env!("CARGO_BIN_EXE_oxsh"))
+        .arg("-c")
+        .arg("echo hi")
+        .arg(bad)
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "hi\n");
+
+    // Subsequent valid UTF-8 positional arg ($2) remains intact.
+    let o2 = StdCommand::new(env!("CARGO_BIN_EXE_oxsh"))
+        .arg("-c")
+        .arg("echo \"$2\"")
+        .arg(bad)
+        .arg("ok")
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o2.status.code(), Some(0), "stderr: {}", text(&o2.stderr));
+    assert_eq!(text(&o2.stdout), "ok\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_unknown_options_exit_2_without_panic_or_side_effects() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command as StdCommand, Stdio};
+
+    for bad_opt in [
+        b"--caf\xe9".as_slice(),
+        b"-\xe9".as_slice(),
+        b"-c\xe9".as_slice(),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let o = StdCommand::new(env!("CARGO_BIN_EXE_oxsh"))
+            .arg(OsStr::from_bytes(bad_opt))
+            .arg("--init")
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "opt={bad_opt:?} stderr={}",
+            text(&o.stderr)
+        );
+        assert!(
+            text(&o.stderr).contains("unknown option:"),
+            "opt={bad_opt:?} stderr={}",
+            text(&o.stderr)
+        );
+        assert!(
+            !home.path().join(".oxshrc").exists(),
+            "side effect on opt={bad_opt:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_dash_c_script_fails_closed_with_exit_2() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command as StdCommand, Stdio};
+
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        vec![OsStr::new("-c"), OsStr::from_bytes(b"caf\xe9")],
+        vec![
+            OsStr::new("-c"),
+            OsStr::new("--"),
+            OsStr::from_bytes(b"caf\xe9"),
+        ],
+    ] {
+        let o = StdCommand::new(env!("CARGO_BIN_EXE_oxsh"))
+            .args(&args)
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "args={args:?} stderr={}",
+            text(&o.stderr)
+        );
+        assert!(
+            text(&o.stderr).contains("not valid UTF-8"),
+            "args={args:?} stderr={}",
+            text(&o.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_operand_after_double_dash_exits_2_without_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command as StdCommand, Stdio};
+
+    let home = tempfile::tempdir().unwrap();
+    let o = StdCommand::new(env!("CARGO_BIN_EXE_oxsh"))
+        .arg("--")
+        .arg(OsStr::from_bytes(b"caf\xe9"))
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "stderr: {}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("script files are not supported (use -c)"),
+        "stderr: {}",
+        text(&o.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_argv0_does_not_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command as StdCommand, Stdio};
+
+    let home = tempfile::tempdir().unwrap();
+    let o = StdCommand::new(env!("CARGO_BIN_EXE_oxsh"))
+        .arg0(OsStr::from_bytes(b"-ox\xffsh"))
+        .args(["-c", "echo argv0-ok"])
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "argv0-ok\n");
+}

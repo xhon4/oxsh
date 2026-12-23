@@ -114,12 +114,12 @@ use nu_ansi_term::{Color, Style};
 use std::collections::HashMap;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
 
     // Parse the whole command line first (pure); only then act. Options are
     // recognised only before `-c`'s script, so script arguments such as
-    // `--init` can never trigger setup (debt B17, issue #38).
-    let action = match cli::parse(&args) {
+    // `--init` can never trigger setup (debt B17, issue #38, issue #49).
+    let action = match cli::parse_os(&args) {
         Ok(a) => a,
         Err(cli::UsageError(msg)) => {
             eprintln!("oxsh: {msg}");
@@ -200,9 +200,11 @@ fn main() {
     if let Some((script, script_args)) = command {
         let line_editor = Reedline::create();
         let mut sh = shell::Shell::new(config, line_editor);
-        // Expose positional parameters ($1, $2, ...) for script use
+        // Expose positional parameters ($1, $2, ...) for script use.
+        // ShellVars is UTF-8 String-based; lossy conversion prevents a panic on
+        // non-UTF-8 positional arguments (issue #49).
         for (i, arg) in script_args.iter().enumerate() {
-            sh.set_positional(i + 1, arg);
+            sh.set_positional(i + 1, &arg.to_string_lossy());
         }
         let exit_code = sh.run_command(&script);
         std::process::exit(exit_code);
