@@ -201,10 +201,10 @@ fn main() {
         let line_editor = Reedline::create();
         let mut sh = shell::Shell::new(config, line_editor);
         // Expose positional parameters ($1, $2, ...) for script use.
-        // ShellVars is UTF-8 String-based; lossy conversion prevents a panic on
-        // non-UTF-8 positional arguments (issue #49).
+        // cli::parse_os has already rejected any non-UTF-8 positional
+        // argument, so these are the exact bytes given on the command line.
         for (i, arg) in script_args.iter().enumerate() {
-            sh.set_positional(i + 1, &arg.to_string_lossy());
+            sh.set_positional(i + 1, arg);
         }
         let exit_code = sh.run_command(&script);
         std::process::exit(exit_code);

@@ -26,7 +26,8 @@
 //!   (`--from --init` reads a file named `--init`); they never become an
 //!   action and preserve non-UTF-8 paths verbatim.
 //! - Non-UTF-8 arguments never panic (issue #49): unknown/non-UTF-8 options,
-//!   non-UTF-8 `-c` scripts, and non-UTF-8 operands without `-c` fail closed
+//!   non-UTF-8 `-c` scripts, non-UTF-8 `-c` positional arguments, and
+//!   non-UTF-8 operands without `-c` fail closed
 //!   with exit status 2.
 //! - An unknown option, a missing `-c` script, or an operand is a usage error
 //!   (exit status 2).
@@ -42,7 +43,7 @@ pub enum Action {
     /// `-c SCRIPT [ARG...]`: run `script`; `args` become `$1`, `$2`, ...
     Command {
         script: String,
-        args: Vec<OsString>,
+        args: Vec<String>,
     },
     Version,
     Help,
@@ -299,10 +300,28 @@ pub fn parse_os(args: &[OsString]) -> Result<Action, UsageError> {
     }
     match args.get(i) {
         Some(operand) if want_script => match operand.to_str() {
-            Some(script) => Ok(Action::Command {
-                script: script.to_string(),
-                args: args[i + 1..].to_vec(),
-            }),
+            Some(script) => {
+                // Positional arguments are stored as UTF-8 in ShellVars. They
+                // are never lossily rewritten (a mangled name could make a
+                // command act on a different file): a non-UTF-8 one is a
+                // usage error and nothing runs (round 2, data integrity).
+                let mut positional = Vec::with_capacity(args.len() - i - 1);
+                for (k, a) in args[i + 1..].iter().enumerate() {
+                    match a.to_str() {
+                        Some(s) => positional.push(s.to_string()),
+                        None => {
+                            return Err(UsageError(format!(
+                                "-c: positional argument ${} is not valid UTF-8",
+                                k + 1
+                            )));
+                        }
+                    }
+                }
+                Ok(Action::Command {
+                    script: script.to_string(),
+                    args: positional,
+                })
+            }
             None => Err(UsageError("-c: command string is not valid UTF-8".into())),
         },
         None if want_script => Err(UsageError("-c: option requires an argument".into())),
@@ -336,7 +355,7 @@ mod tests {
     fn cmd(script: &str, args: &[&str]) -> Result<Action, UsageError> {
         Ok(Action::Command {
             script: script.into(),
-            args: args.iter().map(OsString::from).collect(),
+            args: args.iter().map(|s| s.to_string()).collect(),
         })
     }
 
@@ -650,7 +669,7 @@ mod tests {
                 let k = l.len() - args.len();
                 assert_eq!(
                     &l[k..],
-                    &args.iter().map(|a| a.to_str().unwrap()).collect::<Vec<_>>()[..],
+                    &args.iter().map(String::as_str).collect::<Vec<_>>()[..],
                     "{l:?}"
                 );
                 assert_eq!(l[k - 1], script, "{l:?}");
@@ -1035,12 +1054,68 @@ mod non_utf8_tests {
     }
 
     #[test]
-    fn non_utf8_positional_args_preserve_raw_bytes() {
+    fn non_utf8_positional_args_after_dash_c_fail_closed() {
+        // B1: never lossily rewrite a positional argument; name the first bad one.
+        for (bad, n) in [
+            (
+                vec![
+                    b"-c".as_slice(),
+                    b"echo hi".as_slice(),
+                    b"caf\xe9".as_slice(),
+                ],
+                1,
+            ),
+            (
+                vec![
+                    b"-c".as_slice(),
+                    b"echo hi".as_slice(),
+                    b"ok".as_slice(),
+                    b"caf\xe9".as_slice(),
+                ],
+                2,
+            ),
+            (
+                vec![
+                    b"-c".as_slice(),
+                    b"--".as_slice(),
+                    b"echo hi".as_slice(),
+                    b"ok".as_slice(),
+                    b"\xff".as_slice(),
+                ],
+                2,
+            ),
+            (
+                vec![
+                    b"-lc".as_slice(),
+                    b"rm -- \"$1\"".as_slice(),
+                    b"caf\xe9".as_slice(),
+                    b"\xff".as_slice(),
+                ],
+                1,
+            ),
+        ] {
+            assert_eq!(
+                parse_os(&argv_bytes(&bad)),
+                Err(UsageError(format!(
+                    "-c: positional argument ${n} is not valid UTF-8"
+                ))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_positional_args_after_dash_c_are_kept_verbatim() {
         assert_eq!(
-            parse_os(&argv_bytes(&[b"-c", b"echo hi", b"caf\xe9", b"ok"])),
+            parse_os(&argv_bytes(&[
+                b"-c",
+                b"echo hi",
+                b"caf\xc3\xa9",
+                "--init".as_bytes()
+            ])),
             Ok(Action::Command {
                 script: "echo hi".into(),
-                args: vec![os(b"caf\xe9"), os(b"ok")],
+                args: vec!["caf\u{e9}".into(), "--init".into()],
             })
         );
     }

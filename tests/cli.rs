@@ -1343,36 +1343,150 @@ fn help_mentions_the_backup_of_init_force() {
 
 #[cfg(unix)]
 #[test]
-fn non_utf8_positional_arg_after_dash_c_succeeds_without_panic() {
+fn non_utf8_positional_arg_after_dash_c_fails_closed_without_panic() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::process::{Command as StdCommand, Stdio};
 
+    // Round 2 (B1): a non-UTF-8 positional argument is a usage error, whether
+    // or not the script uses it; nothing runs.
     let home = tempfile::tempdir().unwrap();
     let bad = OsStr::from_bytes(b"caf\xe9");
-    let o = StdCommand::new(env!("CARGO_BIN_EXE_oxsh"))
-        .arg("-c")
-        .arg("echo hi")
-        .arg(bad)
-        .env("HOME", home.path())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", text(&o.stderr));
-    assert_eq!(text(&o.stdout), "hi\n");
+    for (script, args) in [
+        ("echo hi", vec![bad]),
+        ("echo \"$2\"", vec![OsStr::new("ok"), bad]),
+        ("echo hi", vec![OsStr::new("ok"), bad]),
+    ] {
+        let o = StdCommand::new(env!("CARGO_BIN_EXE_oxsh"))
+            .arg("-c")
+            .arg(script)
+            .args(&args)
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "script={script:?} stderr: {err}");
+        assert_eq!(o.stdout, b"", "script={script:?}: no partial execution");
+        assert!(err.contains("not valid UTF-8"), "script={script:?}: {err}");
+        let n = args.iter().position(|a| *a == bad).unwrap() + 1;
+        assert!(
+            err.contains(&format!("positional argument ${n} is not valid UTF-8")),
+            "script={script:?}: {err}"
+        );
+    }
+}
 
-    // Subsequent valid UTF-8 positional arg ($2) remains intact.
-    let o2 = StdCommand::new(env!("CARGO_BIN_EXE_oxsh"))
-        .arg("-c")
-        .arg("echo \"$2\"")
-        .arg(bad)
-        .arg("ok")
+/// B1 (Advocate r1): a non-UTF-8 positional argument must never be rewritten
+/// to U+FFFD, or a command could act on a different file. With `caf\xe9`
+/// ("ORIGINAL-LATIN1") and `caf\xef\xbf\xbd` ("DECOY-FFFD") both present,
+/// `oxsh -c 'rm -- "$1"' caf\xe9` must exit 2 and delete neither.
+#[cfg(unix)]
+#[test]
+fn non_utf8_positional_arg_never_acts_on_the_lossy_decoy_file() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let original = work.path().join(OsStr::from_bytes(b"caf\xe9"));
+    let decoy = work.path().join("caf\u{FFFD}");
+    std::fs::write(&original, b"ORIGINAL-LATIN1").unwrap();
+    std::fs::write(&decoy, b"DECOY-FFFD").unwrap();
+
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .args(["-c", "rm -- \"$1\""])
+        .arg(OsStr::from_bytes(b"caf\xe9"))
         .env("HOME", home.path())
-        .stdin(Stdio::null())
+        .current_dir(work.path())
+        .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(o2.status.code(), Some(0), "stderr: {}", text(&o2.stderr));
-    assert_eq!(text(&o2.stdout), "ok\n");
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "stderr: {err}");
+    assert_eq!(o.stdout, b"");
+    assert!(
+        err.contains("positional argument $1 is not valid UTF-8"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(&original).ok().as_deref(),
+        Some(b"ORIGINAL-LATIN1".as_slice()),
+        "caf\\xe9 must be untouched"
+    );
+    assert_eq!(
+        std::fs::read(&decoy).ok().as_deref(),
+        Some(b"DECOY-FFFD".as_slice()),
+        "the U+FFFD decoy must be untouched"
+    );
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 2);
+
+    // Sanity: the same command with the UTF-8 decoy name does remove it, so
+    // the assertions above are not vacuous.
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .args(["-c", "rm -- \"$1\"", "caf\u{FFFD}"])
+        .env("HOME", home.path())
+        .current_dir(work.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(!decoy.exists());
+    assert!(original.exists());
+}
+
+/// Validator r1 M3: an action flag followed by a non-UTF-8 extra argument is
+/// a usage error (exit 2) and changes nothing.
+#[cfg(unix)]
+#[test]
+fn action_flag_with_non_utf8_extra_arg_exits_2_and_changes_nothing() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let bad = OsStr::from_bytes(b"caf\xe9");
+    for flag in ["--init", "--import-zsh"] {
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".zshrc"), "alias ll='ls -la'\n").unwrap();
+        let list = |d: &std::path::Path| -> Vec<Vec<u8>> {
+            let mut v: Vec<Vec<u8>> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            v.sort();
+            v
+        };
+        let (home_before, xdg_before) = (list(home.path()), list(xdg.path()));
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_oxsh"))
+            .arg(flag)
+            .arg(bad)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(home.path())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let err = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{flag}: {err}");
+        assert!(err.contains("nothing was changed"), "{flag}: {err}");
+        assert!(
+            err.contains(flag) || err.contains("--import-zsh accepts only"),
+            "{flag}: {err}"
+        );
+        assert_eq!(list(home.path()), home_before, "{flag}: HOME changed");
+        assert_eq!(
+            list(xdg.path()),
+            xdg_before,
+            "{flag}: XDG_CONFIG_HOME changed"
+        );
+        assert!(!home.path().join(".oxshrc").exists(), "{flag}");
+        assert!(
+            !home.path().join(".oxshrc-from-zsh.toml").exists(),
+            "{flag}"
+        );
+    }
 }
 
 #[cfg(unix)]
