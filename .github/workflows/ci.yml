@@ -3,8 +3,16 @@
 # What this workflow claims, and what it does not:
 # - Linux (ubuntu-latest): build, test, and Clippy are intended to be
 #   required. They are not enforced by branch protection yet (that is an
-#   owner setting). The merge gate is: all four jobs green on the exact
+#   owner setting). The merge gate is: all five jobs green on the exact
 #   head commit, or on the merge commit of this PR into main.
+# - Linux release artifact (release-artifact-linux, ubuntu-latest): builds
+#   `cargo build --release --locked`, smoke-tests the binary (--version,
+#   -c 'echo ok', --help), and uploads it with SHA256SUMS and BUILD_INFO.txt
+#   as the GitHub Actions artifact `oxsh-linux-x86_64`. This is NOT a GitHub
+#   Release and not an official or supported download: it is a test build,
+#   Linux x86_64 glibc only, built on ubuntu-latest, and it expires after 14
+#   days. Downloading Actions artifacts requires being signed in to GitHub.
+#   No Release, tag, or package is created; permissions stay contents: read.
 # - macOS: check-only (`cargo check` type-checks all targets; no codegen,
 #   linking, or tests). Verified on GitHub Actions (runs 45323378507 and
 #   45324753024, macos-latest, rustc 1.100.0). Functional tests are not
@@ -27,9 +35,10 @@
 #   release can turn this job red with no oxsh code change. That reflects
 #   real lint state; fix those failures in a dedicated PR.
 #
-# Actions: first-party actions/checkout, pinned to the v7.0.1 SHA, and the
-# widely used third-party dtolnay/rust-toolchain (not official GitHub or
-# Rust-project infrastructure), pinned to a master SHA with an explicit
+# Actions: first-party actions/checkout and actions/upload-artifact, pinned
+# to exact release SHAs (v7.0.1 and v7.0.2), and the widely used third-party
+# dtolnay/rust-toolchain (not official GitHub or Rust-project
+# infrastructure), pinned to a master SHA with an explicit
 # `toolchain:` input (not the mutable @stable / @1.88.0 branches).
 # Permissions are contents: read only. No paid services; this repository
 # is public, so GitHub-hosted runners are free.
@@ -125,3 +134,60 @@ jobs:
           toolchain: stable
       - name: Check
         run: cargo check --locked --all-targets
+
+  release-artifact-linux:
+    name: Linux release artifact (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Inherits permissions: contents: read. Uploading an Actions artifact
+    # needs no extra permission, and this job creates no Release or tag.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Smoke-test the release binary
+        run: |
+          set -euo pipefail
+          version=$(./target/release/oxsh --version)
+          echo "$version"
+          case "$version" in "oxsh "*) ;; *) echo "unexpected --version output"; exit 1 ;; esac
+          out=$(./target/release/oxsh -c 'echo ok')
+          echo "$out"
+          test "$out" = "ok"
+          ./target/release/oxsh --help > /dev/null
+      # A CI test build, not a Release: the artifact expires after 14 days.
+      - name: Package the artifact
+        run: |
+          set -euo pipefail
+          rm -rf dist-artifact
+          mkdir dist-artifact
+          install -m 0755 target/release/oxsh dist-artifact/oxsh
+          cd dist-artifact
+          sha256sum oxsh > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          # Outside the block below: a failing command substitution inside
+          # `{ ... }` would not stop the step.
+          commit=$(git rev-parse HEAD)
+          {
+            echo "oxsh Linux x86_64 CI test build (not a release)"
+            echo "commit: $commit"
+            echo "github_sha: ${GITHUB_SHA:-unknown}"
+            echo "target: x86_64-unknown-linux-gnu"
+            echo "rustc: $(rustc --version)"
+            echo "file: $(file oxsh)"
+            echo "ldd:"
+            ldd oxsh | sed 's/^/  /'
+          } > BUILD_INFO.txt
+          cat BUILD_INFO.txt
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxsh-linux-x86_64
+          path: dist-artifact/
+          retention-days: 14
+          if-no-files-found: error

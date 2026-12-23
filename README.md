@@ -134,6 +134,8 @@ git clone https://github.com/xhon4/oxsh.git && cd oxsh
 ./install.sh
 ```
 
+CI runs also attach a Linux x86_64 test build of `oxsh` as a GitHub Actions artifact (`oxsh-linux-x86_64`, with `SHA256SUMS` and `BUILD_INFO.txt`). It is not an official release: it is built on `ubuntu-latest`, expires after 14 days, and downloading it requires being signed in to GitHub. `cargo install` and `install.sh` above remain the install paths.
+
 ### 2. Create the config and try it
 
 ```bash
