@@ -609,6 +609,7 @@ impl Shell {
                         eprintln!(
                             "oxsh: terminal sent an invalid ESC[6n reply; switching to basic line editing"
                         );
+                        executor::clear_interrupted();
                         basic_reader = Some(crate::cpr::BasicLineReader::new(true));
                         continue 'mainloop;
                     }
@@ -642,6 +643,7 @@ impl Shell {
                         );
                         // Arm one-shot removal of a late CPR reply at the start
                         // of the first fallback line.
+                        executor::clear_interrupted();
                         basic_reader = Some(crate::cpr::BasicLineReader::new(true));
                         continue 'mainloop;
                     }
@@ -692,6 +694,7 @@ impl Shell {
         // killing a `$(...)`) leaves `$?` = 130.
         if executor::was_interrupted() {
             self.last_exit_code = 130;
+            executor::clear_interrupted();
         }
 
         match history {

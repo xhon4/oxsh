@@ -103,57 +103,83 @@ impl BasicLineReader {
     /// `poll(2)` is never restarted by `SA_RESTART` (signal(7)), whereas the
     /// interactive SIGINT handler installed with `signal(2)` uses `SA_RESTART`,
     /// so a blocking `read(2)` would silently restart after Ctrl-C and never
-    /// report `EINTR`. A cooked-mode `read(2)` on a ready terminal returns the
-    /// available bytes without blocking, so the window between `poll` and
-    /// `read` cannot block.
+    /// report `EINTR`. Because Ctrl-C in cooked mode also flushes the kernel
+    /// tty input queue (unless `NOFLSH` is set), a `read(2)` issued right after
+    /// `poll(2)` reported readiness could otherwise block in the kernel tty
+    /// driver if Ctrl-C arrived in that window. Setting `O_NONBLOCK` only for
+    /// the `read(2)` call (and restoring the original flags immediately via a
+    /// drop guard) plus checking `was_interrupted()` around `poll` and `read`
+    /// ensures Ctrl-C is never lost.
     pub fn read_line_stdio(&mut self, prompt: &str) -> io::Result<BasicSignal> {
         let mut stdout = io::stdout();
-        self.write_prompt(&mut stdout, prompt);
-
         #[cfg(unix)]
         {
-            loop {
-                if let Some(line) = self.take_pending_line() {
-                    return Ok(BasicSignal::Line(line));
-                }
-                match poll_stdin() {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        if crate::executor::was_interrupted() {
-                            return Ok(self.ctrl_c(&mut stdout));
-                        }
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-                let mut chunk = [0u8; 512];
-                // SAFETY: `chunk` is a valid writable buffer of `chunk.len()` bytes.
-                let n = unsafe {
-                    read(
-                        0,
-                        chunk.as_mut_ptr().cast::<std::ffi::c_void>(),
-                        chunk.len(),
-                    )
-                };
-                if n == 0 {
-                    return Ok(self.eof());
-                }
-                if n < 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        if crate::executor::was_interrupted() {
-                            return Ok(self.ctrl_c(&mut stdout));
-                        }
-                        continue;
-                    }
-                    return Err(e);
-                }
-                self.pending.extend_from_slice(&chunk[..n as usize]);
-            }
+            self.read_line_unix_with(
+                &mut stdout,
+                prompt,
+                poll_stdin,
+                |buf| read_nonblocking(0, buf),
+                crate::executor::was_interrupted,
+            )
         }
         #[cfg(not(unix))]
         {
+            self.write_prompt(&mut stdout, prompt);
             self.read_line_from(&mut io::stdin(), &mut stdout, "")
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_line_unix_with<W, P, R, I>(
+        &mut self,
+        writer: &mut W,
+        prompt: &str,
+        mut poll_fn: P,
+        mut read_fn: R,
+        mut was_interrupted: I,
+    ) -> io::Result<BasicSignal>
+    where
+        W: Write,
+        P: FnMut() -> io::Result<()>,
+        R: FnMut(&mut [u8]) -> io::Result<usize>,
+        I: FnMut() -> bool,
+    {
+        self.write_prompt(writer, prompt);
+        loop {
+            if was_interrupted() {
+                return Ok(self.ctrl_c(writer));
+            }
+            if let Some(line) = self.take_pending_line() {
+                return Ok(BasicSignal::Line(line));
+            }
+            match poll_fn() {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if was_interrupted() {
+                        return Ok(self.ctrl_c(writer));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if was_interrupted() {
+                return Ok(self.ctrl_c(writer));
+            }
+            let mut chunk = [0u8; 512];
+            match read_fn(&mut chunk) {
+                Ok(0) => return Ok(self.eof()),
+                Ok(n) => self.pending.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    if was_interrupted() {
+                        return Ok(self.ctrl_c(writer));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -230,6 +256,60 @@ impl BasicLineReader {
 unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
     fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+
+#[cfg(unix)]
+const F_GETFL: i32 = 3;
+#[cfg(unix)]
+const F_SETFL: i32 = 4;
+#[cfg(all(unix, target_os = "linux"))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NONBLOCK: i32 = 0x0004;
+
+/// Restore file descriptor status flags when dropped.
+#[cfg(unix)]
+struct RestoreFdFlags {
+    fd: i32,
+    flags: i32,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreFdFlags {
+    fn drop(&mut self) {
+        // SAFETY: restoring previously read status flags on an open fd.
+        unsafe {
+            let _ = fcntl(self.fd, F_SETFL, self.flags);
+        }
+    }
+}
+
+/// Perform a single non-blocking `read(2)` on `fd`, restoring its original
+/// `O_NONBLOCK` status flag before returning.
+#[cfg(unix)]
+fn read_nonblocking(fd: i32, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `F_GETFL` takes no variadic argument.
+    let old_flags = unsafe { fcntl(fd, F_GETFL) };
+    let _guard = if old_flags >= 0 && (old_flags & O_NONBLOCK) == 0 {
+        // SAFETY: `F_SETFL` takes a single `c_int` flags argument.
+        if unsafe { fcntl(fd, F_SETFL, old_flags | O_NONBLOCK) } == 0 {
+            Some(RestoreFdFlags {
+                fd,
+                flags: old_flags,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+    let n = unsafe { read(fd, buf.as_mut_ptr().cast::<std::ffi::c_void>(), buf.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as usize)
 }
 
 #[cfg(unix)]
@@ -367,5 +447,98 @@ mod tests {
             "I/O error: The cursor position could not be read within a normal duration"
         ));
         assert!(!is_cpr_error_message("I/O error: something else"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_in_poll_to_read_window_returns_ctrl_c_and_clears_pending() {
+        // Models the tty race where poll(2) reports readiness (e.g. after Ctrl-D
+        // flushed a partial line), then Ctrl-C arrives before read(2), causing
+        // the kernel line discipline to flush the tty queue and set SIGINT so
+        // non-blocking read(2) returns WouldBlock.
+        let mut r = BasicLineReader::new(false);
+        r.pending.extend_from_slice(b"touch marker");
+        let mut out = Vec::new();
+        let interrupted = std::cell::Cell::new(false);
+        let mut poll_calls = 0;
+        let sig = r
+            .read_line_unix_with(
+                &mut out,
+                "oxsh> ",
+                || {
+                    poll_calls += 1;
+                    Ok(())
+                },
+                |_buf| {
+                    // Ctrl-C lands right after poll returned ready and flushes
+                    // the tty buffer before read(2) can copy any bytes.
+                    interrupted.set(true);
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                },
+                || interrupted.get(),
+            )
+            .unwrap();
+        assert_eq!(sig, BasicSignal::CtrlC);
+        assert_eq!(poll_calls, 1);
+        assert!(r.pending.is_empty(), "pending partial line must be cleared");
+        assert_eq!(out, b"oxsh> \n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_after_partial_read_returns_ctrl_c_without_blocking_in_poll() {
+        // Models SIGINT arriving right after read(2) returned an unterminated
+        // partial chunk and before the next poll(2) call.
+        let mut r = BasicLineReader::new(false);
+        let mut out = Vec::new();
+        let interrupted = std::cell::Cell::new(false);
+        let mut poll_calls = 0;
+        let sig = r
+            .read_line_unix_with(
+                &mut out,
+                "oxsh> ",
+                || {
+                    poll_calls += 1;
+                    assert_eq!(poll_calls, 1, "must not re-enter poll after SIGINT");
+                    Ok(())
+                },
+                |buf| {
+                    let msg = b"touch marker";
+                    buf[..msg.len()].copy_from_slice(msg);
+                    interrupted.set(true);
+                    Ok(msg.len())
+                },
+                || interrupted.get(),
+            )
+            .unwrap();
+        assert_eq!(sig, BasicSignal::CtrlC);
+        assert_eq!(poll_calls, 1);
+        assert!(r.pending.is_empty(), "pending partial line must be cleared");
+        assert_eq!(out, b"oxsh> \n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_nonblocking_returns_wouldblock_on_empty_pipe_and_restores_flags() {
+        unsafe extern "C" {
+            fn pipe(fds: *mut i32) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        let before = unsafe { fcntl(fds[0], F_GETFL) };
+        assert!(before >= 0 && (before & O_NONBLOCK) == 0);
+
+        let mut buf = [0u8; 16];
+        let err = read_nonblocking(fds[0], &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        let after = unsafe { fcntl(fds[0], F_GETFL) };
+        assert_eq!(after, before, "O_NONBLOCK must be restored after read");
+
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
     }
 }
