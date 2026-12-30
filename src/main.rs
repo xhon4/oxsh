@@ -25,6 +25,7 @@ mod builtins;
 mod cli;
 mod completer;
 mod config;
+mod cpr;
 mod context;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod doctor;
@@ -352,7 +353,7 @@ fn main() {
     let mut shell = shell::Shell::new(config, line_editor);
     // Provide pre-scanned command list so typo suggestions don't re-scan PATH
     shell.seed_known_commands(commands);
-    shell.run();
+    std::process::exit(shell.run());
 }
 
 /// Collect all executable names from PATH for completion.

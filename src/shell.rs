@@ -454,6 +454,47 @@ pub struct Shell {
     max_iterations: usize,
 }
 
+/// Call `reedline::read_line`, catching only crossterm's zero-CPR panic and
+/// suppressing its default panic message (other panics are reported normally).
+fn read_line_catching_zero_cpr(
+    editor: &mut Reedline,
+    prompt: &OxshPrompt,
+) -> std::thread::Result<std::io::Result<Signal>> {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        if !is_zero_cpr_panic(info.payload()) {
+            eprintln!("{info}");
+        }
+    }));
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| editor.read_line(prompt)));
+    std::panic::set_hook(previous);
+    read
+}
+
+/// True for the crossterm panic caused by a CPR reply with row/column 0.
+fn is_zero_cpr_panic(payload: &(dyn std::any::Any + Send)) -> bool {
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    msg == Some("attempt to subtract with overflow")
+}
+
+/// Which interactive reader produced a line (decides how history is recorded).
+#[derive(Clone, Copy)]
+enum HistoryMode {
+    Reedline,
+    Fallback,
+}
+
+/// Outcome of handling one interactive line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineOutcome {
+    Continue,
+    Interrupted,
+    Exit,
+}
+
 impl Shell {
     pub fn new(config: Config, line_editor: Reedline) -> Self {
         let cwd = std::env::current_dir().ok();
@@ -493,7 +534,18 @@ impl Shell {
         self.known_commands = commands;
     }
 
-    pub fn run(&mut self) {
+    pub fn run(&mut self) -> i32 {
+        use std::io::IsTerminal;
+
+        // 0 ms fast path: `TERM=dumb` or non-terminal stdout never use
+        // `reedline` (which would emit `ESC[6n]`). Other TTYs start in
+        // `reedline` and downgrade permanently if it reports a CPR timeout.
+        let mut basic_reader = if crate::cpr::start_in_basic_mode() {
+            Some(crate::cpr::BasicLineReader::new(false))
+        } else {
+            None
+        };
+
         'mainloop: loop {
             // Re-detect context only if CWD changed
             let current_cwd = std::env::current_dir().ok();
@@ -522,6 +574,40 @@ impl Shell {
                 self.last_cwd = current_cwd;
             }
 
+            if let Some(ref mut basic) = basic_reader {
+                match basic.read_line_stdio("oxsh> ") {
+                    Ok(crate::cpr::BasicSignal::Line(line)) => {
+                        match self.process_interactive_line(&line, HistoryMode::Fallback) {
+                            LineOutcome::Exit => break 'mainloop,
+                            LineOutcome::Interrupted => basic.discard_pending(),
+                            LineOutcome::Continue => {}
+                        }
+                    }
+                    Ok(crate::cpr::BasicSignal::CtrlC) => {
+                        executor::clear_interrupted();
+                        self.last_exit_code = 130;
+                        self.cmd_duration_ms = 0;
+                    }
+                    Ok(crate::cpr::BasicSignal::Eof) => {
+                        break 'mainloop;
+                    }
+                    Err(e) => {
+                        eprintln!("oxsh: input error: {e}");
+                        return 1;
+                    }
+                }
+                continue;
+            }
+
+            // Consume any SIGINT that arrived after the previous line finished
+            // (e.g. during history sync) and before reedline enters raw mode:
+            // reflect `$? = 130` in the prompt and avoid spuriously cancelling
+            // the next line the user submits.
+            if executor::take_interrupted() {
+                self.last_exit_code = 130;
+                self.cmd_duration_ms = 0;
+            }
+
             let prompt = OxshPrompt::with_context(
                 self.last_exit_code,
                 self.cmd_duration_ms,
@@ -529,45 +615,38 @@ impl Shell {
                 &self.config.prompt,
             );
 
-            match self.line_editor.read_line(&prompt) {
+            // crossterm 0.29 panics ("attempt to subtract with overflow") when a
+            // terminal answers `ESC[6n]` with row or column 0 (`ESC[0;0R`).
+            // Treat that malformed answer like a missing one: restore cooked
+            // mode and fall back instead of aborting the session.
+            let read = read_line_catching_zero_cpr(&mut self.line_editor, &prompt);
+            let read = match read {
+                Ok(r) => r,
+                Err(payload) if is_zero_cpr_panic(payload.as_ref()) => {
+                    if std::io::stdin().is_terminal() {
+                        let _ = crossterm::terminal::disable_raw_mode();
+                        eprintln!(
+                            "oxsh: terminal sent an invalid ESC[6n reply; switching to basic line editing"
+                        );
+                        executor::clear_interrupted();
+                        basic_reader = Some(crate::cpr::BasicLineReader::new(true));
+                        continue 'mainloop;
+                    }
+                    std::panic::resume_unwind(payload);
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            match read {
                 Ok(Signal::Success(line)) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    // History expansion: !! and !$ — only outside quotes (L3).
-                    let input = if has_unquoted_bang(trimmed) {
-                        if self.last_command.is_empty() {
-                            eprintln!("oxsh: no previous command");
-                            continue;
-                        }
-                        let last_arg = self.last_command
-                            .split_whitespace()
-                            .last()
-                            .unwrap_or("")
-                            .to_string();
-                        expand_bang_history(trimmed, &self.last_command, &last_arg)
-                    } else {
-                        trimmed.to_string()
-                    };
-                    self.last_command = input.clone();
-
-                    executor::clear_interrupted();
-                    if self.handle_input(&input) {
+                    if matches!(
+                        self.process_interactive_line(&line, HistoryMode::Reedline),
+                        LineOutcome::Exit
+                    ) {
                         break 'mainloop;
-                    }
-                    // A Ctrl-C anywhere on the line (even one whose only effect was
-                    // killing a `$(...)`) leaves `$?` = 130.
-                    if executor::was_interrupted() {
-                        self.last_exit_code = 130;
-                    }
-
-                    if let Err(e) = self.line_editor.sync_history() {
-                        eprintln!("oxsh: history sync error: {e}");
                     }
                 }
                 Ok(Signal::CtrlC) => {
+                    executor::clear_interrupted();
                     self.last_exit_code = 130;
                     self.cmd_duration_ms = 0;
                 }
@@ -579,10 +658,112 @@ impl Shell {
                 }
                 Ok(_) => {}
                 Err(e) => {
+                    if crate::cpr::is_cpr_error_message(&e.to_string())
+                        && std::io::stdin().is_terminal()
+                    {
+                        eprintln!(
+                            "oxsh: terminal did not answer ESC[6n]; switching to basic line editing"
+                        );
+                        // Arm one-shot removal of a late CPR reply at the start
+                        // of the first fallback line.
+                        executor::clear_interrupted();
+                        basic_reader = Some(crate::cpr::BasicLineReader::new(true));
+                        continue 'mainloop;
+                    }
                     eprintln!("oxsh: input error: {e}");
-                    break;
+                    return 1;
                 }
             }
+        }
+
+        if builtins::is_exit_signal(self.last_exit_code) {
+            builtins::exit_code_from_signal(self.last_exit_code)
+        } else {
+            self.last_exit_code
+        }
+    }
+
+    /// Execute one interactive line (shared between reedline and basic fallback mode).
+    ///
+    /// Semantics for a Ctrl-C arriving after the reader returned `line`:
+    /// - If SIGINT is already pending on entry, `line` is cancelled without
+    ///   running, `$?` becomes 130, and the flag is consumed atomically so the
+    ///   next prompt is not spuriously cancelled.
+    /// - If SIGINT arrives during execution, `handle_input` aborts the rest of
+    ///   the line and the exit `take_interrupted()` guarantees `$?` = 130 even
+    ///   when a fast command exited 0 right as SIGINT arrived.
+    fn process_interactive_line(&mut self, line: &str, history: HistoryMode) -> LineOutcome {
+        if executor::take_interrupted() {
+            self.last_exit_code = 130;
+            self.cmd_duration_ms = 0;
+            return LineOutcome::Interrupted;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return LineOutcome::Continue;
+        }
+
+        // History expansion: !! and !$ — only outside quotes (L3).
+        let input = if has_unquoted_bang(trimmed) {
+            if self.last_command.is_empty() {
+                eprintln!("oxsh: no previous command");
+                if executor::take_interrupted() {
+                    self.last_exit_code = 130;
+                    self.cmd_duration_ms = 0;
+                    return LineOutcome::Interrupted;
+                }
+                return LineOutcome::Continue;
+            }
+            let last_arg = self
+                .last_command
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .to_string();
+            expand_bang_history(trimmed, &self.last_command, &last_arg)
+        } else {
+            trimmed.to_string()
+        };
+        self.last_command = input.clone();
+
+        // Do not clear `INTERRUPTED` before execution: any SIGINT arriving
+        // after the entry check above must interrupt `handle_input` and leave
+        // `$?` = 130.
+        if self.handle_input(&input) {
+            return LineOutcome::Exit;
+        }
+        // A Ctrl-C anywhere on the line (even one whose only effect was
+        // killing a `$(...)` or arriving right as a fast command exited)
+        // leaves `$?` = 130 and is consumed atomically.
+        let interrupted = executor::take_interrupted();
+        if interrupted {
+            self.last_exit_code = 130;
+        }
+
+        match history {
+            // `reedline` already saved the submitted line to its history.
+            HistoryMode::Reedline => {
+                if let Err(e) = self.line_editor.sync_history() {
+                    eprintln!("oxsh: history sync error: {e}");
+                }
+            }
+            // Fallback mode bypasses `reedline`, so record the line in the same
+            // history backend (same file, same dedup/exclusion rules) and sync.
+            HistoryMode::Fallback => {
+                if !line.starts_with(' ') && !line.trim().is_empty() {
+                    let item = reedline::HistoryItem::from_command_line(line);
+                    let _ = self.line_editor.history_mut().save(item);
+                }
+                if let Err(e) = self.line_editor.sync_history() {
+                    eprintln!("oxsh: history sync error: {e}");
+                }
+            }
+        }
+        if interrupted {
+            LineOutcome::Interrupted
+        } else {
+            LineOutcome::Continue
         }
     }
 
@@ -1313,5 +1494,45 @@ mod tests {
     #[test]
     fn expansion_words_are_not_alias_names() {
         assert_eq!(resolve("$X y", &aliases(&[("$X", "boom")])), ["$X", "y"]);
+    }
+
+    static INTERRUPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn pending_sigint_before_process_interactive_line_is_not_lost() {
+        let _guard = INTERRUPT_TEST_LOCK.lock().unwrap();
+        executor::clear_interrupted();
+
+        // Atomic take consumes the flag once.
+        executor::set_interrupted_for_test();
+        assert!(executor::take_interrupted());
+        assert!(!executor::take_interrupted());
+        assert!(!executor::was_interrupted());
+
+        for mode in [HistoryMode::Fallback, HistoryMode::Reedline] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("should_not_exist");
+            let mut sh = Shell::new(Config::default(), Reedline::create());
+
+            // Simulate SIGINT arriving after read_line returned a line and
+            // before process_interactive_line executes it.
+            executor::set_interrupted_for_test();
+            let outcome = sh.process_interactive_line(
+                &format!("touch {}", marker.display()),
+                mode,
+            );
+            assert_eq!(outcome, LineOutcome::Interrupted);
+            assert_eq!(sh.last_exit_code, 130);
+            assert!(!marker.exists(), "cancelled line must not execute");
+            assert!(
+                !executor::was_interrupted(),
+                "interrupt flag must be consumed so later lines are not cancelled"
+            );
+
+            // Next line must run normally without spurious cancellation.
+            let next = sh.process_interactive_line("true", mode);
+            assert_eq!(next, LineOutcome::Continue);
+            assert_eq!(sh.last_exit_code, 0);
+        }
     }
 }
