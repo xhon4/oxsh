@@ -454,6 +454,39 @@ pub struct Shell {
     max_iterations: usize,
 }
 
+/// Call `reedline::read_line`, catching only crossterm's zero-CPR panic and
+/// suppressing its default panic message (other panics are reported normally).
+fn read_line_catching_zero_cpr(
+    editor: &mut Reedline,
+    prompt: &OxshPrompt,
+) -> std::thread::Result<std::io::Result<Signal>> {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        if !is_zero_cpr_panic(info.payload()) {
+            eprintln!("{info}");
+        }
+    }));
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| editor.read_line(prompt)));
+    std::panic::set_hook(previous);
+    read
+}
+
+/// True for the crossterm panic caused by a CPR reply with row/column 0.
+fn is_zero_cpr_panic(payload: &(dyn std::any::Any + Send)) -> bool {
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    msg == Some("attempt to subtract with overflow")
+}
+
+/// Which interactive reader produced a line (decides how history is recorded).
+#[derive(Clone, Copy)]
+enum HistoryMode {
+    Reedline,
+    Fallback,
+}
+
 impl Shell {
     pub fn new(config: Config, line_editor: Reedline) -> Self {
         let cwd = std::env::current_dir().ok();
@@ -496,31 +529,13 @@ impl Shell {
     pub fn run(&mut self) -> i32 {
         use std::io::IsTerminal;
 
-        let mut basic_reader = match crate::cpr::probe_cpr_stdio() {
-            crate::cpr::CprProbeOutcome::Supported { pretyped } => {
-                if !pretyped.is_empty() {
-                    let (lines, partial) = crate::cpr::split_pretyped(&pretyped);
-                    for line in lines {
-                        if self.process_interactive_line(&line, true) {
-                            return if builtins::is_exit_signal(self.last_exit_code) {
-                                builtins::exit_code_from_signal(self.last_exit_code)
-                            } else {
-                                self.last_exit_code
-                            };
-                        }
-                    }
-                    if !partial.is_empty() {
-                        self.line_editor
-                            .run_edit_commands(&[reedline::EditCommand::InsertString(partial)]);
-                    }
-                }
-                None
-            }
-            crate::cpr::CprProbeOutcome::NotATty => None,
-            crate::cpr::CprProbeOutcome::Unsupported {
-                pending_input,
-                probe_sent,
-            } => Some(crate::cpr::BasicLineReader::new(pending_input, probe_sent)),
+        // 0 ms fast path: `TERM=dumb` or non-terminal stdout never use
+        // `reedline` (which would emit `ESC[6n]`). Other TTYs start in
+        // `reedline` and downgrade permanently if it reports a CPR timeout.
+        let mut basic_reader = if crate::cpr::start_in_basic_mode() {
+            Some(crate::cpr::BasicLineReader::new(false))
+        } else {
+            None
         };
 
         'mainloop: loop {
@@ -554,7 +569,7 @@ impl Shell {
             if let Some(ref mut basic) = basic_reader {
                 match basic.read_line_stdio("oxsh> ") {
                     Ok(crate::cpr::BasicSignal::Line(line)) => {
-                        if self.process_interactive_line(&line, false) {
+                        if self.process_interactive_line(&line, HistoryMode::Fallback) {
                             break 'mainloop;
                         }
                     }
@@ -581,9 +596,29 @@ impl Shell {
                 &self.config.prompt,
             );
 
-            match self.line_editor.read_line(&prompt) {
+            // crossterm 0.29 panics ("attempt to subtract with overflow") when a
+            // terminal answers `ESC[6n]` with row or column 0 (`ESC[0;0R`).
+            // Treat that malformed answer like a missing one: restore cooked
+            // mode and fall back instead of aborting the session.
+            let read = read_line_catching_zero_cpr(&mut self.line_editor, &prompt);
+            let read = match read {
+                Ok(r) => r,
+                Err(payload) if is_zero_cpr_panic(payload.as_ref()) => {
+                    if std::io::stdin().is_terminal() {
+                        let _ = crossterm::terminal::disable_raw_mode();
+                        eprintln!(
+                            "oxsh: terminal sent an invalid ESC[6n reply; switching to basic line editing"
+                        );
+                        basic_reader = Some(crate::cpr::BasicLineReader::new(true));
+                        continue 'mainloop;
+                    }
+                    std::panic::resume_unwind(payload);
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            match read {
                 Ok(Signal::Success(line)) => {
-                    if self.process_interactive_line(&line, true) {
+                    if self.process_interactive_line(&line, HistoryMode::Reedline) {
                         break 'mainloop;
                     }
                 }
@@ -599,8 +634,15 @@ impl Shell {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    if crate::cpr::is_cpr_error(&e) && std::io::stdin().is_terminal() {
-                        basic_reader = Some(crate::cpr::BasicLineReader::new(Vec::new(), true));
+                    if crate::cpr::is_cpr_error_message(&e.to_string())
+                        && std::io::stdin().is_terminal()
+                    {
+                        eprintln!(
+                            "oxsh: terminal did not answer ESC[6n]; switching to basic line editing"
+                        );
+                        // Arm one-shot removal of a late CPR reply at the start
+                        // of the first fallback line.
+                        basic_reader = Some(crate::cpr::BasicLineReader::new(true));
                         continue 'mainloop;
                     }
                     eprintln!("oxsh: input error: {e}");
@@ -618,7 +660,7 @@ impl Shell {
 
     /// Execute one interactive line (shared between reedline and basic fallback mode).
     /// Returns true if the shell should exit.
-    fn process_interactive_line(&mut self, line: &str, sync_history: bool) -> bool {
+    fn process_interactive_line(&mut self, line: &str, history: HistoryMode) -> bool {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return false;
@@ -652,8 +694,24 @@ impl Shell {
             self.last_exit_code = 130;
         }
 
-        if sync_history && let Err(e) = self.line_editor.sync_history() {
-            eprintln!("oxsh: history sync error: {e}");
+        match history {
+            // `reedline` already saved the submitted line to its history.
+            HistoryMode::Reedline => {
+                if let Err(e) = self.line_editor.sync_history() {
+                    eprintln!("oxsh: history sync error: {e}");
+                }
+            }
+            // Fallback mode bypasses `reedline`, so record the line in the same
+            // history backend (same file, same dedup/exclusion rules) and sync.
+            HistoryMode::Fallback => {
+                if !line.starts_with(' ') && !line.trim().is_empty() {
+                    let item = reedline::HistoryItem::from_command_line(line);
+                    let _ = self.line_editor.history_mut().save(item);
+                }
+                if let Err(e) = self.line_editor.sync_history() {
+                    eprintln!("oxsh: history sync error: {e}");
+                }
+            }
         }
         false
     }

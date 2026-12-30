@@ -1,5 +1,8 @@
 //! PTY integration tests for issue #48: interactive `oxsh` must not exit when
 //! the terminal does not answer `ESC[6n]` (Cursor Position Report).
+//!
+//! Every wait is a poll on observed output with a generous deadline; no fixed
+//! sleep is used for correctness.
 #![cfg(target_os = "linux")]
 
 use std::fs::File;
@@ -22,6 +25,7 @@ unsafe extern "C" {
 const O_RDWR: i32 = 0o2;
 const O_NOCTTY: i32 = 0o400;
 const TIOCSCTTY: u64 = 0x540E;
+const LONG: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
 enum CprMode {
@@ -29,21 +33,23 @@ enum CprMode {
     Silent,
     /// Answer every ESC[6n] immediately with ESC[1;1R (normal terminal).
     Answer,
-    /// Answer ESC[6n] only after `delay` (arrives after the probe has timed out).
-    Late(Duration),
-    /// Send garbage bytes instead of a valid CPR reply.
+    /// Answer the first ESC[6n] with a malformed reply (`ESC[0;0R`) plus garbage.
     Garbage,
+    /// Answer the first ESC[6n] with a DA1 reply followed by a valid CPR.
+    Da1ThenAnswer,
+    /// Answer the first ESC[6n] with ESC[1;1R only after `delay` (late reply).
+    Late(Duration),
 }
 
 struct PtySession {
     child: Child,
     master: File,
     output: Arc<Mutex<Vec<u8>>>,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 impl PtySession {
-    fn start(mode: CprMode, term: &str, timeout_ms: Option<&str>) -> PtySession {
+    fn start(mode: CprMode, term: &str) -> PtySession {
         let home = tempfile::tempdir().expect("temp HOME");
         // SAFETY: standard POSIX PTY setup; every return value is checked.
         let (master_fd, slave_path) = unsafe {
@@ -76,9 +82,6 @@ impl PtySession {
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
-        if let Some(ms) = timeout_ms {
-            cmd.env("OXSH_CPR_TIMEOUT_MS", ms);
-        }
         // SAFETY: setsid and ioctl are async-signal-safe.
         unsafe {
             cmd.pre_exec(|| {
@@ -99,30 +102,39 @@ impl PtySession {
 
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            let mut seen_queries = 0usize;
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 let queries = buf[..n].windows(4).filter(|w| w == b"\x1b[6n").count();
-                if queries > 0 {
+                for _ in 0..queries {
+                    seen_queries += 1;
+                    let mut w = responder.try_clone().unwrap();
                     match mode {
                         CprMode::Silent => {}
                         CprMode::Answer => {
-                            let mut w = responder.try_clone().unwrap();
-                            for _ in 0..queries {
+                            let _ = w.write_all(b"\x1b[1;1R");
+                        }
+                        CprMode::Garbage => {
+                            if seen_queries == 1 {
+                                let _ = w.write_all(b"\x1b[0;0R\x1b[bad");
+                            }
+                        }
+                        CprMode::Da1ThenAnswer => {
+                            if seen_queries == 1 {
+                                let _ = w.write_all(b"\x1b[?1;2c\x1b[1;1R");
+                            } else {
                                 let _ = w.write_all(b"\x1b[1;1R");
                             }
                         }
-                        CprMode::Garbage => {
-                            let mut w = responder.try_clone().unwrap();
-                            let _ = w.write_all(b"\x1b[0;0R\x1b[bad");
-                        }
                         CprMode::Late(delay) => {
-                            let mut w = responder.try_clone().unwrap();
-                            std::thread::spawn(move || {
-                                std::thread::sleep(delay);
-                                let _ = w.write_all(b"\x1b[1;1R");
-                            });
+                            if seen_queries == 1 {
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(delay);
+                                    let _ = w.write_all(b"\x1b[1;1R");
+                                });
+                            }
                         }
                     }
                 }
@@ -134,7 +146,7 @@ impl PtySession {
             child,
             master,
             output,
-            _home: home,
+            home,
         }
     }
 
@@ -142,22 +154,45 @@ impl PtySession {
         self.master.write_all(bytes).expect("write to pty");
     }
 
-    fn wait_for(&self, needle: &str, timeout: Duration) {
+    fn output_bytes(&self) -> Vec<u8> {
+        self.output.lock().unwrap().clone()
+    }
+
+    fn output_text(&self) -> String {
+        String::from_utf8_lossy(&self.output_bytes()).into_owned()
+    }
+
+    fn count(&self, needle: &[u8]) -> usize {
+        self.output_bytes()
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
+    }
+
+    /// Wait until `needle` occurs at least `times` times in the output.
+    fn wait_for_count(&self, needle: &str, times: usize, timeout: Duration) {
         let start = Instant::now();
         loop {
-            {
-                let out = self.output.lock().unwrap();
-                if String::from_utf8_lossy(&out).contains(needle) {
-                    return;
-                }
+            if self.output_text().matches(needle).count() >= times {
+                return;
             }
             if start.elapsed() > timeout {
-                let out = self.output.lock().unwrap();
-                let tail = String::from_utf8_lossy(&out).to_string();
-                panic!("timed out waiting for {needle:?}; output={tail:?}");
+                panic!(
+                    "timed out waiting for {times}x {needle:?}; output={:?}",
+                    self.output_text()
+                );
             }
             std::thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    fn wait_for(&self, needle: &str, timeout: Duration) {
+        self.wait_for_count(needle, 1, timeout);
+    }
+
+    /// Wait until the reedline prompt has been drawn (it contains the cwd `~`).
+    fn wait_for_reedline_prompt(&self) {
+        self.wait_for("~ ", LONG);
     }
 
     fn wait_exit(&mut self, timeout: Duration) -> i32 {
@@ -167,16 +202,17 @@ impl PtySession {
                 return status.code().unwrap_or(-1);
             }
             if start.elapsed() > timeout {
-                let out = self.output.lock().unwrap();
-                let tail = String::from_utf8_lossy(&out).to_string();
-                panic!("timed out waiting for exit; output={tail:?}");
+                panic!(
+                    "timed out waiting for exit; output={:?}",
+                    self.output_text()
+                );
             }
             std::thread::sleep(Duration::from_millis(15));
         }
     }
 
-    fn output_text(&self) -> String {
-        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    fn marker(&self, name: &str) -> bool {
+        self.home.path().join(name).exists()
     }
 }
 
@@ -189,85 +225,208 @@ impl Drop for PtySession {
 
 #[test]
 fn non_answering_terminal_stays_alive_and_runs_commands() {
-    let mut sh = PtySession::start(CprMode::Silent, "xterm-256color", Some("80"));
-    sh.wait_for("oxsh> ", Duration::from_secs(3));
+    let mut sh = PtySession::start(CprMode::Silent, "xterm-256color");
+    sh.wait_for("oxsh> ", LONG);
     assert!(
         sh.child.try_wait().unwrap().is_none(),
         "oxsh exited prematurely on non-answering terminal"
     );
-
-    sh.send(b"echo CPR\"_\"OK\n");
-    sh.wait_for("CPR_OK", Duration::from_secs(3));
-
-    sh.send(b"exit 3\n");
-    let code = sh.wait_exit(Duration::from_secs(3));
-    assert_eq!(
-        code,
-        3,
-        "exit 3 should exit with status 3; out={:?}",
+    assert!(
+        sh.output_text().contains("switching to basic line editing"),
+        "expected fallback notice: {:?}",
         sh.output_text()
     );
+
+    sh.send(b"echo CPR\"_\"OK\n");
+    sh.wait_for("CPR_OK", LONG);
     assert!(
         !sh.output_text().contains("input error"),
         "unexpected input error: {:?}",
         sh.output_text()
     );
+    sh.send(b"exit 3\n");
+    assert_eq!(sh.wait_exit(LONG), 3, "out={:?}", sh.output_text());
 }
 
 #[test]
-fn term_dumb_skips_cpr_probe_entirely() {
-    let mut sh = PtySession::start(CprMode::Silent, "dumb", Some("500"));
-    sh.wait_for("oxsh> ", Duration::from_secs(2));
-    assert!(
-        !sh.output_text().contains("\x1b[6n"),
+fn term_dumb_uses_basic_reader_without_emitting_cpr_query() {
+    let mut sh = PtySession::start(CprMode::Silent, "dumb");
+    sh.wait_for("oxsh> ", LONG);
+    sh.send(b"echo DUMB\"_\"OK\n");
+    sh.wait_for("DUMB_OK", LONG);
+    sh.send(b"exit 5\n");
+    assert_eq!(sh.wait_exit(LONG), 5);
+    assert_eq!(
+        sh.count(b"\x1b[6n"),
+        0,
         "TERM=dumb must not emit ESC[6n]: {:?}",
         sh.output_text()
     );
-
-    sh.send(b"echo DUMB\"_\"OK\n");
-    sh.wait_for("DUMB_OK", Duration::from_secs(3));
-    sh.send(b"exit 5\n");
-    assert_eq!(sh.wait_exit(Duration::from_secs(3)), 5);
 }
 
 #[test]
-fn late_cpr_reply_is_absorbed_and_does_not_corrupt_command() {
-    // Probe times out at 60 ms; terminal sends ESC[1;1R at 160 ms.
-    let mut sh = PtySession::start(
-        CprMode::Late(Duration::from_millis(160)),
-        "xterm-256color",
-        Some("60"),
-    );
-    sh.wait_for("oxsh> ", Duration::from_secs(3));
-    // Wait until after the late CPR reply has arrived on the PTY.
-    std::thread::sleep(Duration::from_millis(220));
+fn ctrl_c_at_basic_prompt_discards_partial_line_and_sets_status_130() {
+    for term in ["dumb", "xterm-256color"] {
+        let mut sh = PtySession::start(CprMode::Silent, term);
+        sh.wait_for("oxsh> ", LONG);
+        sh.send(b"true\n");
+        sh.wait_for_count("oxsh> ", 2, LONG);
 
+        sh.send(b"touch marker_ctrlc");
+        sh.wait_for("touch marker_ctrlc", LONG);
+        sh.send(b"\x03");
+        // A fresh prompt must appear after the cancelled line.
+        sh.wait_for_count("oxsh> ", 3, LONG);
+        sh.send(b"\n");
+        sh.wait_for_count("oxsh> ", 4, LONG);
+        sh.send(b"echo STATUS=$?\n");
+        sh.wait_for("STATUS=130", LONG);
+        sh.send(b"exit 0\n");
+        assert_eq!(sh.wait_exit(LONG), 0, "TERM={term}");
+        assert!(
+            !sh.marker("marker_ctrlc"),
+            "TERM={term}: line cancelled with Ctrl-C was executed: {:?}",
+            sh.output_text()
+        );
+    }
+}
+
+#[test]
+fn partial_line_followed_by_ctrl_d_is_never_executed() {
+    let mut sh = PtySession::start(CprMode::Silent, "dumb");
+    sh.wait_for("oxsh> ", LONG);
+    sh.send(b"false\n");
+    sh.wait_for_count("oxsh> ", 2, LONG);
+    sh.send(b"touch marker_partial_eof");
+    sh.wait_for("touch marker_partial_eof", LONG);
+    // Ctrl-D on a non-empty canonical line delivers the bytes without a newline;
+    // the next Ctrl-D (empty line) is EOF.
+    sh.send(b"\x04");
+    sh.send(b"\x04");
+    let code = sh.wait_exit(LONG);
+    assert_eq!(
+        code,
+        1,
+        "EOF exits with last status; out={:?}",
+        sh.output_text()
+    );
+    assert!(
+        !sh.marker("marker_partial_eof"),
+        "unterminated partial line executed on Ctrl-D: {:?}",
+        sh.output_text()
+    );
+}
+
+#[test]
+fn late_cpr_reply_does_not_corrupt_first_command_and_later_literals_are_kept() {
+    // The reply arrives 300 ms after crossterm's 2 s timeout.
+    let mut sh = PtySession::start(CprMode::Late(Duration::from_millis(2300)), "xterm-256color");
+    sh.wait_for("oxsh> ", LONG);
+    // Give the late reply time to be delivered before typing (timing of the
+    // stimulus only; correctness is checked on output).
+    sh.wait_for("^[[1;1R", LONG);
     sh.send(b"echo LATE\"_\"OK\n");
-    sh.wait_for("LATE_OK", Duration::from_secs(3));
+    sh.wait_for("LATE_OK", LONG);
+    sh.send(b"echo SECOND\n");
+    sh.wait_for("SECOND", LONG);
+    sh.send(b"printf '%s' '\x1b[1;1R' | wc -c\n");
+    sh.wait_for_count("oxsh> ", 4, LONG);
     sh.send(b"exit 0\n");
-    assert_eq!(sh.wait_exit(Duration::from_secs(3)), 0);
+    assert_eq!(sh.wait_exit(LONG), 0);
+    let out = sh.output_text();
+    assert!(
+        !out.contains("No such file"),
+        "late reply corrupted a command: {out:?}"
+    );
+    assert!(
+        out.contains("\r\n6\r\n"),
+        "literal ESC[1;1R in a later command must be preserved (wc -c == 6): {out:?}"
+    );
+}
+
+#[test]
+fn literal_cpr_sequence_in_later_command_is_preserved_on_silent_terminal() {
+    let mut sh = PtySession::start(CprMode::Silent, "xterm-256color");
+    sh.wait_for("oxsh> ", LONG);
+    sh.send(b"echo FIRST\n");
+    sh.wait_for("FIRST", LONG);
+    sh.send(b"echo SECOND\n");
+    sh.wait_for("SECOND", LONG);
+    sh.send(b"printf '%s' '\x1b[1;1R' | wc -c\n");
+    sh.wait_for_count("oxsh> ", 4, LONG);
+    sh.send(b"exit 0\n");
+    assert_eq!(sh.wait_exit(LONG), 0);
+    assert!(
+        sh.output_text().contains("\r\n6\r\n"),
+        "literal ESC[1;1R must be preserved (wc -c == 6): {:?}",
+        sh.output_text()
+    );
 }
 
 #[test]
 fn garbage_cpr_reply_falls_back_cleanly() {
-    let mut sh = PtySession::start(CprMode::Garbage, "xterm-256color", Some("80"));
-    sh.wait_for("oxsh> ", Duration::from_secs(3));
-    // Send a newline first to flush any garbage bytes buffered during the probe,
-    // then run a clean command.
-    sh.send(b"\necho GARBAGE\"_\"OK\n");
-    sh.wait_for("GARBAGE_OK", Duration::from_secs(3));
+    let mut sh = PtySession::start(CprMode::Garbage, "xterm-256color");
+    sh.wait_for("oxsh> ", LONG);
+    sh.send(b"echo GARBAGE\"_\"OK\n");
+    sh.wait_for("GARBAGE_OK", LONG);
     sh.send(b"exit 4\n");
-    assert_eq!(sh.wait_exit(Duration::from_secs(3)), 4);
+    assert_eq!(sh.wait_exit(LONG), 4);
+    let out = sh.output_text();
+    assert!(!out.contains("panicked"), "panic on garbage reply: {out:?}");
+    assert!(
+        !out.contains("No such file"),
+        "garbage reply executed: {out:?}"
+    );
+}
+
+#[test]
+fn da1_reply_before_cpr_does_not_corrupt_reedline_input() {
+    let mut sh = PtySession::start(CprMode::Da1ThenAnswer, "xterm-256color");
+    sh.wait_for_reedline_prompt();
+    sh.send(b"echo CLEAN\"_\"OK\r");
+    sh.wait_for("CLEAN_OK", LONG);
+    sh.send(b"exit 0\r");
+    assert_eq!(sh.wait_exit(LONG), 0);
+    assert!(
+        !sh.output_text().contains("[?1;2c"),
+        "DA1 reply leaked into input: {:?}",
+        sh.output_text()
+    );
 }
 
 #[test]
 fn answering_terminal_keeps_normal_reedline_behavior_and_exit_code() {
-    let mut sh = PtySession::start(CprMode::Answer, "xterm-256color", Some("200"));
-    std::thread::sleep(Duration::from_millis(150));
+    let mut sh = PtySession::start(CprMode::Answer, "xterm-256color");
+    sh.wait_for_reedline_prompt();
+    assert_eq!(
+        sh.count(b"\x1b[6n"),
+        2,
+        "answering terminal must see the same 2 startup queries as before: {:?}",
+        sh.output_text()
+    );
     sh.send(b"echo REED\"_\"OK\r");
-    sh.wait_for("REED_OK", Duration::from_secs(5));
+    sh.wait_for("REED_OK", LONG);
+    assert!(
+        !sh.output_text().contains("basic line editing"),
+        "answering terminal must stay in reedline"
+    );
     sh.send(b"exit 7\r");
-    assert_eq!(sh.wait_exit(Duration::from_secs(5)), 7);
+    assert_eq!(sh.wait_exit(LONG), 7);
+}
+
+#[test]
+fn fallback_mode_persists_history() {
+    let mut sh = PtySession::start(CprMode::Silent, "dumb");
+    sh.wait_for("oxsh> ", LONG);
+    sh.send(b"echo HIST\"_\"ONE\n");
+    sh.wait_for("HIST_ONE", LONG);
+    sh.send(b"exit 0\n");
+    assert_eq!(sh.wait_exit(LONG), 0);
+    let hist = std::fs::read_to_string(sh.home.path().join(".oxsh_history")).unwrap_or_default();
+    assert!(
+        hist.contains("echo HIST\"_\"ONE"),
+        "history not saved: {hist:?}"
+    );
 }
 
 #[test]
@@ -300,5 +459,40 @@ fn non_tty_stdin_without_ctty_exits_nonzero() {
     assert!(
         stderr.contains("oxsh: input error:"),
         "expected input error on stderr, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn piped_script_on_stdin_is_not_treated_as_interactive_fallback() {
+    // stdin is a pipe: must not print the basic prompt.
+    let home = tempfile::tempdir().expect("temp HOME");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxsh"));
+    cmd.env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("TERM", "dumb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            if setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"echo PIPED_OK\n")
+        .unwrap();
+    let out = child.wait_with_output().expect("wait");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("oxsh> "),
+        "piped stdin must not enter interactive fallback: {stdout:?}"
     );
 }
