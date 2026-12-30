@@ -51,13 +51,24 @@ pub fn install_interactive_signal_handlers() {
     }
 }
 
-/// True if Ctrl-C was pressed since the last `clear_interrupted`.
+/// True if Ctrl-C was pressed since the last `clear_interrupted` or
+/// `take_interrupted`.
 pub fn was_interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
 }
 
 pub fn clear_interrupted() {
     INTERRUPTED.store(false, Ordering::Relaxed);
+}
+
+/// Atomically consume and return the pending Ctrl-C flag.
+pub fn take_interrupted() -> bool {
+    INTERRUPTED.swap(false, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_interrupted_for_test() {
+    INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
 /// Exit status of a finished child, using the shell convention 128+N when it

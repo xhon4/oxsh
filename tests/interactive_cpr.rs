@@ -642,3 +642,69 @@ fn piped_script_on_stdin_is_not_treated_as_interactive_fallback() {
         "piped script must not run when oxsh cannot open its terminal: {stdout:?}"
     );
 }
+
+#[test]
+fn typeahead_then_ctrl_c_in_fallback_mode_preserves_status_130() {
+    // Regression test for PR #53 Round 5 Blocker B1: type-ahead of two lines
+    // in one write followed immediately by Ctrl-C (\x03) across the microsecond
+    // window between BasicLineReader returning line 1 and process_interactive_line
+    // starting. The queued second line is flushed by the tty, and `$?` must be
+    // 130 (never 0), while a subsequent line runs cleanly with `$? = 0`.
+    fn run_case(term: &str, payload: &[u8], expect_no_f2: bool, spin_us: u64) {
+        let mut sh = PtySession::start(CprMode::Silent, term);
+        sh.wait_for("oxsh> ", LONG);
+        // Give oxsh a moment to block in poll(2) before the type-ahead write.
+        std::thread::sleep(Duration::from_millis(20));
+
+        sh.send(payload);
+        if spin_us > 0 {
+            let deadline = Instant::now() + Duration::from_micros(spin_us);
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+        }
+        sh.send(b"\x03");
+
+        // Let the signal and any in-flight child settle, then wait for a clean
+        // prompt so the echoed command and `oxsh> ` cannot interleave with
+        // the output line under heavy CPU load.
+        std::thread::sleep(Duration::from_millis(250));
+        let wait_prompt = |sh: &PtySession| {
+            let start = Instant::now();
+            while !sh.output_text().ends_with("oxsh> ") {
+                assert!(
+                    start.elapsed() <= LONG,
+                    "timed out waiting for prompt; output={:?}",
+                    sh.output_text()
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        wait_prompt(&sh);
+
+        sh.send(b"echo SA\"\"=$?\n");
+        sh.wait_for_output_line("SA=130", LONG);
+        wait_prompt(&sh);
+
+        // Next line must not be spuriously cancelled.
+        sh.send(b"echo AF\"\"TER=$?\n");
+        sh.wait_for_output_line("AFTER=0", LONG);
+
+        if expect_no_f2 {
+            assert!(
+                !sh.home.path().join("m_F2").exists(),
+                "queued second line must not run after Ctrl-C (term={term}, spin={spin_us}us)"
+            );
+        }
+
+        sh.send(b"exit 0\n");
+        assert_eq!(sh.wait_exit(LONG), 0);
+    }
+
+    for spin_us in [0, 40, 60, 80, 120] {
+        run_case("dumb", b"sleep 0.05\ntouch m_F2\n", true, spin_us);
+        run_case("dumb", b"touch m_F1\ntouch m_F2\n", false, spin_us);
+    }
+    // Also exercise the runtime-downgraded silent xterm path in the hot window.
+    run_case("xterm-256color", b"sleep 0.05\ntouch m_F2\n", true, 60);
+}

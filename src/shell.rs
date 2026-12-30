@@ -487,6 +487,14 @@ enum HistoryMode {
     Fallback,
 }
 
+/// Outcome of handling one interactive line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineOutcome {
+    Continue,
+    Interrupted,
+    Exit,
+}
+
 impl Shell {
     pub fn new(config: Config, line_editor: Reedline) -> Self {
         let cwd = std::env::current_dir().ok();
@@ -569,8 +577,10 @@ impl Shell {
             if let Some(ref mut basic) = basic_reader {
                 match basic.read_line_stdio("oxsh> ") {
                     Ok(crate::cpr::BasicSignal::Line(line)) => {
-                        if self.process_interactive_line(&line, HistoryMode::Fallback) {
-                            break 'mainloop;
+                        match self.process_interactive_line(&line, HistoryMode::Fallback) {
+                            LineOutcome::Exit => break 'mainloop,
+                            LineOutcome::Interrupted => basic.discard_pending(),
+                            LineOutcome::Continue => {}
                         }
                     }
                     Ok(crate::cpr::BasicSignal::CtrlC) => {
@@ -587,6 +597,15 @@ impl Shell {
                     }
                 }
                 continue;
+            }
+
+            // Consume any SIGINT that arrived after the previous line finished
+            // (e.g. during history sync) and before reedline enters raw mode:
+            // reflect `$? = 130` in the prompt and avoid spuriously cancelling
+            // the next line the user submits.
+            if executor::take_interrupted() {
+                self.last_exit_code = 130;
+                self.cmd_duration_ms = 0;
             }
 
             let prompt = OxshPrompt::with_context(
@@ -619,11 +638,15 @@ impl Shell {
             };
             match read {
                 Ok(Signal::Success(line)) => {
-                    if self.process_interactive_line(&line, HistoryMode::Reedline) {
+                    if matches!(
+                        self.process_interactive_line(&line, HistoryMode::Reedline),
+                        LineOutcome::Exit
+                    ) {
                         break 'mainloop;
                     }
                 }
                 Ok(Signal::CtrlC) => {
+                    executor::clear_interrupted();
                     self.last_exit_code = 130;
                     self.cmd_duration_ms = 0;
                 }
@@ -661,18 +684,36 @@ impl Shell {
     }
 
     /// Execute one interactive line (shared between reedline and basic fallback mode).
-    /// Returns true if the shell should exit.
-    fn process_interactive_line(&mut self, line: &str, history: HistoryMode) -> bool {
+    ///
+    /// Semantics for a Ctrl-C arriving after the reader returned `line`:
+    /// - If SIGINT is already pending on entry, `line` is cancelled without
+    ///   running, `$?` becomes 130, and the flag is consumed atomically so the
+    ///   next prompt is not spuriously cancelled.
+    /// - If SIGINT arrives during execution, `handle_input` aborts the rest of
+    ///   the line and the exit `take_interrupted()` guarantees `$?` = 130 even
+    ///   when a fast command exited 0 right as SIGINT arrived.
+    fn process_interactive_line(&mut self, line: &str, history: HistoryMode) -> LineOutcome {
+        if executor::take_interrupted() {
+            self.last_exit_code = 130;
+            self.cmd_duration_ms = 0;
+            return LineOutcome::Interrupted;
+        }
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return false;
+            return LineOutcome::Continue;
         }
 
         // History expansion: !! and !$ — only outside quotes (L3).
         let input = if has_unquoted_bang(trimmed) {
             if self.last_command.is_empty() {
                 eprintln!("oxsh: no previous command");
-                return false;
+                if executor::take_interrupted() {
+                    self.last_exit_code = 130;
+                    self.cmd_duration_ms = 0;
+                    return LineOutcome::Interrupted;
+                }
+                return LineOutcome::Continue;
             }
             let last_arg = self
                 .last_command
@@ -686,15 +727,18 @@ impl Shell {
         };
         self.last_command = input.clone();
 
-        executor::clear_interrupted();
+        // Do not clear `INTERRUPTED` before execution: any SIGINT arriving
+        // after the entry check above must interrupt `handle_input` and leave
+        // `$?` = 130.
         if self.handle_input(&input) {
-            return true;
+            return LineOutcome::Exit;
         }
         // A Ctrl-C anywhere on the line (even one whose only effect was
-        // killing a `$(...)`) leaves `$?` = 130.
-        if executor::was_interrupted() {
+        // killing a `$(...)` or arriving right as a fast command exited)
+        // leaves `$?` = 130 and is consumed atomically.
+        let interrupted = executor::take_interrupted();
+        if interrupted {
             self.last_exit_code = 130;
-            executor::clear_interrupted();
         }
 
         match history {
@@ -716,7 +760,11 @@ impl Shell {
                 }
             }
         }
-        false
+        if interrupted {
+            LineOutcome::Interrupted
+        } else {
+            LineOutcome::Continue
+        }
     }
 
     /// Process a single input line. Returns true if the shell should exit.
@@ -1446,5 +1494,45 @@ mod tests {
     #[test]
     fn expansion_words_are_not_alias_names() {
         assert_eq!(resolve("$X y", &aliases(&[("$X", "boom")])), ["$X", "y"]);
+    }
+
+    static INTERRUPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn pending_sigint_before_process_interactive_line_is_not_lost() {
+        let _guard = INTERRUPT_TEST_LOCK.lock().unwrap();
+        executor::clear_interrupted();
+
+        // Atomic take consumes the flag once.
+        executor::set_interrupted_for_test();
+        assert!(executor::take_interrupted());
+        assert!(!executor::take_interrupted());
+        assert!(!executor::was_interrupted());
+
+        for mode in [HistoryMode::Fallback, HistoryMode::Reedline] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("should_not_exist");
+            let mut sh = Shell::new(Config::default(), Reedline::create());
+
+            // Simulate SIGINT arriving after read_line returned a line and
+            // before process_interactive_line executes it.
+            executor::set_interrupted_for_test();
+            let outcome = sh.process_interactive_line(
+                &format!("touch {}", marker.display()),
+                mode,
+            );
+            assert_eq!(outcome, LineOutcome::Interrupted);
+            assert_eq!(sh.last_exit_code, 130);
+            assert!(!marker.exists(), "cancelled line must not execute");
+            assert!(
+                !executor::was_interrupted(),
+                "interrupt flag must be consumed so later lines are not cancelled"
+            );
+
+            // Next line must run normally without spurious cancellation.
+            let next = sh.process_interactive_line("true", mode);
+            assert_eq!(next, LineOutcome::Continue);
+            assert_eq!(sh.last_exit_code, 0);
+        }
     }
 }

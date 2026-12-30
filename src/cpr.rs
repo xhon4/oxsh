@@ -97,6 +97,12 @@ impl BasicLineReader {
         }
     }
 
+    /// Discard any buffered bytes that have not yet been returned as a line
+    /// (e.g., when a pending SIGINT cancels the current line).
+    pub fn discard_pending(&mut self) {
+        self.pending.clear();
+    }
+
     /// Print `prompt` and read one line from stdio.
     ///
     /// On Unix, fd 0 is waited on with `poll(2)` before each `read(2)`.
