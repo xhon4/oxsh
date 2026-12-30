@@ -493,7 +493,36 @@ impl Shell {
         self.known_commands = commands;
     }
 
-    pub fn run(&mut self) {
+    pub fn run(&mut self) -> i32 {
+        use std::io::IsTerminal;
+
+        let mut basic_reader = match crate::cpr::probe_cpr_stdio() {
+            crate::cpr::CprProbeOutcome::Supported { pretyped } => {
+                if !pretyped.is_empty() {
+                    let (lines, partial) = crate::cpr::split_pretyped(&pretyped);
+                    for line in lines {
+                        if self.process_interactive_line(&line, true) {
+                            return if builtins::is_exit_signal(self.last_exit_code) {
+                                builtins::exit_code_from_signal(self.last_exit_code)
+                            } else {
+                                self.last_exit_code
+                            };
+                        }
+                    }
+                    if !partial.is_empty() {
+                        self.line_editor
+                            .run_edit_commands(&[reedline::EditCommand::InsertString(partial)]);
+                    }
+                }
+                None
+            }
+            crate::cpr::CprProbeOutcome::NotATty => None,
+            crate::cpr::CprProbeOutcome::Unsupported {
+                pending_input,
+                probe_sent,
+            } => Some(crate::cpr::BasicLineReader::new(pending_input, probe_sent)),
+        };
+
         'mainloop: loop {
             // Re-detect context only if CWD changed
             let current_cwd = std::env::current_dir().ok();
@@ -522,6 +551,29 @@ impl Shell {
                 self.last_cwd = current_cwd;
             }
 
+            if let Some(ref mut basic) = basic_reader {
+                match basic.read_line_stdio("oxsh> ") {
+                    Ok(crate::cpr::BasicSignal::Line(line)) => {
+                        if self.process_interactive_line(&line, false) {
+                            break 'mainloop;
+                        }
+                    }
+                    Ok(crate::cpr::BasicSignal::CtrlC) => {
+                        executor::clear_interrupted();
+                        self.last_exit_code = 130;
+                        self.cmd_duration_ms = 0;
+                    }
+                    Ok(crate::cpr::BasicSignal::Eof) => {
+                        break 'mainloop;
+                    }
+                    Err(e) => {
+                        eprintln!("oxsh: input error: {e}");
+                        return 1;
+                    }
+                }
+                continue;
+            }
+
             let prompt = OxshPrompt::with_context(
                 self.last_exit_code,
                 self.cmd_duration_ms,
@@ -531,40 +583,8 @@ impl Shell {
 
             match self.line_editor.read_line(&prompt) {
                 Ok(Signal::Success(line)) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    // History expansion: !! and !$ — only outside quotes (L3).
-                    let input = if has_unquoted_bang(trimmed) {
-                        if self.last_command.is_empty() {
-                            eprintln!("oxsh: no previous command");
-                            continue;
-                        }
-                        let last_arg = self.last_command
-                            .split_whitespace()
-                            .last()
-                            .unwrap_or("")
-                            .to_string();
-                        expand_bang_history(trimmed, &self.last_command, &last_arg)
-                    } else {
-                        trimmed.to_string()
-                    };
-                    self.last_command = input.clone();
-
-                    executor::clear_interrupted();
-                    if self.handle_input(&input) {
+                    if self.process_interactive_line(&line, true) {
                         break 'mainloop;
-                    }
-                    // A Ctrl-C anywhere on the line (even one whose only effect was
-                    // killing a `$(...)`) leaves `$?` = 130.
-                    if executor::was_interrupted() {
-                        self.last_exit_code = 130;
-                    }
-
-                    if let Err(e) = self.line_editor.sync_history() {
-                        eprintln!("oxsh: history sync error: {e}");
                     }
                 }
                 Ok(Signal::CtrlC) => {
@@ -579,11 +599,63 @@ impl Shell {
                 }
                 Ok(_) => {}
                 Err(e) => {
+                    if crate::cpr::is_cpr_error(&e) && std::io::stdin().is_terminal() {
+                        basic_reader = Some(crate::cpr::BasicLineReader::new(Vec::new(), true));
+                        continue 'mainloop;
+                    }
                     eprintln!("oxsh: input error: {e}");
-                    break;
+                    return 1;
                 }
             }
         }
+
+        if builtins::is_exit_signal(self.last_exit_code) {
+            builtins::exit_code_from_signal(self.last_exit_code)
+        } else {
+            self.last_exit_code
+        }
+    }
+
+    /// Execute one interactive line (shared between reedline and basic fallback mode).
+    /// Returns true if the shell should exit.
+    fn process_interactive_line(&mut self, line: &str, sync_history: bool) -> bool {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+
+        // History expansion: !! and !$ — only outside quotes (L3).
+        let input = if has_unquoted_bang(trimmed) {
+            if self.last_command.is_empty() {
+                eprintln!("oxsh: no previous command");
+                return false;
+            }
+            let last_arg = self
+                .last_command
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .to_string();
+            expand_bang_history(trimmed, &self.last_command, &last_arg)
+        } else {
+            trimmed.to_string()
+        };
+        self.last_command = input.clone();
+
+        executor::clear_interrupted();
+        if self.handle_input(&input) {
+            return true;
+        }
+        // A Ctrl-C anywhere on the line (even one whose only effect was
+        // killing a `$(...)`) leaves `$?` = 130.
+        if executor::was_interrupted() {
+            self.last_exit_code = 130;
+        }
+
+        if sync_history && let Err(e) = self.line_editor.sync_history() {
+            eprintln!("oxsh: history sync error: {e}");
+        }
+        false
     }
 
     /// Process a single input line. Returns true if the shell should exit.
