@@ -467,11 +467,24 @@ fn literal_cpr_sequence_in_later_command_is_preserved_on_silent_terminal() {
     sh.send(b"printf '%s' '\x1b[1;1R' | wc -c\n");
     sh.wait_for_output_line("6", LONG);
     sh.wait_for_count("oxsh> ", 4, LONG);
+    // A later line that *starts* with a literal CPR. Late-CPR stripping only
+    // removes a CPR at the start of a line, so if stripping never disarmed
+    // after the first line, this prefix would be removed and the printf
+    // would run and print M5_START. With disarming, the literal prefix is
+    // kept and printf is not run. The typed text is M5%s + _START, so
+    // the echo cannot produce the output line M5_START.
+    sh.send(b"\x1b[1;1Rprintf 'M5%s\\n' _START\n");
+    sh.wait_for_count("oxsh> ", 5, LONG);
     sh.send(b"exit 0\n");
     assert_eq!(sh.wait_exit(LONG), 0);
     assert!(
         sh.has_output_line("6"),
         "literal ESC[1;1R must be preserved (wc -c == 6): {:?}",
+        sh.output_text()
+    );
+    assert!(
+        !sh.has_output_line("M5_START"),
+        "later line starting with literal ESC[1;1R must not be stripped: {:?}",
         sh.output_text()
     );
 }
@@ -596,16 +609,36 @@ fn piped_script_on_stdin_is_not_treated_as_interactive_fallback() {
         });
     }
     let mut child = cmd.spawn().expect("spawn");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"echo PIPED_OK\n")
-        .unwrap();
+    // Without a controlling terminal, oxsh exits 1 with an input error
+    // (/dev/tty: ENXIO) without reading the pipe, so it may already have
+    // closed its stdin before this write. That is the expected outcome, so
+    // only BrokenPipe is tolerated; any other write error fails the test.
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    match stdin.write_all(b"echo PIPED_OK\n") {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("unexpected error writing piped stdin: {e}"),
+    }
+    drop(stdin);
     let out = child.wait_with_output().expect("wait");
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "piped stdin without a controlling terminal must exit 1, got {:?}; stdout={stdout:?} stderr={stderr:?}",
+        out.status
+    );
+    assert!(
+        stderr.contains("oxsh: input error:"),
+        "expected input error on stderr, got: {stderr:?}"
+    );
     assert!(
         !stdout.contains("oxsh> "),
         "piped stdin must not enter interactive fallback: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("PIPED_OK"),
+        "piped script must not run when oxsh cannot open its terminal: {stdout:?}"
     );
 }
