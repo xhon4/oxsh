@@ -211,6 +211,74 @@ impl PtySession {
         }
     }
 
+    /// Bytes the shell process has read so far (`/proc/<pid>/io` `rchar`).
+    fn rchar(&self) -> u64 {
+        let io = std::fs::read_to_string(format!("/proc/{}/io", self.child.id()))
+            .expect("read /proc/<pid>/io");
+        io.lines()
+            .find_map(|l| l.strip_prefix("rchar:"))
+            .expect("rchar line")
+            .trim()
+            .parse()
+            .expect("rchar value")
+    }
+
+    /// Wait until the shell has read at least `min_bytes` more than at
+    /// `baseline` and is blocked in `poll(2)` again (kernel wchan contains
+    /// `poll`). A Ctrl-D-delivered partial line produces no output, so this
+    /// observes that the reader has consumed it into its pending buffer, and
+    /// that a following Ctrl-C will interrupt `poll`. Polls with a deadline.
+    fn wait_until_stdin_consumed_and_polling(
+        &self,
+        baseline: u64,
+        min_bytes: u64,
+        timeout: Duration,
+    ) {
+        let start = Instant::now();
+        loop {
+            let rchar = self.rchar();
+            let wchan = std::fs::read_to_string(format!("/proc/{}/wchan", self.child.id()))
+                .unwrap_or_default();
+            if rchar >= baseline + min_bytes && wchan.contains("poll") {
+                return;
+            }
+            if start.elapsed() > timeout {
+                panic!(
+                    "timed out waiting for the shell to consume stdin (rchar {baseline} -> {rchar}, wchan {wchan:?}); output={:?}",
+                    self.output_text()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    /// True if some output line is exactly `text`. Command output lines are
+    /// delimited by the tty's CRLF; a typed command line is echoed after the
+    /// prompt (`oxsh> ...`), so an exact line match cannot be satisfied by the
+    /// echo of what was typed.
+    fn has_output_line(&self, text: &str) -> bool {
+        self.output_text()
+            .split('\n')
+            .any(|line| line.trim_end_matches('\r') == text)
+    }
+
+    /// Wait until some output line is exactly `text` (see `has_output_line`).
+    fn wait_for_output_line(&self, text: &str, timeout: Duration) {
+        let start = Instant::now();
+        loop {
+            if self.has_output_line(text) {
+                return;
+            }
+            if start.elapsed() > timeout {
+                panic!(
+                    "timed out waiting for output line {text:?}; output={:?}",
+                    self.output_text()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
     fn marker(&self, name: &str) -> bool {
         self.home.path().join(name).exists()
     }
@@ -238,7 +306,7 @@ fn non_answering_terminal_stays_alive_and_runs_commands() {
     );
 
     sh.send(b"echo CPR\"_\"OK\n");
-    sh.wait_for("CPR_OK", LONG);
+    sh.wait_for_output_line("CPR_OK", LONG);
     assert!(
         !sh.output_text().contains("input error"),
         "unexpected input error: {:?}",
@@ -253,7 +321,7 @@ fn term_dumb_uses_basic_reader_without_emitting_cpr_query() {
     let mut sh = PtySession::start(CprMode::Silent, "dumb");
     sh.wait_for("oxsh> ", LONG);
     sh.send(b"echo DUMB\"_\"OK\n");
-    sh.wait_for("DUMB_OK", LONG);
+    sh.wait_for_output_line("DUMB_OK", LONG);
     sh.send(b"exit 5\n");
     assert_eq!(sh.wait_exit(LONG), 5);
     assert_eq!(
@@ -280,12 +348,48 @@ fn ctrl_c_at_basic_prompt_discards_partial_line_and_sets_status_130() {
         sh.send(b"\n");
         sh.wait_for_count("oxsh> ", 4, LONG);
         sh.send(b"echo STATUS=$?\n");
-        sh.wait_for("STATUS=130", LONG);
+        sh.wait_for_output_line("STATUS=130", LONG);
         sh.send(b"exit 0\n");
         assert_eq!(sh.wait_exit(LONG), 0, "TERM={term}");
         assert!(
             !sh.marker("marker_ctrlc"),
             "TERM={term}: line cancelled with Ctrl-C was executed: {:?}",
+            sh.output_text()
+        );
+    }
+}
+
+#[test]
+fn ctrl_d_partial_line_then_ctrl_c_discards_pending_bytes() {
+    // Ctrl-D on a non-empty canonical line delivers the bytes without a
+    // newline, so they sit in the reader's pending buffer. Ctrl-C must clear
+    // them; otherwise the next Enter would execute the cancelled line.
+    for term in ["dumb", "xterm-256color"] {
+        let mut sh = PtySession::start(CprMode::Silent, term);
+        sh.wait_for("oxsh> ", LONG);
+        let partial = b"touch marker_m3a";
+        sh.send(partial);
+        sh.wait_for("touch marker_m3a", LONG);
+        let baseline = sh.rchar();
+        sh.send(b"\x04");
+        sh.wait_until_stdin_consumed_and_polling(baseline, partial.len() as u64, LONG);
+        sh.send(b"\x03");
+        // A fresh prompt must appear after the cancelled line.
+        sh.wait_for_count("oxsh> ", 2, LONG);
+        sh.send(b"\n");
+        sh.wait_for_count("oxsh> ", 3, LONG);
+        sh.send(b"echo STATUS=$?\n");
+        sh.wait_for_count("oxsh> ", 4, LONG);
+        sh.send(b"exit 0\n");
+        assert_eq!(sh.wait_exit(LONG), 0, "TERM={term}");
+        assert!(
+            !sh.marker("marker_m3a"),
+            "TERM={term}: line cancelled with Ctrl-C after Ctrl-D was executed: {:?}",
+            sh.output_text()
+        );
+        assert!(
+            sh.has_output_line("STATUS=130"),
+            "TERM={term}: Ctrl-C after Ctrl-D must set $? = 130: {:?}",
             sh.output_text()
         );
     }
@@ -326,10 +430,14 @@ fn late_cpr_reply_does_not_corrupt_first_command_and_later_literals_are_kept() {
     // stimulus only; correctness is checked on output).
     sh.wait_for("^[[1;1R", LONG);
     sh.send(b"echo LATE\"_\"OK\n");
-    sh.wait_for("LATE_OK", LONG);
-    sh.send(b"echo SECOND\n");
-    sh.wait_for("SECOND", LONG);
+    // `SEC""OND`: the echoed command line does not contain `SECOND`, so the
+    // wait below can only be satisfied by the command's own output line.
+    sh.wait_for_output_line("LATE_OK", LONG);
+    sh.send(b"echo SEC\"\"OND\n");
+    sh.wait_for_output_line("SECOND", LONG);
+    sh.wait_for_count("oxsh> ", 3, LONG);
     sh.send(b"printf '%s' '\x1b[1;1R' | wc -c\n");
+    sh.wait_for_output_line("6", LONG);
     sh.wait_for_count("oxsh> ", 4, LONG);
     sh.send(b"exit 0\n");
     assert_eq!(sh.wait_exit(LONG), 0);
@@ -339,7 +447,7 @@ fn late_cpr_reply_does_not_corrupt_first_command_and_later_literals_are_kept() {
         "late reply corrupted a command: {out:?}"
     );
     assert!(
-        out.contains("\r\n6\r\n"),
+        sh.has_output_line("6"),
         "literal ESC[1;1R in a later command must be preserved (wc -c == 6): {out:?}"
     );
 }
@@ -348,16 +456,21 @@ fn late_cpr_reply_does_not_corrupt_first_command_and_later_literals_are_kept() {
 fn literal_cpr_sequence_in_later_command_is_preserved_on_silent_terminal() {
     let mut sh = PtySession::start(CprMode::Silent, "xterm-256color");
     sh.wait_for("oxsh> ", LONG);
-    sh.send(b"echo FIRST\n");
-    sh.wait_for("FIRST", LONG);
-    sh.send(b"echo SECOND\n");
-    sh.wait_for("SECOND", LONG);
+    // `FI""RST` / `SEC""OND`: the echoed command lines do not contain `FIRST`
+    // or `SECOND`, so these waits can only be satisfied by command output.
+    sh.send(b"echo FI\"\"RST\n");
+    sh.wait_for_output_line("FIRST", LONG);
+    sh.wait_for_count("oxsh> ", 2, LONG);
+    sh.send(b"echo SEC\"\"OND\n");
+    sh.wait_for_output_line("SECOND", LONG);
+    sh.wait_for_count("oxsh> ", 3, LONG);
     sh.send(b"printf '%s' '\x1b[1;1R' | wc -c\n");
+    sh.wait_for_output_line("6", LONG);
     sh.wait_for_count("oxsh> ", 4, LONG);
     sh.send(b"exit 0\n");
     assert_eq!(sh.wait_exit(LONG), 0);
     assert!(
-        sh.output_text().contains("\r\n6\r\n"),
+        sh.has_output_line("6"),
         "literal ESC[1;1R must be preserved (wc -c == 6): {:?}",
         sh.output_text()
     );
@@ -368,7 +481,7 @@ fn garbage_cpr_reply_falls_back_cleanly() {
     let mut sh = PtySession::start(CprMode::Garbage, "xterm-256color");
     sh.wait_for("oxsh> ", LONG);
     sh.send(b"echo GARBAGE\"_\"OK\n");
-    sh.wait_for("GARBAGE_OK", LONG);
+    sh.wait_for_output_line("GARBAGE_OK", LONG);
     sh.send(b"exit 4\n");
     assert_eq!(sh.wait_exit(LONG), 4);
     let out = sh.output_text();
@@ -384,7 +497,7 @@ fn da1_reply_before_cpr_does_not_corrupt_reedline_input() {
     let mut sh = PtySession::start(CprMode::Da1ThenAnswer, "xterm-256color");
     sh.wait_for_reedline_prompt();
     sh.send(b"echo CLEAN\"_\"OK\r");
-    sh.wait_for("CLEAN_OK", LONG);
+    sh.wait_for_output_line("CLEAN_OK", LONG);
     sh.send(b"exit 0\r");
     assert_eq!(sh.wait_exit(LONG), 0);
     assert!(
@@ -405,7 +518,7 @@ fn answering_terminal_keeps_normal_reedline_behavior_and_exit_code() {
         sh.output_text()
     );
     sh.send(b"echo REED\"_\"OK\r");
-    sh.wait_for("REED_OK", LONG);
+    sh.wait_for_output_line("REED_OK", LONG);
     assert!(
         !sh.output_text().contains("basic line editing"),
         "answering terminal must stay in reedline"
@@ -419,7 +532,7 @@ fn fallback_mode_persists_history() {
     let mut sh = PtySession::start(CprMode::Silent, "dumb");
     sh.wait_for("oxsh> ", LONG);
     sh.send(b"echo HIST\"_\"ONE\n");
-    sh.wait_for("HIST_ONE", LONG);
+    sh.wait_for_output_line("HIST_ONE", LONG);
     sh.send(b"exit 0\n");
     assert_eq!(sh.wait_exit(LONG), 0);
     let hist = std::fs::read_to_string(sh.home.path().join(".oxsh_history")).unwrap_or_default();
