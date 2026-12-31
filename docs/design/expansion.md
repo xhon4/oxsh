@@ -199,11 +199,19 @@ after the opener would be an operator and write a file (main's fuzz finding `S1}
   `$(...)` and nested `${...}` in the operand expand.
 - **Lazy default:** the operand of `${X:-word}` is expanded only when X is unset or empty, so
   `X=1; ${X:-$(cmd)}` never runs `cmd` (rf-0139; main ran it).
-- Operators: `${VAR}` and `${VAR:-word}` are evaluated. For any other form (`${#X}`, `:+`, `:=`, `#`, `%`, …) the end is
-  found by lexing the operand (§3), the operand is **never evaluated** (no substitution in it runs, rfa-0111), and the
-  result is main's: the braced text is looked up as one variable name, which is normally empty (c2-0021: `${U:=x;y}`
-  is empty and assigns nothing; bash gives `x;y`). Implementing them is PR-E. A silently empty field is a footgun
-  (`rm -rf ${DIR%/}/x` becomes `rm -rf /x`, as on main); PR-S proposes an explicit error until then.
+- Operators: `${VAR}` and `${VAR:-word}` are evaluated. The name may be an identifier, a positional number, or one of
+  the special parameters `?`, `$`, `!`, `#`, `@`, `*`, `-`; these keep their previous lookup behaviour.
+- **Any other form is an explicit error** (#35, PR-S): unimplemented operators (length, indirection, `:+`, `:=`, `#`,
+  `%`, substrings, replacements, flags, subscripts, …), including a prefixed name followed by `:-`
+  (`${#X:-d}`), and malformed names such as `${}`. The operand is never evaluated. The shell prints
+  `oxsh: unsupported or malformed parameter expansion …; the command and the rest of the line were not run` to stderr,
+  sets rc 1 and abandons the rest of the line, as for D-BR, both interactively and with `-c`.
+- The whole pipeline is checked before any of its words expands, so an earlier command substitution in that pipeline
+  does not run; no redirection is opened and a pending assignment is not committed. Active unsupported forms in a
+  `for` list are refused before the first iteration (the list itself still keeps its raw-text semantics).
+- Defaults remain lazy: an unused default operand containing an unsupported form is not evaluated and does not cause
+  an error. Single-quoted and escaped forms remain literal, `$${X}` is still the PID followed by literal text,
+  an unterminated `${` remains a syntax error (rc 2), and commands not reached by control flow are not checked.
 
 **D10. Aliases** (N11, S6, maintainer: minimal).
 - (a) A command word is alias-eligible only if it has **no expansion segment**. Quoted or escaped literal names keep main: `\g` and `'g'` still use the alias (PR-C).
@@ -376,7 +384,7 @@ PR-A is not a general redesign of execution. It replaces the lexer and expansion
 | PR-Q | `&` in the middle of a line (`a & b`): currently a literal argument, as on main | advocate, round 1 |
 | PR-F+ | An operator as a redirect target: `/bin/echo hi > > b.log` creates a file named `>` (as on main) | validator N3; fold into PR-F |
 | PR-R | Automated I2 import check (the `syntax` module must not import `shell`/`executor`) | validator N4 |
-| PR-S | Unsupported `${...}` operators (`${X%/}`, `${X#…}`, `${#X}`, `${X:=…}`, `${X:0:3}`, `${X-d}`, `${X:?msg}`) are an explicit error instead of a silently empty field | advocate, round 2. A silent empty in a path is a footgun: `rm -rf ${DIR%/}/x` becomes `rm -rf /x`. Same on main (D9 keeps it), not caused by PR-A. Pairs with PR-E |
+| PR-S | Unsupported `${...}` operators (`${X%/}`, `${X#…}`, `${#X}`, `${X:=…}`, `${X:0:3}`, `${X-d}`, `${X:?msg}`) are an explicit error instead of a silently empty field | advocate, round 2. A silent empty in a path is a footgun: `rm -rf ${DIR%/}/x` becomes `rm -rf /x`. Same on main (D9 keeps it), not caused by PR-A. Pairs with PR-E **Done: issue #35.** |
 
 ## 9. Answers to the refuter's questions (FINDINGS.md)
 
@@ -441,7 +449,7 @@ Kept (each pinned in the corpus as B-debt or K):
 - B21: an escaped `>` glued to a second one (`/bin/echo y \>> b.log`) is data: oxsh prints `y >> b.log` and writes
   nothing; bash appends `y >` to `b.log`, main appended `y` (rfb-0005). Safe direction; fold into PR-D.
 - D5 refuses lines that worked on main (the list in D5); removed by the high-priority PR-J.
-- Unsupported `${...}` operators give a silently empty field, as on main (D9; PR-S makes them an explicit error).
+- ~~Unsupported ${...} operators give a silently empty field~~ **Fixed for issue #35:** explicit error (D9, PR-S).
 - D8c: `*` matches dotfiles.
 - #12: a failing `&&`/`||` skips later `;` commands.
 - `$@`/`$#` are not positional parameters (rf-0192/0193).

@@ -169,8 +169,19 @@ fn d5_in_command(cmd: &cf::Command, aliases: &HashMap<String, String>) -> Option
     }
 }
 
-/// D5 for one simple command: its literal command word (after one
-/// env-prefix assignment and alias resolution with the aliases defined now)
+/// Number of leading `NAME=value` words that are environment prefixes of a
+/// simple command: every leading assignment except a final one, which is the
+/// command itself (`A=1 B=2` assigns `B`).
+fn leading_assignment_prefixes(items: &[Item]) -> usize {
+    items
+        .iter()
+        .take(items.len().saturating_sub(1))
+        .take_while(|item| matches!(&item.tok, Token::Word(w) if w.assignment().is_some()))
+        .count()
+}
+
+/// D5 for one simple command: its literal command word (after the
+/// env-prefix assignments and alias resolution with the aliases defined now)
 /// is a builtin, and it has a pipe or redirect operator.
 fn d5_in_simple(toks: &[Token], aliases: &HashMap<String, String>) -> Option<String> {
     let mut items: Vec<Item> = toks
@@ -181,15 +192,7 @@ fn d5_in_simple(toks: &[Token], aliases: &HashMap<String, String>) -> Option<Str
             from_alias: false,
         })
         .collect();
-    if let Some(Item {
-        tok: Token::Word(w),
-        ..
-    }) = items.first()
-        && w.assignment().is_some()
-        && items.len() > 1
-    {
-        items.remove(0);
-    }
+    items.drain(..leading_assignment_prefixes(&items));
     // Alias errors are reported when the command runs.
     let items = resolve_alias_items(items, aliases).ok()?;
     if !has_pipe_or_redirect(&items) {
@@ -226,6 +229,33 @@ fn expand_arg(
             Ok(f)
         }
     }
+}
+
+fn check_stage_params(stages: &[Stage], ctx: &dyn ExpandCtx) -> Result<(), ExpandError> {
+    for st in stages {
+        for item in &st.items {
+            let arg = match item {
+                StageItem::Arg(a) | StageItem::Redirect { target: a, .. } => a,
+                StageItem::MergeStderr => continue,
+            };
+            if let Arg::Word { word, .. } = arg {
+                expand::check_params(word.segments(), ctx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Before an env-prefix is evaluated: if the following command contains a
+/// parameter error that the prefix cannot change (it is not inside a lazy
+/// default), refuse now. Defaults are checked later, with the prefix applied.
+fn definite_param_error(segs: &[syntax::lex::Segment]) -> Option<ExpandError> {
+    segs.iter().find_map(|seg| match seg {
+        syntax::lex::Segment::Param {
+            name, braced, raw, ..
+        } => expand::check_param(*braced, name, raw).err(),
+        _ => None,
+    })
 }
 
 /// Expand a stage into an executor command, in source order.
@@ -945,7 +975,21 @@ impl Shell {
     fn run_statement(&mut self, cmd: &cf::Command) -> Flow {
         match cmd {
             cf::Command::Simple(_) => Flow::Next,
-            cf::Command::For { var, items, body } => {
+            cf::Command::For {
+                var,
+                items,
+                list_words,
+                body,
+            } => {
+                let ctx = ShellCtx {
+                    vars: &self.shell_vars,
+                    glob: self.config.shell.glob,
+                };
+                for w in list_words {
+                    if let Err(e) = expand::check_params(w.segments(), &ctx) {
+                        return self.expand_failed(e);
+                    }
+                }
                 for item in items {
                     self.shell_vars.set(var, item);
                     let flow = self.run_body(body);
@@ -1011,6 +1055,44 @@ impl Shell {
                 vars: &self.shell_vars,
                 glob: self.config.shell.glob,
             };
+            if items.len() > 1 {
+                // Every leading prefix, not just the first, so that an alias
+                // after `A=... B=...` is resolved before it is checked.
+                let prefixes = leading_assignment_prefixes(&items);
+                let rest: Vec<Item> = items[prefixes..].to_vec();
+                // Do not change how an invalid alias itself is reported.
+                let resolved = resolve_alias_items(rest, &self.aliases);
+                let checked = items[..prefixes]
+                    .iter()
+                    .chain(resolved.as_deref().unwrap_or(&[]).iter());
+                for item in checked {
+                    if let Token::Word(w) = &item.tok
+                        && let Some(e) = definite_param_error(w.segments())
+                    {
+                        return self.expand_failed(e);
+                    }
+                }
+                // D5 for a builtin that an alias defined earlier on the line
+                // (or several prefixes) hid from the whole-line check.
+                if let Ok(resolved) = &resolved
+                    && has_pipe_or_redirect(resolved)
+                    && let Some(stage) = sparse::parse_pipeline(resolved.clone()).first()
+                    // Only the first argument is the command word: a
+                    // non-literal one ($CMD, ${...}, $(...), or an
+                    // operator kept as text) must not be skipped in favour
+                    // of a later literal argument.
+                    && let Some(StageItem::Arg(Arg::Word { word, .. })) =
+                        stage.items.iter().find(|it| matches!(it, StageItem::Arg(_)))
+                    && let Some(name) = word.literal_text()
+                    && builtins::BUILTIN_NAMES.contains(&name.as_str())
+                {
+                    eprintln!(
+                        "oxsh: {name}: redirections and pipes are not supported for builtins yet (#11); the rest of the line was not run"
+                    );
+                    self.last_exit_code = 1;
+                    return Flow::Stop;
+                }
+            }
             let val = match expand::expand_assignment_value(&value, &mut ctx) {
                 Ok(v) => v,
                 Err(e) => return self.expand_failed(e),
@@ -1054,6 +1136,11 @@ impl Shell {
                 vars: &self.shell_vars,
                 glob: self.config.shell.glob,
             };
+            // #35: refuse unsupported parameters anywhere in the pipeline
+            // before any of its command substitutions or redirections run.
+            if let Err(e) = check_stage_params(&stages, &ctx) {
+                return self.expand_failed(e);
+            }
             // D-BR: one brace-output budget for the whole pipeline.
             let mut budget = BraceBudget::default();
             for st in &stages {
@@ -1145,6 +1232,14 @@ impl Shell {
                     expand::MAX_BRACE_FIELDS,
                     expand::MAX_BRACE_BYTES,
                     expand::MAX_BRACE_DEPTH
+                );
+                self.last_exit_code = 1;
+                Flow::Stop
+            }
+            ExpandError::ParamUnsupported(raw) => {
+                eprintln!(
+                    "oxsh: unsupported or malformed parameter expansion {}; the command and the rest of the line were not run",
+                    expand::param_diagnostic(&raw)
                 );
                 self.last_exit_code = 1;
                 Flow::Stop
@@ -1414,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Known limitation (IN3): $# and ${#} must agree; currently $# -> \"0\" but ${#} -> \"\"."]
+    #[ignore = "Known limitation (IN3): $# and ${#} must agree; $# -> \"0\", but since #35 ${#} is refused as an unsupported braced parameter expansion (error, rc 1)."]
     fn braced_and_unbraced_specials_agree() {
         let v = scripting::ShellVars::new();
         assert_eq!(expand_with("$#", &v), expand_with("${#}", &v));
@@ -1533,6 +1628,28 @@ mod tests {
             let next = sh.process_interactive_line("true", mode);
             assert_eq!(next, LineOutcome::Continue);
             assert_eq!(sh.last_exit_code, 0);
+        }
+    }
+
+    #[test]
+    fn interactive_lines_recover_after_unsupported_parameter() {
+        let _guard = INTERRUPT_TEST_LOCK.lock().unwrap();
+        for mode in [HistoryMode::Fallback, HistoryMode::Reedline] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("should_not_exist");
+            let mut sh = Shell::new(Config::default(), Reedline::create());
+            sh.process_interactive_line("Y35=keep", mode);
+            let line = String::from("Y35=new${X35%/}; touch ") + &marker.display().to_string();
+            let outcome = sh.process_interactive_line(&line, mode);
+            assert_eq!(outcome, LineOutcome::Continue);
+            assert_eq!(sh.last_exit_code, 1);
+            assert_eq!(sh.shell_vars.resolve("Y35").as_deref(), Some("keep"));
+            assert!(!marker.exists());
+
+            let outcome = sh.process_interactive_line("Y35=${Y35:-other}", mode);
+            assert_eq!(outcome, LineOutcome::Continue);
+            assert_eq!(sh.last_exit_code, 0);
+            assert_eq!(sh.shell_vars.resolve("Y35").as_deref(), Some("keep"));
         }
     }
 }
