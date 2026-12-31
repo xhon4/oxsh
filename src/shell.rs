@@ -1057,10 +1057,10 @@ impl Shell {
                 // Do not change how an invalid alias itself is reported.
                 if let Ok(rest) = resolve_alias_items(rest, &self.aliases) {
                     for item in &rest {
-                        if let Token::Word(next) = &item.tok {
-                            if let Some(e) = definite_param_error(next.segments()) {
-                                return self.expand_failed(e);
-                            }
+                        if let Token::Word(next) = &item.tok
+                            && let Some(e) = definite_param_error(next.segments())
+                        {
+                            return self.expand_failed(e);
                         }
                     }
                 }
