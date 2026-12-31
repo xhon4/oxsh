@@ -34,6 +34,9 @@ pub enum Command {
     /// A chain segment: words, pipes, redirects and `&`. Aliases and the
     /// pipeline structure are applied when it runs (D10, `parse_pipeline`).
     Simple(Vec<Token>),
+    /// POSIX pipeline negation (`! command`, issue #34): inverts exit status
+    /// (`0` <-> `1`, non-zero -> `0`) on normal completion.
+    Not(Box<Command>),
     /// `if` and every `elif` arm as (condition, body), then `else`.
     If {
         arms: Vec<(List, List)>,
@@ -70,8 +73,8 @@ fn err<T>(msg: impl Into<String>) -> Result<T, ParseError> {
     Err(ParseError { msg: msg.into() })
 }
 
-const KEYWORDS: [&str; 9] = [
-    "if", "then", "elif", "else", "fi", "while", "do", "done", "for",
+const KEYWORDS: [&str; 10] = [
+    "if", "then", "elif", "else", "fi", "while", "do", "done", "for", "!",
 ];
 
 /// The keyword a token spells, if it is one unquoted literal segment equal
@@ -154,7 +157,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let cmd = self.command(ends)?;
-            let compound = !matches!(cmd, Command::Simple(_));
+            let compound = is_compound(&cmd);
             let Some(t) = self.peek() else {
                 items.push((cmd, ChainOp::None));
                 break;
@@ -188,11 +191,46 @@ impl<'a> Parser<'a> {
 
     fn command(&mut self, ends: &[&str]) -> Result<Command, ParseError> {
         match self.peek_kw() {
+            Some("!") => self.negated(ends),
             Some("if") => self.if_clause(),
             Some("while") => self.while_clause(),
             Some("for") => self.for_clause(),
             Some(k) => err(format!("unexpected `{k}`")),
             None => self.simple(ends),
+        }
+    }
+
+    /// POSIX pipeline negation (`! command`). Rejects bare `!`, chained `! !`,
+    /// `!` followed by a separator/pipe/background/closing keyword, or an empty
+    /// command (rc 2, nothing runs).
+    fn negated(&mut self, ends: &[&str]) -> Result<Command, ParseError> {
+        self.pos += 1;
+        match self.peek() {
+            None => err("expected command after `!`"),
+            Some(t) if keyword(t) == Some("!") => err("unexpected `!` after `!`"),
+            Some(t) if keyword(t) == Some("if") => self.if_clause().map(|c| Command::Not(Box::new(c))),
+            Some(t) if keyword(t) == Some("while") => {
+                self.while_clause().map(|c| Command::Not(Box::new(c)))
+            }
+            Some(t) if keyword(t) == Some("for") => {
+                self.for_clause().map(|c| Command::Not(Box::new(c)))
+            }
+            Some(t) if keyword(t).is_some() => {
+                err(format!("unexpected `{}` after `!`", spelling(t)))
+            }
+            Some(t)
+                if t.op_kind()
+                    .is_some_and(|k| k.is_chain() || matches!(k, OpKind::Pipe | OpKind::Background)) =>
+            {
+                err(format!("unexpected `{}` after `!`", spelling(t)))
+            }
+            Some(_) => {
+                let inner = self.simple(ends)?;
+                if matches!(&inner, Command::Simple(t) if t.is_empty()) {
+                    return err("expected command after `!`");
+                }
+                Ok(Command::Not(Box::new(inner)))
+            }
         }
     }
 
@@ -206,6 +244,11 @@ impl<'a> Parser<'a> {
                 && matches!(keyword(t), Some("if" | "while" | "for"))
             {
                 return err("control-flow statements in a pipeline are not supported");
+            }
+            if toks.last().and_then(Token::op_kind) == Some(OpKind::Pipe)
+                && keyword(t) == Some("!")
+            {
+                return err("unexpected `!` after `|`");
             }
             if t.op_kind().is_some_and(OpKind::is_chain) {
                 break;
@@ -400,6 +443,14 @@ fn spelling(t: &Token) -> String {
     }
 }
 
+fn is_compound(cmd: &Command) -> bool {
+    match cmd {
+        Command::Simple(_) => false,
+        Command::Not(inner) => is_compound(inner),
+        Command::If { .. } | Command::While { .. } | Command::For { .. } => true,
+    }
+}
+
 fn unexpected<T>(t: &Token) -> Result<T, ParseError> {
     err(format!("unexpected `{}`", spelling(t)))
 }
@@ -422,35 +473,40 @@ mod tests {
         parse(&lex(s).unwrap(), s)
     }
 
+    fn show_cmd(c: &Command) -> String {
+        match c {
+            Command::Simple(t) => format!(
+                "S({})",
+                t.iter().map(spelling).collect::<Vec<_>>().join(" ")
+            ),
+            Command::Not(inner) => format!("Not({})", show_cmd(inner)),
+            Command::If { arms, else_body } => {
+                let mut s = String::from("If[");
+                for (c, b) in arms {
+                    s += &format!("({}?{})", show(c), show(b));
+                }
+                if let Some(e) = else_body {
+                    s += &format!("else {}", show(e));
+                }
+                s + "]"
+            }
+            Command::While { cond, body } => {
+                format!("While[{}?{}]", show(cond), show(body))
+            }
+            Command::For {
+                var, items, body, ..
+            } => {
+                format!("For[{var} in {}: {}]", items.join(","), show(body))
+            }
+        }
+    }
+
     /// A compact rendering of the AST: S(words) for simple commands.
     fn show(l: &List) -> String {
         l.items
             .iter()
             .map(|(c, op)| {
-                let c = match c {
-                    Command::Simple(t) => format!(
-                        "S({})",
-                        t.iter().map(spelling).collect::<Vec<_>>().join(" ")
-                    ),
-                    Command::If { arms, else_body } => {
-                        let mut s = String::from("If[");
-                        for (c, b) in arms {
-                            s += &format!("({}?{})", show(c), show(b));
-                        }
-                        if let Some(e) = else_body {
-                            s += &format!("else {}", show(e));
-                        }
-                        s + "]"
-                    }
-                    Command::While { cond, body } => {
-                        format!("While[{}?{}]", show(cond), show(body))
-                    }
-                    Command::For {
-                        var, items, body, ..
-                    } => {
-                        format!("For[{var} in {}: {}]", items.join(","), show(body))
-                    }
-                };
+                let c = show_cmd(c);
                 let op = match op {
                     ChainOp::Semicolon => ";",
                     ChainOp::And => "&&",
@@ -643,10 +699,58 @@ mod tests {
     /// CF2: random soups of keywords, words and operators always give a
     /// list or an error (no panic), deterministically.
     #[test]
+    fn bang_negation_parses_and_rejects_invalid_forms() {
+        assert_eq!(ok("! /bin/false"), "Not(S(/bin/false))");
+        assert_eq!(ok("! a | b"), "Not(S(a | b))");
+        assert_eq!(ok("! a && b || ! c"), "Not(S(a))&& S(b)|| Not(S(c))");
+        assert_eq!(
+            ok("if ! a; then b; elif ! c; then d; else e; fi"),
+            "If[(Not(S(a));?S(b);)(Not(S(c));?S(d);)else S(e);]"
+        );
+        assert_eq!(ok("while ! a; do b; done"), "While[Not(S(a));?S(b);]");
+        assert_eq!(ok("! if a; then b; fi"), "Not(If[(S(a);?S(b);)])");
+        assert_eq!(ok("! while a; do b; done"), "Not(While[S(a);?S(b);])");
+        assert_eq!(ok("! for i in 1; do b; done"), "Not(For[i in 1: S(b);])");
+        // Legacy forms without semicolons
+        assert_eq!(ok("if ! a; then b fi"), "If[(Not(S(a));?S(b))]");
+        assert_eq!(ok("while ! a do b done"), "While[Not(S(a))?S(b)]");
+        // Non-keyword ! positions
+        assert_eq!(ok("'!' a"), "S(! a)");
+        assert_eq!(ok(r#""!" a"#), "S(! a)");
+        assert_eq!(ok(r"\! a"), "S(! a)");
+        assert_eq!(ok("!a"), "S(!a)");
+        assert_eq!(ok("echo !"), "S(echo !)");
+        assert_eq!(ok("test ! -f x"), "S(test ! -f x)");
+        assert_eq!(ok("[ ! -f x ]"), "S([ ! -f x ])");
+        assert_eq!(ok("for i in !; do echo $i; done"), "For[i in !: S(echo $i);]");
+        // Syntax errors
+        for s in [
+            "!",
+            "!; a",
+            "! && a",
+            "! || a",
+            "! | a",
+            "! &",
+            "! ! a",
+            "! ! ! a",
+            "if !; then a; fi",
+            "if ! then a; fi",
+            "while !; do a; done",
+            "while ! do a; done",
+            "a | ! b",
+            "a | !",
+            "! if a; then b; fi > f",
+            "for ! in a; do b; done",
+        ] {
+            assert!(p(s).is_err(), "expected syntax error for: {s}");
+        }
+    }
+
+    #[test]
     fn keyword_soups_never_panic() {
-        const V: [&str; 20] = [
+        const V: [&str; 21] = [
             "if", "then", "elif", "else", "fi", "while", "do", "done", "for", "in", "i", ";", "&&",
-            "||", "|", ">", "f", "'fi'", "$X", "&",
+            "||", "|", ">", "f", "'fi'", "$X", "&", "!",
         ];
         let mut x: u64 = 0x5eed;
         for _ in 0..3000 {

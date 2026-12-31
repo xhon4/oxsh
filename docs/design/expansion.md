@@ -513,6 +513,14 @@ simple     := one chain segment: every token up to the next ';' '&&' '||' or the
 - **Statements anywhere in a line** (debt B12 falls out): `echo a; for i in 1 2; do /bin/echo $i; done; echo b`,
   `if …; fi && echo ok` and `true; if …; fi` parse and run as statements. On main and v4 a statement had to be the whole
   line; mid-line keywords ran as commands (`for: not found`) and the rest of the line went on.
+- **`!` pipeline negation (issue #34):** an unquoted literal `!` in command position (at the start of a pipeline or
+  control-flow statement) inverts the exit status of the following pipeline or statement (`0` becomes `1`, non-zero
+  becomes `0`) on normal completion, updating `$?`. Refusals (`Flow::Stop`, such as D5 or unsupported `${...}`),
+  `exit` (`Flow::Exit`), and Ctrl-C (`Flow::Abort`, rc 130) are preserved rather than inverted. Bare `!`, `! !`,
+  `!` followed by a separator/pipe/background/closing keyword, and `!` immediately after `|` are syntax errors (rc 2,
+  nothing on the line runs), matching POSIX, dash, and zsh. Quoted/escaped/expanded `!`, attached forms like `!cmd`,
+  and `!` in argument positions are not reserved words, and interactive `!!`/`!$` history expansion runs before
+  parsing and does not trigger on `! `.
 
 ### 12.2 Kept from main on purpose
 
@@ -561,7 +569,8 @@ test runs oxsh on each statement in a temporary directory and compares. Bounded:
 
 ### 12.5 Not done (documented)
 
-`break`/`continue` (still ordinary commands, `not found`), `until`, `case`, functions, `!`, `( )`/`{ }` groups,
+`break`/`continue` (still ordinary commands, `not found`), `until`, `case`, functions, `( )`/`{ }` groups,
 redirects or `&` on a statement, statements as pipeline stages, newline as a separator (a newline inside `-c` keeps
-main), `for` without `in`, and real word semantics for `for` items. Each is a syntax error or keeps main's behaviour,
-as listed above; none runs a different branch than written.
+main), `for` without `in`, and real word semantics for `for` items. Each is either a syntax error (rc 2, nothing
+runs) or keeps main's behaviour (for example, running as an ordinary command that fails with exit status 127), so
+unimplemented control-flow forms such as `until` or `break`/`continue` do not have their POSIX control-flow effect.

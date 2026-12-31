@@ -158,6 +158,7 @@ fn d5_in_list(list: &cf::List, aliases: &HashMap<String, String>) -> Option<Stri
 fn d5_in_command(cmd: &cf::Command, aliases: &HashMap<String, String>) -> Option<String> {
     match cmd {
         cf::Command::Simple(toks) => d5_in_simple(toks, aliases),
+        cf::Command::Not(inner) => d5_in_command(inner, aliases),
         cf::Command::If { arms, else_body } => arms
             .iter()
             .find_map(|(c, b)| d5_in_list(c, aliases).or_else(|| d5_in_list(b, aliases)))
@@ -895,18 +896,7 @@ impl Shell {
                 continue;
             }
             self.shell_vars.set("?", &self.last_exit_code.to_string());
-            let flow = match cmd {
-                cf::Command::Simple(toks) => self.run_segment(
-                    toks.iter()
-                        .cloned()
-                        .map(|tok| Item {
-                            tok,
-                            from_alias: false,
-                        })
-                        .collect(),
-                ),
-                _ => self.run_statement(cmd),
-            };
+            let flow = self.run_cf_command(cmd);
             match flow {
                 Flow::Next => {}
                 Flow::Abort => {
@@ -971,10 +961,40 @@ impl Shell {
         }
     }
 
+    /// Run one command from a list, handling `!` pipeline negation (#34).
+    fn run_cf_command(&mut self, cmd: &cf::Command) -> Flow {
+        match cmd {
+            cf::Command::Simple(toks) => self.run_segment(
+                toks.iter()
+                    .cloned()
+                    .map(|tok| Item {
+                        tok,
+                        from_alias: false,
+                    })
+                    .collect(),
+            ),
+            cf::Command::Not(inner) => {
+                let flow = self.run_cf_command(inner);
+                match flow {
+                    Flow::Next => {
+                        if executor::was_interrupted() {
+                            self.last_exit_code = 130;
+                            return Flow::Abort;
+                        }
+                        self.last_exit_code = if self.last_exit_code == 0 { 1 } else { 0 };
+                        Flow::Next
+                    }
+                    other => other,
+                }
+            }
+            _ => self.run_statement(cmd),
+        }
+    }
+
     /// Run an `if`, `while` or `for` statement (§12.2).
     fn run_statement(&mut self, cmd: &cf::Command) -> Flow {
         match cmd {
-            cf::Command::Simple(_) => Flow::Next,
+            cf::Command::Simple(_) | cf::Command::Not(_) => Flow::Next,
             cf::Command::For {
                 var,
                 items,
@@ -1451,6 +1471,19 @@ mod tests {
     fn suggests_from_known_commands() {
         let known = vec!["git".to_string()];
         assert_eq!(suggest_correction("gti", &known), Some("git".to_string()));
+    }
+
+    #[test]
+    fn history_expansion_does_not_conflict_with_bang_negation() {
+        assert!(!has_unquoted_bang("! /bin/false"));
+        assert!(!has_unquoted_bang("if ! /bin/false; then echo ok; fi"));
+        assert!(has_unquoted_bang("!!"));
+        assert!(has_unquoted_bang("! !!"));
+        assert!(has_unquoted_bang("echo !$"));
+        assert_eq!(
+            expand_bang_history("! !!", "/bin/false", "/bin/false"),
+            "! /bin/false"
+        );
     }
 
     #[test]
