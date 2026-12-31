@@ -398,3 +398,87 @@ fn several_prefixes_before_valid_commands_still_apply() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(text(&o.stdout), "set set\n");
 }
+
+/// Round 3 (Advocate r2 B1): the D5 pre-refusal before env prefixes must look
+/// only at the first argument. A non-literal command word (`$CMD`, `${...}`,
+/// `$(...)`) or an operator kept as text (`&`) is not skipped in favour of a
+/// later literal argument that happens to be a builtin name. Expected rc,
+/// stdout and stderr are those of main (f4db71e).
+#[test]
+fn non_literal_command_words_after_prefixes_are_not_refused_as_builtins() {
+    let cases: &[(&str, i32, &str, &str)] = &[
+        ("CMD=/bin/echo; A=1 $CMD cd | cat", 0, "cd\n", ""),
+        (
+            "BIN=/bin; A=1 $BIN/echo exit > out; /bin/cat out",
+            0,
+            "exit\n",
+            "",
+        ),
+        ("A=1 /bin/${X:-echo} read | cat", 0, "read\n", ""),
+        ("CMD=/bin/echo; ARG=-n; A=1 $CMD $ARG cd | cat", 0, "cd", ""),
+        (
+            "CMD=/bin/echo; alias run=\"\\$CMD cd\"; A=1 run | cat",
+            0,
+            "cd\n",
+            "",
+        ),
+        (
+            "A=1 & cd > out",
+            127,
+            "",
+            "oxsh: &: No such file or directory (os error 2)\n",
+        ),
+        // Further variants from the same review.
+        ("CMD=/bin/echo; A=1 \"$CMD\" cd | cat", 0, "cd\n", ""),
+        ("A=1 $(/bin/echo /bin/echo) cd | cat", 0, "cd\n", ""),
+        (
+            "CMD=/bin/echo; A=1 B=2 $CMD exit > out; /bin/cat out",
+            0,
+            "exit\n",
+            "",
+        ),
+        (
+            "unset U; A=1 $U cd > out",
+            127,
+            "",
+            "oxsh: : No such file or directory (os error 2)\n",
+        ),
+        (
+            "A=1 > out $CMD cd",
+            127,
+            "",
+            "oxsh: : No such file or directory (os error 2)\n",
+        ),
+    ];
+    for (c, rc, stdout, stderr) in cases {
+        let f = Fixture::new();
+        let o = f.run(c);
+        assert_eq!(o.status.code(), Some(*rc), "{c}: {}", text(&o.stderr));
+        assert_eq!(text(&o.stdout), *stdout, "{c}");
+        assert_eq!(text(&o.stderr), *stderr, "{c}");
+    }
+}
+
+/// Round 3: literal builtin command words after prefixes are still refused
+/// before the prefixes run, including after a leading redirect or a
+/// builtin alias.
+#[test]
+fn literal_redirected_builtins_after_prefixes_are_still_refused() {
+    for c in [
+        "A=$(touch m1) cd > victim",
+        "A=$(touch m1) B=1 > victim cd",
+        "A=$(touch m1) B=1 cd | cat",
+        "alias boom=cd; A=$(touch m1) B=1 boom > victim",
+        "A=$(touch m1) exit > victim",
+    ] {
+        let f = Fixture::new();
+        let o = f.run(c);
+        assert_eq!(o.status.code(), Some(1), "{c}: {}", text(&o.stderr));
+        assert!(
+            text(&o.stderr).contains("not supported for builtins yet"),
+            "{c}: {}",
+            text(&o.stderr)
+        );
+        f.assert_untouched(c);
+    }
+}

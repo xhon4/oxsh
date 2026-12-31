@@ -1077,10 +1077,13 @@ impl Shell {
                 if let Ok(resolved) = &resolved
                     && has_pipe_or_redirect(resolved)
                     && let Some(stage) = sparse::parse_pipeline(resolved.clone()).first()
-                    && let Some(name) = stage.items.iter().find_map(|it| match it {
-                        StageItem::Arg(Arg::Word { word, .. }) => word.literal_text(),
-                        _ => None,
-                    })
+                    // Only the first argument is the command word: a
+                    // non-literal one ($CMD, ${...}, $(...), or an
+                    // operator kept as text) must not be skipped in favour
+                    // of a later literal argument.
+                    && let Some(StageItem::Arg(Arg::Word { word, .. })) =
+                        stage.items.iter().find(|it| matches!(it, StageItem::Arg(_)))
+                    && let Some(name) = word.literal_text()
                     && builtins::BUILTIN_NAMES.contains(&name.as_str())
                 {
                     eprintln!(
