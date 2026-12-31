@@ -47,6 +47,9 @@ pub enum Command {
     For {
         var: String,
         items: Vec<String>,
+        /// Original list words, used only to refuse unsupported braced
+        /// parameters (#35). The items themselves keep their raw text.
+        list_words: Vec<super::lex::Word>,
         body: List,
     },
 }
@@ -316,14 +319,16 @@ impl<'a> Parser<'a> {
                 None => return err("unterminated `for` (missing `do`)"),
                 Some(t) if t.op_kind() == Some(OpKind::Semi) => {
                     let items = self.items(first, self.pos);
+                    let list_words = self.list_words(first, self.pos);
                     self.pos += 1;
                     self.expect("do", "for")?;
-                    return self.for_body(var, items);
+                    return self.for_body(var, items, list_words);
                 }
                 Some(t) if self.legacy && keyword(t) == Some("do") => {
                     let items = self.items(first, self.pos);
+                    let list_words = self.list_words(first, self.pos);
                     self.pos += 1;
-                    return self.for_body(var, items);
+                    return self.for_body(var, items, list_words);
                 }
                 Some(Token::Word(_)) => self.pos += 1,
                 Some(t) => {
@@ -336,12 +341,34 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn for_body(&mut self, var: String, items: Vec<String>) -> Result<Command, ParseError> {
+    fn for_body(
+        &mut self,
+        var: String,
+        items: Vec<String>,
+        list_words: Vec<super::lex::Word>,
+    ) -> Result<Command, ParseError> {
         let body = self.list(&["done"])?;
         non_empty(&body, "empty loop body")?;
         self.expect("done", "for")?;
         self.depth -= 1;
-        Ok(Command::For { var, items, body })
+        Ok(Command::For {
+            var,
+            items,
+            list_words,
+            body,
+        })
+    }
+
+    fn list_words(&self, a: usize, b: usize) -> Vec<super::lex::Word> {
+        self.toks
+        .get(a..b)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|t| match t {
+            Token::Word(w) => Some(w.clone()),
+            Token::Op(_) => None,
+        })
+            .collect()
     }
 
     /// Main's item semantics: the raw text of tokens `a..b`, split on blanks.
@@ -418,7 +445,9 @@ mod tests {
                     Command::While { cond, body } => {
                         format!("While[{}?{}]", show(cond), show(body))
                     }
-                    Command::For { var, items, body } => {
+                    Command::For {
+                        var, items, body, ..
+                    } => {
                         format!("For[{var} in {}: {}]", items.join(","), show(body))
                     }
                 };

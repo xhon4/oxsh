@@ -514,8 +514,8 @@ impl Lexer<'_> {
     /// The end of every form is found by lexing the operand with the normal
     /// rules (quotes, escapes, nested `${}`, `$()`, backticks), so a `}` or a
     /// separator inside them never ends the expansion (D6, D9). Only `:-` is
-    /// evaluated; other operators keep main's result (the braced text is looked
-    /// up as one name), and their operand is never run.
+    /// evaluated; other operators are refused when expanded (#35), and their
+    /// operand is never run.
     fn brace_param(&mut self, piece: &mut Piece, q: Quoting) -> Result<(), SyntaxError> {
         let start = self.i;
         let name_start = self.i + 2;
@@ -582,7 +582,7 @@ impl Lexer<'_> {
             }
             Some(_) => {
                 // Any other operator (or a malformed name): find the end with
-                // the operand rules, keep main's lookup of the whole text.
+                // the operand rules; expansion refuses the whole text (#35).
                 self.i = j;
                 let (_, _, end) = self.brace_operand(q)?;
                 piece.segs.push(Segment::Param {

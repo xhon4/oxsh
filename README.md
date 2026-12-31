@@ -55,6 +55,8 @@ echo "editor: ${EDITOR:-vi}"
 
 Also supported: `for`/`while`/`if` blocks, `&&`/`||` chains, pipes, redirects for external commands (`<`, `>`, `>>`, `2>`, `2>>`, `2>&1`), `VAR=val cmd` prefixes, `${VAR:-default}`, command substitution (`$(...)` and backticks), trailing background jobs (`cmd &`, with `$!`), and brace expansion (`{a,b}`, `{1..5}`).
 
+Parameter expansions support `${VAR}` and `${VAR:-default}`. Other or malformed braced parameter forms produce an explicit error, and the command and the rest of the line do not run.
+
 ### ⚠️ Known Limitations
 oxsh is not a full POSIX shell yet. Notable gaps, most of them tracked in the [issue tracker](https://github.com/xhon4/oxsh/issues):
 

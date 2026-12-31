@@ -75,6 +75,8 @@ pub enum ExpandError {
     Ambiguous,
     /// `$((...))` is not supported yet (D-AR).
     ArithUnsupported,
+    /// An unimplemented or malformed ${...} parameter expansion (#35).
+    ParamUnsupported(String),
     /// Brace expansion would exceed `MAX_BRACE_FIELDS` words for one word,
     /// or `MAX_BRACE_BYTES` of output for one command (D-BR).
     BraceLimit,
@@ -183,8 +185,9 @@ fn push_segments(
                 op,
                 operand,
                 q,
-                ..
+                raw,
             } => {
+                check_param(*braced, name, raw)?;
                 b.keep = true;
                 let prov = if *q == Quoting::Unquoted {
                     Prov::Expanded
@@ -232,6 +235,71 @@ fn push_segments(
     Ok(())
 }
 
+/// Plain parameter names that oxsh looks up: identifiers (the lexer's rule),
+/// positional numbers, and the one-character special parameters.
+fn supported_param_name(name: &str) -> bool {
+    if matches!(name, "?" | "$" | "!" | "#" | "@" | "*" | "-") {
+        return true;
+    }
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| (c.is_alphanumeric() || c == '_') && !c.is_ascii_digit())
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+pub(crate) fn check_param(braced: bool, name: &str, raw: &str) -> Result<(), ExpandError> {
+    if braced && !supported_param_name(name) {
+        return Err(ExpandError::ParamUnsupported(raw.to_string()));
+    }
+    Ok(())
+}
+
+/// Check the braced parameters that this expansion will evaluate, without
+/// running any command substitution. Defaults remain lazy (D9): an unused
+/// default operand is not evaluated and therefore is not refused.
+pub fn check_params(segs: &[Segment], ctx: &dyn ExpandCtx) -> Result<(), ExpandError> {
+    for seg in segs {
+        if let Segment::Param {
+            name,
+            braced,
+            op,
+            operand,
+            raw,
+            ..
+        } = seg
+        {
+            check_param(*braced, name, raw)?;
+            if let (ParamOp::UseDefault, Some(w)) = (op, operand)
+                && ctx.var(name, *braced).as_deref().is_none_or(str::is_empty)
+            {
+                check_params(w.segments(), ctx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A diagnostic-safe, bounded rendering of the refused expansion.
+pub fn param_diagnostic(raw: &str) -> String {
+    const LIMIT: usize = 80;
+    let mut shown = String::new();
+    for c in raw.chars().take(LIMIT) {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    if raw.chars().count() > LIMIT {
+        shown.push_str("...");
+    }
+    shown
+}
+
 /// `expand_word_in` with a budget of its own (tests).
 #[cfg(test)]
 pub fn expand_word(w: &Word, ctx: &mut dyn ExpandCtx) -> Result<Vec<Field>, ExpandError> {
@@ -252,6 +320,7 @@ pub fn expand_word_in(
         keep: false,
         out: Vec::new(),
     };
+    check_params(w.segments(), ctx)?;
     push_segments(w.segments(), ctx, &mut b, false)?;
     let home = ctx.home();
     let glob_on = ctx.glob_enabled();
@@ -282,6 +351,7 @@ pub fn expand_assignment_value(
         keep: false,
         out: Vec::new(),
     };
+    check_params(segs, ctx)?;
     push_segments(segs, ctx, &mut b, true)?;
     let mut chars: Vec<Ch> = Vec::new();
     for f in b.finish() {
@@ -892,5 +962,54 @@ mod tests {
     #[test]
     fn backslash_literal_in_double_quotes() {
         assert_eq!(ex("\"a\\nb\"", &mut ctx(&[])), ["a\\nb"]);
+    }
+
+    #[test]
+    fn unsupported_braced_parameters_are_explicit_errors() {
+        for bad in [
+            "${X%/}", "${#X}", "${X:+w}", "${X:=d}", "${}", "${1x}", "${${X}}", "${#X:-d}",
+        ] {
+            for input in [bad.to_string(), format!("\"{bad}\""), format!("Y={bad}")] {
+                let mut c = ctx(&[("X", "abc")]);
+                let toks = lex(&input).unwrap();
+                let Token::Word(w) = &toks[0] else {
+                    panic!("no word")
+                };
+                let want = Err(ExpandError::ParamUnsupported(bad.to_string()));
+                assert_eq!(expand_word(w, &mut c).map(|_| ()), want, "{input}");
+                if let Some((_, value)) = w.assignment() {
+                    assert_eq!(
+                        expand_assignment_value(&value, &mut c).map(|_| ()),
+                        want,
+                        "{input}"
+                    );
+                }
+                assert!(c.ran.is_empty(), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn parameter_precheck_prevents_substitutions_and_preserves_lazy_defaults() {
+        let mut c = ctx(&[("X", "abc"), ("E", "")]);
+        let toks = lex("Y=$(touch sub)${E:-${U:-${X%/}}}").unwrap();
+        let Token::Word(w) = &toks[0] else {
+            panic!("no word")
+        };
+        let want = Err(ExpandError::ParamUnsupported("${X%/}".into()));
+        assert_eq!(check_params(w.segments(), &c), want);
+        let (_, value) = w.assignment().unwrap();
+        assert_eq!(check_params(&value, &c), want);
+        assert_eq!(expand_word(w, &mut c).map(|_| ()), want);
+        assert!(c.ran.is_empty());
+
+        let toks = lex("${X:-${X%/}} '${X%/}' \\${X%/}").unwrap();
+        for t in toks {
+            if let Token::Word(w) = t {
+                assert_eq!(check_params(w.segments(), &c), Ok(()));
+            }
+        }
+        assert_eq!(ex("${X:-${X%/}}", &mut c), ["abc"]);
+        assert_eq!(ex("'${X%/}' \\${X%/}", &mut c), ["${X%/}", "${X%/}"]);
     }
 }

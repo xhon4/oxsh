@@ -228,6 +228,33 @@ fn expand_arg(
     }
 }
 
+fn check_stage_params(stages: &[Stage], ctx: &dyn ExpandCtx) -> Result<(), ExpandError> {
+    for st in stages {
+        for item in &st.items {
+            let arg = match item {
+                StageItem::Arg(a) | StageItem::Redirect { target: a, .. } => a,
+                StageItem::MergeStderr => continue,
+            };
+            if let Arg::Word { word, .. } = arg {
+                expand::check_params(word.segments(), ctx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Before an env-prefix is evaluated: if the following command contains a
+/// parameter error that the prefix cannot change (it is not inside a lazy
+/// default), refuse now. Defaults are checked later, with the prefix applied.
+fn definite_param_error(segs: &[syntax::lex::Segment]) -> Option<ExpandError> {
+    segs.iter().find_map(|seg| match seg {
+        syntax::lex::Segment::Param {
+            name, braced, raw, ..
+        } => expand::check_param(*braced, name, raw).err(),
+        _ => None,
+    })
+}
+
 /// Expand a stage into an executor command, in source order.
 fn build_command(
     st: &Stage,
@@ -945,7 +972,21 @@ impl Shell {
     fn run_statement(&mut self, cmd: &cf::Command) -> Flow {
         match cmd {
             cf::Command::Simple(_) => Flow::Next,
-            cf::Command::For { var, items, body } => {
+            cf::Command::For {
+                var,
+                items,
+                list_words,
+                body,
+            } => {
+                let ctx = ShellCtx {
+                    vars: &self.shell_vars,
+                    glob: self.config.shell.glob,
+                };
+                for w in list_words {
+                    if let Err(e) = expand::check_params(w.segments(), &ctx) {
+                        return self.expand_failed(e);
+                    }
+                }
                 for item in items {
                     self.shell_vars.set(var, item);
                     let flow = self.run_body(body);
@@ -1011,6 +1052,19 @@ impl Shell {
                 vars: &self.shell_vars,
                 glob: self.config.shell.glob,
             };
+            if items.len() > 1 {
+                let rest: Vec<Item> = items.iter().skip(1).cloned().collect();
+                // Do not change how an invalid alias itself is reported.
+                if let Ok(rest) = resolve_alias_items(rest, &self.aliases) {
+                    for item in &rest {
+                        if let Token::Word(next) = &item.tok {
+                            if let Some(e) = definite_param_error(next.segments()) {
+                                return self.expand_failed(e);
+                            }
+                        }
+                    }
+                }
+            }
             let val = match expand::expand_assignment_value(&value, &mut ctx) {
                 Ok(v) => v,
                 Err(e) => return self.expand_failed(e),
@@ -1054,6 +1108,11 @@ impl Shell {
                 vars: &self.shell_vars,
                 glob: self.config.shell.glob,
             };
+            // #35: refuse unsupported parameters anywhere in the pipeline
+            // before any of its command substitutions or redirections run.
+            if let Err(e) = check_stage_params(&stages, &ctx) {
+                return self.expand_failed(e);
+            }
             // D-BR: one brace-output budget for the whole pipeline.
             let mut budget = BraceBudget::default();
             for st in &stages {
@@ -1145,6 +1204,14 @@ impl Shell {
                     expand::MAX_BRACE_FIELDS,
                     expand::MAX_BRACE_BYTES,
                     expand::MAX_BRACE_DEPTH
+                );
+                self.last_exit_code = 1;
+                Flow::Stop
+            }
+            ExpandError::ParamUnsupported(raw) => {
+                eprintln!(
+                    "oxsh: unsupported or malformed parameter expansion {}; the command and the rest of the line were not run",
+                    expand::param_diagnostic(&raw)
                 );
                 self.last_exit_code = 1;
                 Flow::Stop
@@ -1533,6 +1600,28 @@ mod tests {
             let next = sh.process_interactive_line("true", mode);
             assert_eq!(next, LineOutcome::Continue);
             assert_eq!(sh.last_exit_code, 0);
+        }
+    }
+
+    #[test]
+    fn interactive_lines_recover_after_unsupported_parameter() {
+        let _guard = INTERRUPT_TEST_LOCK.lock().unwrap();
+        for mode in [HistoryMode::Fallback, HistoryMode::Reedline] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("should_not_exist");
+            let mut sh = Shell::new(Config::default(), Reedline::create());
+            sh.process_interactive_line("Y35=keep", mode);
+            let line = String::from("Y35=new${X35%/}; touch ") + &marker.display().to_string();
+            let outcome = sh.process_interactive_line(&line, mode);
+            assert_eq!(outcome, LineOutcome::Continue);
+            assert_eq!(sh.last_exit_code, 1);
+            assert_eq!(sh.shell_vars.resolve("Y35").as_deref(), Some("keep"));
+            assert!(!marker.exists());
+
+            let outcome = sh.process_interactive_line("Y35=${Y35:-other}", mode);
+            assert_eq!(outcome, LineOutcome::Continue);
+            assert_eq!(sh.last_exit_code, 0);
+            assert_eq!(sh.shell_vars.resolve("Y35").as_deref(), Some("keep"));
         }
     }
 }
