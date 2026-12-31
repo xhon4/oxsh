@@ -313,3 +313,88 @@ fn environment_prefix_still_controls_lazy_defaults() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(text(&o.stdout), "set\n");
 }
+
+/// Round 2 (B1): every leading environment prefix is skipped before the
+/// command word is resolved as an alias, and every prefix word is checked,
+/// before the first prefix value is evaluated.
+#[test]
+fn prefixes_before_an_alias_are_not_evaluated_when_the_command_is_refused() {
+    let cases = [
+        // 1, 2 and 3 prefixes, alias command word.
+        "alias boom='/bin/echo ${X%/}'; A=$(touch m1) boom; touch after",
+        "alias boom='/bin/echo ${X%/}'; A=$(touch m1) B=1 boom; touch after",
+        "alias boom='/bin/echo ${X%/}'; A=$(touch m1) B=1 C=2 boom; touch after",
+        // 1, 2 and 3 prefixes, direct command word.
+        "A=$(touch m1) /bin/echo ${X%/}; touch after",
+        "A=$(touch m1) B=1 /bin/echo ${X%/}; touch after",
+        "A=$(touch m1) B=1 C=2 /bin/echo ${X%/}; touch after",
+        // A redirect inside the alias body.
+        "alias boom='/bin/echo hi > ${X%/}'; A=$(touch m1) boom; touch after",
+        "alias boom='/bin/echo hi > ${X%/}'; A=$(touch m1) B=1 boom; touch after",
+        "alias boom='> ${X%/}'; A=$(touch m1) B=1 C=2 boom; touch after",
+        // A command substitution in the second (or third) prefix.
+        "alias boom='/bin/echo ${X%/}'; A=1 B=$(touch m2) boom; touch after",
+        "alias boom='/bin/echo ${X%/}'; A=$(touch m1) B=$(touch m2) boom; touch after",
+        "alias boom='/bin/echo ${X%/}'; A=$(touch m1) B=1 C=$(touch m3) boom; touch after",
+        "A=1 B=$(touch m2) /bin/echo ${X%/}; touch after",
+        // An unsupported form in a later prefix word.
+        "alias boom='/bin/echo hi'; A=$(touch m1) B=${Y%/} boom; touch after",
+        "A=$(touch m1) B=1 C=${Y%/} /bin/echo hi; touch after",
+        // Nested aliases, pipelines, chains, loop and branch bodies.
+        "alias b2=boom; alias boom='/bin/echo ${X%/}'; A=$(touch m1) B=1 b2; touch after",
+        "alias boom='B=1 /bin/echo ${X%/}'; A=$(touch m1) boom; touch after",
+        "alias boom='/bin/echo ${X%/}'; A=$(touch m1) B=1 boom | cat; touch after",
+        "alias boom='/bin/echo ${X%/}'; true && A=$(touch m1) B=1 boom; touch after",
+        "alias boom='/bin/echo ${X%/}'; false || A=$(touch m1) B=1 boom; touch after",
+        "alias boom='/bin/echo ${X%/}'; for i in 1; do A=$(touch m1) B=1 boom; done; touch after",
+        "alias boom='/bin/echo ${X%/}'; if true; then A=$(touch m1) B=1 boom; fi; touch after",
+        "alias boom='/bin/echo ${X%/}'; while A=$(touch m1) B=1 boom; do break; done; touch after",
+        // Builtins and redirect-only commands.
+        "alias boom='cd ${X%/}'; A=$(touch m1) B=1 boom; touch after",
+        "A=$(touch m1) B=1 > ${X%/}; touch after",
+        "A=$(touch m1) B=1 C=2 >> ${X%/}; touch after",
+    ];
+    for c in cases {
+        let f = Fixture::new();
+        refused(&f, c);
+        f.assert_untouched(c);
+    }
+}
+
+/// Round 2: D5 skipped only one prefix, so a builtin with a redirect after
+/// two or more prefixes ran the earlier prefix substitutions first.
+#[test]
+fn prefixes_before_a_redirected_builtin_are_not_evaluated() {
+    for c in [
+        "A=$(touch m1) cd > victim; touch after",
+        "A=$(touch m1) B=1 cd > victim; touch after",
+        "A=$(touch m1) B=1 C=2 cd > victim; touch after",
+        "alias boom='cd'; A=$(touch m1) B=1 boom > victim; touch after",
+        "A=1 B=$(touch m2) cd > victim; touch after",
+    ] {
+        let f = Fixture::new();
+        let o = f.run(c);
+        assert_eq!(o.status.code(), Some(1), "{c}: {}", text(&o.stderr));
+        assert!(
+            text(&o.stderr).contains("not supported for builtins yet"),
+            "{c}: {}",
+            text(&o.stderr)
+        );
+        f.assert_untouched(c);
+    }
+}
+
+/// Round 2: valid commands with several prefixes keep working.
+#[test]
+fn several_prefixes_before_valid_commands_still_apply() {
+    let f = Fixture::new();
+    let o = f.run("alias boom='/bin/echo $A$B$C'; A=1 B=2 boom; A=1 B=2 C=3 boom");
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "12\n123\n");
+    let o = f.run("A=1 B=2; /bin/echo $B");
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "2\n");
+    let o = f.run("X=set; A=1 B=2 /bin/echo ${X:-${X%/}} ${X}");
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "set set\n");
+}

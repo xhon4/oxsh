@@ -169,8 +169,19 @@ fn d5_in_command(cmd: &cf::Command, aliases: &HashMap<String, String>) -> Option
     }
 }
 
-/// D5 for one simple command: its literal command word (after one
-/// env-prefix assignment and alias resolution with the aliases defined now)
+/// Number of leading `NAME=value` words that are environment prefixes of a
+/// simple command: every leading assignment except a final one, which is the
+/// command itself (`A=1 B=2` assigns `B`).
+fn leading_assignment_prefixes(items: &[Item]) -> usize {
+    items
+        .iter()
+        .take(items.len().saturating_sub(1))
+        .take_while(|item| matches!(&item.tok, Token::Word(w) if w.assignment().is_some()))
+        .count()
+}
+
+/// D5 for one simple command: its literal command word (after the
+/// env-prefix assignments and alias resolution with the aliases defined now)
 /// is a builtin, and it has a pipe or redirect operator.
 fn d5_in_simple(toks: &[Token], aliases: &HashMap<String, String>) -> Option<String> {
     let mut items: Vec<Item> = toks
@@ -181,15 +192,7 @@ fn d5_in_simple(toks: &[Token], aliases: &HashMap<String, String>) -> Option<Str
             from_alias: false,
         })
         .collect();
-    if let Some(Item {
-        tok: Token::Word(w),
-        ..
-    }) = items.first()
-        && w.assignment().is_some()
-        && items.len() > 1
-    {
-        items.remove(0);
-    }
+    items.drain(..leading_assignment_prefixes(&items));
     // Alias errors are reported when the command runs.
     let items = resolve_alias_items(items, aliases).ok()?;
     if !has_pipe_or_redirect(&items) {
@@ -1053,16 +1056,38 @@ impl Shell {
                 glob: self.config.shell.glob,
             };
             if items.len() > 1 {
-                let rest: Vec<Item> = items.iter().skip(1).cloned().collect();
+                // Every leading prefix, not just the first, so that an alias
+                // after `A=... B=...` is resolved before it is checked.
+                let prefixes = leading_assignment_prefixes(&items);
+                let rest: Vec<Item> = items[prefixes..].to_vec();
                 // Do not change how an invalid alias itself is reported.
-                if let Ok(rest) = resolve_alias_items(rest, &self.aliases) {
-                    for item in &rest {
-                        if let Token::Word(next) = &item.tok
-                            && let Some(e) = definite_param_error(next.segments())
-                        {
-                            return self.expand_failed(e);
-                        }
+                let resolved = resolve_alias_items(rest, &self.aliases);
+                let checked = items[..prefixes]
+                    .iter()
+                    .chain(resolved.as_deref().unwrap_or(&[]).iter());
+                for item in checked {
+                    if let Token::Word(w) = &item.tok
+                        && let Some(e) = definite_param_error(w.segments())
+                    {
+                        return self.expand_failed(e);
                     }
+                }
+                // D5 for a builtin that an alias defined earlier on the line
+                // (or several prefixes) hid from the whole-line check.
+                if let Ok(resolved) = &resolved
+                    && has_pipe_or_redirect(resolved)
+                    && let Some(stage) = sparse::parse_pipeline(resolved.clone()).first()
+                    && let Some(name) = stage.items.iter().find_map(|it| match it {
+                        StageItem::Arg(Arg::Word { word, .. }) => word.literal_text(),
+                        _ => None,
+                    })
+                    && builtins::BUILTIN_NAMES.contains(&name.as_str())
+                {
+                    eprintln!(
+                        "oxsh: {name}: redirections and pipes are not supported for builtins yet (#11); the rest of the line was not run"
+                    );
+                    self.last_exit_code = 1;
+                    return Flow::Stop;
                 }
             }
             let val = match expand::expand_assignment_value(&value, &mut ctx) {
@@ -1481,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Known limitation (IN3): $# and ${#} must agree; currently $# -> \"0\" but ${#} -> \"\"."]
+    #[ignore = "Known limitation (IN3): $# and ${#} must agree; $# -> \"0\", but since #35 ${#} is refused as an unsupported braced parameter expansion (error, rc 1)."]
     fn braced_and_unbraced_specials_agree() {
         let v = scripting::ShellVars::new();
         assert_eq!(expand_with("$#", &v), expand_with("${#}", &v));
