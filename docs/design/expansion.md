@@ -515,14 +515,17 @@ simple     := one chain segment: every token up to the next ';' '&&' '||' or the
   line; mid-line keywords ran as commands (`for: not found`) and the rest of the line went on.
 - **`!` pipeline negation (issue #34):** an unquoted literal `!` in command position (at the start of a pipeline or
   control-flow statement) inverts the exit status of the following pipeline or statement (`0` becomes `1`, non-zero
-  becomes `0`) on normal completion, updating `$?`. Refusals (`Flow::Stop`, such as D5 or unsupported `${...}`),
-  `exit` (`Flow::Exit`), and Ctrl-C (`Flow::Abort`, rc 130) are preserved rather than inverted. Bare `!`, `! !`,
-  `!` followed by a separator/pipe/background/closing keyword, and `!` immediately after `|` are syntax errors (rc 2,
-  nothing on the line runs): `! !` and `|` followed by `!` are rejected by POSIX, dash, and zsh alike, while bare
-  `!` before `;`/`||`/`then` intentionally fails closed with rc 2 like POSIX/dash (zsh 5.9.2 treats bare `!` there
-  as status 1 and continues). Background `&` inside a negated pipeline (`! cmd &`, `! a | b &`, `if ! cmd &; then ...`)
-  is also rejected as a syntax error (rc 2, nothing on the line runs) until `&` is parsed as a real list separator;
-  plain `cmd &` and `! cmd` are unchanged. Quoted/escaped/expanded `!`, attached forms like `!cmd`, and `!` in
+  becomes `0`) on normal completion, updating `$?`. Every oxsh refusal returns `Flow::Stop` (D5, brace limit,
+  unsupported `${...}`, unsupported `$((...))`, alias syntax/command-list errors, post-alias `! ... &`, and `while`
+  `OXSH_MAX_ITERATIONS` cap), which—along with `exit` (`Flow::Exit`) and Ctrl-C (`Flow::Abort`, rc 130)—is preserved
+  rather than inverted and stops the rest of the line. Standard POSIX runtime errors (such as ambiguous redirect, D4)
+  remain `Flow::Next` and are inverted by `!`. Bare `!`, `! !`, `!` followed by a separator/pipe/background/closing
+  keyword, and `!` immediately after `|` are syntax errors (rc 2, nothing on the line runs): `! !` and `|` followed by
+  `!` are rejected by POSIX, dash, and zsh alike, while bare `!` before `;`/`||`/`then` intentionally fails closed
+  with rc 2 like POSIX/dash (zsh 5.9.2 treats bare `!` there as status 1 and continues). Background `&` inside a
+  negated pipeline (`! cmd &`, `! a | b &`, `if ! cmd &; then ...`) is rejected with rc 2 both at parse time (nothing
+  on the line runs) and after alias resolution under `!` (`Flow::Stop`, before any env-prefix substitution runs) until
+  `&` is parsed as a real list separator; plain `cmd &` and `! cmd` are unchanged. Quoted/escaped/expanded `!`, attached forms like `!cmd`, and `!` in
   argument positions are not reserved words, and interactive `!!`/`!$` history expansion runs before parsing and does
   not trigger on `! `.
 
@@ -544,7 +547,7 @@ simple     := one chain segment: every token up to the next ';' '&&' '||' or the
   expanding it, or `0` if none ran (POSIX 2.9.1, zsh, and dash); with assignment prefixes, zsh and dash expand the
   words first and the prefixes afterwards, so a substitution in a prefix counts as the last one. Such a command run
   in the background reports the launch status `0`. Under `!`, the inverted value comes from that status; a `while` that reaches
-  `OXSH_MAX_ITERATIONS` is rc 1. `exit` in a
+  `OXSH_MAX_ITERATIONS` refuses with rc 1 and `Flow::Stop` (the rest of the line does not run, and `!` does not invert it). `exit` in a
   body exits with its code; `exit` in a condition ends the shell with the previous status, as on main (debt, §11). Ctrl-C ends the line with rc 130.
 - `$?` is set before each command, as before.
 
@@ -553,9 +556,10 @@ simple     := one chain segment: every token up to the next ';' '&&' '||' or the
 - The D5 pre-check (§4 D5) is a walk over the whole AST before anything on the line runs: every `Simple`, in every
   condition, branch (taken or not), `elif`, `else` and loop body, at every depth. It cannot skip a fragment: there are
   no fragments, and an unparsable line never runs.
-- A refusal at run time (a builtin produced by expansion or an alias defined earlier on the line, or the D-BR limit)
-  returns `Flow::Stop`, which every enclosing `List`, statement and loop returns at once: the rest of the line does not
-  run and the code is 1. A refused condition is never a false condition. v4's `stopped` flag and the
+- A refusal at run time (D5 via expansion or alias, D-BR brace limit, D-AR `$((...))`, #35 unsupported `${...}`, alias
+  syntax or command-list errors, post-alias `! ... &`, or `while` `OXSH_MAX_ITERATIONS`) returns `Flow::Stop`, which
+  every enclosing `List`, `!`, statement and loop returns at once: the rest of the line does not run and the refusal's
+  exit code (1, or 2 for syntax/negated-`&` refusals) is preserved. A refused condition is never a false condition. v4's `stopped` flag and the
   `execute_line_inner` re-lexing of body strings are removed.
 
 ### 12.4 Invariants and tests

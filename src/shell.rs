@@ -172,7 +172,8 @@ enum Flow {
     Exit,
     /// Ctrl-C during expansion: abandon the rest of the line with `$?=130`.
     Abort,
-    /// A refused command (D5, D-BR): abandon the rest of the line, keeping `$?`.
+    /// A refused command (D5, D-BR, D-AR, #35, alias error, negated `&`, loop
+    /// cap): abandon the rest of the line, keeping `$?`.
     Stop,
 }
 
@@ -183,6 +184,13 @@ fn has_pipe_or_redirect(items: &[Item]) -> bool {
             .op_kind()
             .is_some_and(|k| !k.is_chain() && k != OpKind::Background)
     })
+}
+
+/// Does this segment contain an unquoted background `&` operator?
+fn has_background(items: &[Item]) -> bool {
+    items
+        .iter()
+        .any(|i| i.tok.op_kind() == Some(OpKind::Background))
 }
 
 /// D5 over the whole parsed line, before anything on it runs (§12.3): every
@@ -962,12 +970,13 @@ impl Shell {
 
     /// After a condition ran: `Some(flow)` if the statement must end now.
     /// `exit` in a condition exits as on main; a refusal ends the statement
-    /// with rc 1 and is never a false condition (R2-B1); Ctrl-C is 130.
-    fn cond_ended(&mut self, flow: Flow) -> Option<Flow> {
+    /// preserving its refusal exit code (1 or 2) and is never a false
+    /// condition (R2-B1); Ctrl-C is 130.
+    fn cond_ended(&mut self, code: i32, flow: Flow) -> Option<Flow> {
         match flow {
             Flow::Exit => Some(Flow::Exit),
             Flow::Stop => {
-                self.last_exit_code = 1;
+                self.last_exit_code = code;
                 Some(Flow::Stop)
             }
             Flow::Abort => {
@@ -998,20 +1007,29 @@ impl Shell {
         }
     }
 
+    /// Run a simple command segment, with `negated` true when directly under
+    /// `!` so post-alias background `&` is refused like parse-time `! cmd &`.
+    fn run_simple(&mut self, toks: &[Token], negated: bool) -> Flow {
+        let items = toks
+            .iter()
+            .cloned()
+            .map(|tok| Item {
+                tok,
+                from_alias: false,
+            })
+            .collect();
+        self.run_segment_prefixed(items, None, negated)
+    }
+
     /// Run one command from a list, handling `!` pipeline negation (#34).
     fn run_cf_command(&mut self, cmd: &cf::Command) -> Flow {
         match cmd {
-            cf::Command::Simple(toks) => self.run_segment(
-                toks.iter()
-                    .cloned()
-                    .map(|tok| Item {
-                        tok,
-                        from_alias: false,
-                    })
-                    .collect(),
-            ),
+            cf::Command::Simple(toks) => self.run_simple(toks, false),
             cf::Command::Not(inner) => {
-                let flow = self.run_cf_command(inner);
+                let flow = match inner.as_ref() {
+                    cf::Command::Simple(toks) => self.run_simple(toks, true),
+                    other => self.run_cf_command(other),
+                };
                 match flow {
                     Flow::Next => {
                         if executor::was_interrupted() {
@@ -1062,7 +1080,7 @@ impl Shell {
                 let mut iterations = 0usize;
                 loop {
                     let (cond_code, flow) = self.run_inner(cond);
-                    if let Some(f) = self.cond_ended(flow) {
+                    if let Some(f) = self.cond_ended(cond_code, flow) {
                         return f;
                     }
                     if cond_code != 0 {
@@ -1078,17 +1096,17 @@ impl Shell {
                     iterations += 1;
                     if iterations >= max_iter {
                         eprintln!(
-                            "oxsh: while loop exceeded {max_iter} iterations (set OXSH_MAX_ITERATIONS to raise)"
+                            "oxsh: while loop exceeded {max_iter} iterations (set OXSH_MAX_ITERATIONS to raise); the rest of the line was not run"
                         );
                         self.last_exit_code = 1;
-                        return Flow::Next;
+                        return Flow::Stop;
                     }
                 }
             }
             cf::Command::If { arms, else_body } => {
                 for (cond, body) in arms {
                     let (cond_code, flow) = self.run_inner(cond);
-                    if let Some(f) = self.cond_ended(flow) {
+                    if let Some(f) = self.cond_ended(cond_code, flow) {
                         return f;
                     }
                     if cond_code == 0 {
@@ -1107,15 +1125,16 @@ impl Shell {
     }
 
     /// Run one chain segment: assignments and env-prefix (D11), aliases
-    /// (D10), expansion, then builtin or pipeline dispatch.
-    fn run_segment(&mut self, items: Vec<Item>) -> Flow {
-        self.run_segment_prefixed(items, None)
-    }
-
-    /// `run_segment`; `prefix_cmdsub` is the status of the last command
-    /// substitution in the assignment prefixes already expanded for this
-    /// segment (`None` if none ran).
-    fn run_segment_prefixed(&mut self, items: Vec<Item>, mut prefix_cmdsub: Option<i32>) -> Flow {
+    /// (D10), expansion, then builtin or pipeline dispatch. `prefix_cmdsub` is
+    /// the status of the last command substitution in the assignment prefixes
+    /// already expanded for this segment (`None` if none ran). `negated` is
+    /// true when directly under `!`.
+    fn run_segment_prefixed(
+        &mut self,
+        items: Vec<Item>,
+        mut prefix_cmdsub: Option<i32>,
+        negated: bool,
+    ) -> Flow {
         if let Some(Item {
             tok: Token::Word(w),
             ..
@@ -1127,24 +1146,41 @@ impl Shell {
                 // Every leading prefix, not just the first, so that an alias
                 // after `A=... B=...` is resolved before it is checked.
                 let prefixes = leading_assignment_prefixes(&items);
-                let rest: Vec<Item> = items[prefixes..].to_vec();
-                // Do not change how an invalid alias itself is reported.
-                let resolved = resolve_alias_items(rest, &self.aliases);
-                let checked = items[..prefixes]
-                    .iter()
-                    .chain(resolved.as_deref().unwrap_or(&[]).iter());
-                for item in checked {
+                for item in &items[..prefixes] {
                     if let Token::Word(w) = &item.tok
                         && let Some(e) = definite_param_error(w.segments())
                     {
                         return self.expand_failed(e);
                     }
                 }
+                let rest: Vec<Item> = items[prefixes..].to_vec();
+                let resolved = match resolve_alias_items(rest, &self.aliases) {
+                    Ok(r) => r,
+                    Err((msg, code)) => {
+                        eprintln!("{msg}");
+                        self.last_exit_code = code;
+                        return Flow::Stop;
+                    }
+                };
+                for item in &resolved {
+                    if let Token::Word(w) = &item.tok
+                        && let Some(e) = definite_param_error(w.segments())
+                    {
+                        return self.expand_failed(e);
+                    }
+                }
+                // Post-alias `! ... &` refusal before any prefix substitution runs.
+                if negated && has_background(&resolved) {
+                    eprintln!(
+                        "oxsh: syntax error: background `&` in negated pipeline is not supported; the rest of the line was not run"
+                    );
+                    self.last_exit_code = 2;
+                    return Flow::Stop;
+                }
                 // D5 for a builtin that an alias defined earlier on the line
                 // (or several prefixes) hid from the whole-line check.
-                if let Ok(resolved) = &resolved
-                    && has_pipe_or_redirect(resolved)
-                    && let Some(stage) = sparse::parse_pipeline(resolved.clone()).first()
+                if has_pipe_or_redirect(&resolved)
+                    && let Some(stage) = sparse::parse_pipeline(resolved).first()
                     // Only the first argument is the command word: a
                     // non-literal one ($CMD, ${...}, $(...), or an
                     // operator kept as text) must not be skipped in favour
@@ -1180,8 +1216,11 @@ impl Shell {
             // per command (M8), so nothing reads the environment concurrently.
             let prev = std::env::var(&name).ok();
             unsafe { std::env::set_var(&name, &val) };
-            let flow =
-                self.run_segment_prefixed(items.into_iter().skip(1).collect(), prefix_cmdsub);
+            let flow = self.run_segment_prefixed(
+                items.into_iter().skip(1).collect(),
+                prefix_cmdsub,
+                negated,
+            );
             match prev {
                 Some(v) => unsafe { std::env::set_var(&name, v) },
                 None => unsafe { std::env::remove_var(&name) },
@@ -1194,9 +1233,16 @@ impl Shell {
             Err((msg, code)) => {
                 eprintln!("{msg}");
                 self.last_exit_code = code;
-                return Flow::Next;
+                return Flow::Stop;
             }
         };
+        if negated && has_background(&items) {
+            eprintln!(
+                "oxsh: syntax error: background `&` in negated pipeline is not supported; the rest of the line was not run"
+            );
+            self.last_exit_code = 2;
+            return Flow::Stop;
+        }
         // Any pipe or redirect operator token, even one left as a literal
         // argument because it has no target (D5 is lexical).
         let has_ops = has_pipe_or_redirect(&items);
@@ -1328,9 +1374,11 @@ impl Shell {
                 Flow::Stop
             }
             ExpandError::ArithUnsupported => {
-                eprintln!("oxsh: arithmetic expansion not supported yet");
+                eprintln!(
+                    "oxsh: arithmetic expansion not supported yet; the command and the rest of the line were not run"
+                );
                 self.last_exit_code = 1;
-                Flow::Next
+                Flow::Stop
             }
         }
     }

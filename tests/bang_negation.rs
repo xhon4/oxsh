@@ -635,3 +635,213 @@ fn differential_against_zsh_and_dash() {
         }
     }
 }
+
+#[test]
+fn bang_never_inverts_arith_unsupported_refusal() {
+    // B-r3-1: ArithUnsupported returns Flow::Stop so ! never inverts rc 1 -> 0
+    // and no guarded branch runs.
+    let cases = [
+        "! /bin/echo $((1+1)) && touch DANGER",
+        "! /bin/echo $((1+1)) || touch DANGER",
+        "! /bin/echo $((1+1)); touch DANGER",
+        "if ! /bin/echo $((1+1)); then touch DANGER; else /bin/echo SAFE; fi",
+        "while ! /bin/echo $((1+1)); do touch DANGER; exit 0; done",
+        // Non-! fail-closed consistency: refused condition is never false.
+        "/bin/echo $((1+1)) || touch DANGER",
+        "if /bin/echo $((1+1)); then /bin/echo THEN; else touch DANGER; fi",
+    ];
+    for script in cases {
+        let f = Fixture::new();
+        let o = f.run(script);
+        assert_eq!(
+            o.status.code(),
+            Some(1),
+            "rc for {script}: stderr={}",
+            text(&o.stderr)
+        );
+        assert!(text(&o.stdout).is_empty(), "stdout for {script}");
+        assert!(
+            text(&o.stderr).contains("arithmetic expansion not supported yet"),
+            "stderr for {script}: {}",
+            text(&o.stderr)
+        );
+        assert!(!f.exists("DANGER"), "DANGER must not exist for: {script}");
+    }
+}
+
+#[test]
+fn bang_refuses_background_alias_after_resolution() {
+    // B-r3-2 part 1: post-alias & under ! is refused with rc 2 and Flow::Stop,
+    // matching parse-time `! cmd &`, and before any env-prefix substitution runs.
+    let cases = [
+        "alias mybg='/bin/false &'; ! mybg; touch DANGER",
+        "alias mybg='/bin/false &'; ! mybg && touch DANGER",
+        "alias mybg='/bin/false &'; ! mybg || touch DANGER",
+        "alias mybg='/bin/false &'; if ! mybg; then touch DANGER; else /bin/echo ELSE; fi",
+        "alias mybg='/bin/false &'; while ! mybg; do touch DANGER; exit 0; done",
+        "alias mybg='/bin/false &'; ! A=1 mybg && touch DANGER",
+        "alias mybg='/bin/false &'; ! A=$(touch SIDE) mybg && touch DANGER",
+        "alias a='b'; alias b='/bin/false &'; ! a && touch DANGER",
+        "alias mybg='echo hi &'; ! mybg && touch DANGER",
+        "alias mybg='/bin/true | /bin/false &'; ! mybg && touch DANGER",
+    ];
+    for script in cases {
+        let f = Fixture::new();
+        let o = f.run(script);
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "rc for {script}: stderr={}",
+            text(&o.stderr)
+        );
+        assert!(text(&o.stdout).is_empty(), "stdout for {script}");
+        assert!(
+            text(&o.stderr).contains("background `&` in negated pipeline is not supported"),
+            "stderr for {script}: {}",
+            text(&o.stderr)
+        );
+        assert!(!f.exists("DANGER"), "DANGER must not exist for: {script}");
+        assert!(!f.exists("SIDE"), "SIDE must not exist for: {script}");
+    }
+
+    // Preloaded alias via ~/.oxshrc is also refused under !.
+    let f_rc = Fixture::new();
+    fs::write(
+        f_rc.dir.path().join("home/.oxshrc"),
+        "[aliases]\nmybg = \"/bin/false &\"\n",
+    )
+    .unwrap();
+    let o_rc = f_rc.run("if ! mybg; then touch DANGER; else /bin/echo ELSE; fi");
+    assert_eq!(o_rc.status.code(), Some(2), "stderr: {}", text(&o_rc.stderr));
+    assert!(text(&o_rc.stdout).is_empty());
+    assert!(!f_rc.exists("DANGER"));
+
+    // Quoted & in an alias is a literal argument, NOT a background operator.
+    let f_q = Fixture::new();
+    let o_q = f_q.run("alias qbg='/bin/echo \"&\"'; ! qbg");
+    assert_eq!(o_q.status.code(), Some(1), "stderr: {}", text(&o_q.stderr));
+    assert_eq!(text(&o_q.stdout), "&\n");
+
+    // Background job inside a compound statement body under ! is allowed
+    // (the & is inside the if-body list, not on the negated simple pipeline).
+    let f_if = Fixture::new();
+    let o_if = f_if.run("! if /bin/true; then /bin/false &; fi");
+    assert_eq!(o_if.status.code(), Some(1), "stderr: {}", text(&o_if.stderr));
+}
+
+#[test]
+fn bang_never_inverts_alias_error_refusals() {
+    // B-r3-2 part 2: alias command-list refusal (rc 1) and alias syntax error
+    // (rc 2) return Flow::Stop, preserve their exit codes in conditions, and
+    // run nothing in env-prefixes or guarded branches.
+    let list_cases = [
+        "alias c='/bin/true; /bin/true'; ! c && touch DANGER",
+        "alias c='/bin/true; /bin/true'; ! c || touch DANGER",
+        "alias c='/bin/true; /bin/true'; if ! c; then touch DANGER; else /bin/echo ELSE; fi",
+        "alias c='/bin/true; /bin/true'; ! A=$(touch SIDE) c && touch DANGER",
+    ];
+    for script in list_cases {
+        let f = Fixture::new();
+        let o = f.run(script);
+        assert_eq!(
+            o.status.code(),
+            Some(1),
+            "rc for {script}: stderr={}",
+            text(&o.stderr)
+        );
+        assert!(text(&o.stdout).is_empty(), "stdout for {script}");
+        assert!(
+            text(&o.stderr).contains("command lists in aliases are not supported yet"),
+            "stderr for {script}: {}",
+            text(&o.stderr)
+        );
+        assert!(!f.exists("DANGER"), "DANGER must not exist for: {script}");
+        assert!(!f.exists("SIDE"), "SIDE must not exist for: {script}");
+    }
+
+    let syn_cases = [
+        "alias g='/bin/echo \"x'; ! g && touch DANGER",
+        "alias g='/bin/echo \"x'; if ! g; then touch DANGER; else /bin/echo ELSE; fi",
+        "alias g='/bin/echo \"x'; ! A=$(touch SIDE) g && touch DANGER",
+    ];
+    for script in syn_cases {
+        let f = Fixture::new();
+        let o = f.run(script);
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "rc for {script}: stderr={}",
+            text(&o.stderr)
+        );
+        assert!(text(&o.stdout).is_empty(), "stdout for {script}");
+        assert!(
+            text(&o.stderr).contains("syntax error"),
+            "stderr for {script}: {}",
+            text(&o.stderr)
+        );
+        assert!(!f.exists("DANGER"), "DANGER must not exist for: {script}");
+        assert!(!f.exists("SIDE"), "SIDE must not exist for: {script}");
+    }
+}
+
+#[test]
+fn bang_never_inverts_while_max_iterations_refusal() {
+    // Audit item: while loop exceeding OXSH_MAX_ITERATIONS returns Flow::Stop
+    // (rc 1) so ! never inverts a runaway-loop cap into success.
+    let cases = [
+        "! while /bin/true; do :; done && touch DANGER",
+        "! while /bin/true; do :; done || touch DANGER",
+        "if ! while /bin/true; do :; done; then touch DANGER; else /bin/echo ELSE; fi",
+    ];
+    for script in cases {
+        let f = Fixture::new();
+        let o = f
+            .cmd()
+            .env("OXSH_MAX_ITERATIONS", "3")
+            .args(["-c", script])
+            .write_stdin("")
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(1),
+            "rc for {script}: stderr={}",
+            text(&o.stderr)
+        );
+        assert!(text(&o.stdout).is_empty(), "stdout for {script}");
+        assert!(
+            text(&o.stderr).contains("while loop exceeded 3 iterations"),
+            "stderr for {script}: {}",
+            text(&o.stderr)
+        );
+        assert!(!f.exists("DANGER"), "DANGER must not exist for: {script}");
+    }
+}
+
+#[test]
+fn bang_inverts_posix_ambiguous_redirect_like_dash() {
+    // Audit item: ExpandError::Ambiguous (D4) is a standard POSIX redirection
+    // error, NOT an oxsh-unsupported-feature refusal, so it stays Flow::Next
+    // and ! inverts it from rc 1 to rc 0 (matching dash).
+    let f = Fixture::new();
+    let o = f.run("! /bin/echo hi > $(printf 'p q') && /bin/echo INVERTED");
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "INVERTED\n");
+    assert!(text(&o.stderr).contains("ambiguous redirect"));
+
+    // Differential check against dash on a POSIX redirection error under !.
+    if std::path::Path::new("/bin/dash").exists() {
+        let f2 = Fixture::new();
+        let script = "! /bin/echo hi > /nonexistent_dir_i34/f && /bin/echo INVERTED";
+        let ox = f2.run(script);
+        let dout = std::process::Command::new("/bin/dash")
+            .args(["-c", script])
+            .current_dir(f2.dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(ox.status.code(), Some(0), "oxsh stderr: {}", text(&ox.stderr));
+        assert_eq!(dout.status.code(), Some(0), "dash stderr: {}", text(&dout.stderr));
+        assert_eq!(text(&ox.stdout), "INVERTED\n");
+        assert_eq!(text(&dout.stdout), "INVERTED\n");
+    }
+}
