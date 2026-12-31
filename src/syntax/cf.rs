@@ -361,13 +361,13 @@ impl<'a> Parser<'a> {
 
     fn list_words(&self, a: usize, b: usize) -> Vec<super::lex::Word> {
         self.toks
-        .get(a..b)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|t| match t {
-            Token::Word(w) => Some(w.clone()),
-            Token::Op(_) => None,
-        })
+            .get(a..b)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|t| match t {
+                Token::Word(w) => Some(w.clone()),
+                Token::Op(_) => None,
+            })
             .collect()
     }
 

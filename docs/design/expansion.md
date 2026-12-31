@@ -213,7 +213,6 @@ after the opener would be an operator and write a file (main's fuzz finding `S1}
   an error. Single-quoted and escaped forms remain literal, `$${X}` is still the PID followed by literal text,
   an unterminated `${` remains a syntax error (rc 2), and commands not reached by control flow are not checked.
 
-
 **D10. Aliases** (N11, S6, maintainer: minimal).
 - (a) A command word is alias-eligible only if it has **no expansion segment**. Quoted or escaped literal names keep main: `\g` and `'g'` still use the alias (PR-C).
   - Rationale (R2: I1): `$(echo g)`, `X=g; $X` and `$(true)oxg` let data pick an alias whose body becomes syntax.
