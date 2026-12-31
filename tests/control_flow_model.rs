@@ -9,7 +9,7 @@
 //! computes what oxsh must do: a static refusal anywhere runs nothing (rc 1);
 //! otherwise commands run in order with the per-list chain rule (#12), a
 //! condition's code is restored after it is tested, an `if` with no branch
-//! taken keeps `$?`, and a run-time refusal stops everything (rc 1). The test
+//! taken, or a `while` with zero iterations, sets `$?` to 0, and a run-time refusal stops everything (rc 1). The test
 //! runs `oxsh -c` on each statement in a fresh directory and compares exit
 //! code, stdout and the files left (markers, `a.txt`, `b.txt`).
 //!
@@ -314,20 +314,32 @@ impl Model {
                 }
                 match els {
                     Some(e) => self.list(e),
-                    None => Ctl::Next,
+                    None => {
+                        self.last = 0;
+                        Ctl::Next
+                    }
                 }
             }
-            Cmd::While(c, b) => loop {
-                match self.cond(c) {
-                    None => return Ctl::Stop,
-                    Some(0) => {
-                        if let Ctl::Stop = self.list(b) {
-                            return Ctl::Stop;
+            Cmd::While(c, b) => {
+                let mut iterations = 0usize;
+                loop {
+                    match self.cond(c) {
+                        None => return Ctl::Stop,
+                        Some(0) => {
+                            if let Ctl::Stop = self.list(b) {
+                                return Ctl::Stop;
+                            }
+                            iterations += 1;
+                        }
+                        Some(_) => {
+                            if iterations == 0 {
+                                self.last = 0;
+                            }
+                            return Ctl::Next;
                         }
                     }
-                    Some(_) => return Ctl::Next,
                 }
-            },
+            }
             Cmd::For(b) => {
                 for _ in 0..2 {
                     if let Ctl::Stop = self.list(b) {
