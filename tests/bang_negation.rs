@@ -332,6 +332,110 @@ fn b1_zero_body_compounds_and_empty_expansion_reset_status() {
 }
 
 #[test]
+fn r3_empty_expansion_takes_last_command_substitution_status() {
+    let f = Fixture::new();
+
+    // Advocate r2 B-r2-1: a failing command substitution in a command that
+    // expands to nothing must not be reset to 0 (POSIX 2.9.1).
+    let o = f.run("/bin/false; $(/bin/false) && touch OK_PATH");
+    assert_eq!(o.status.code(), Some(1), "stderr={}", text(&o.stderr));
+    assert!(!f.exists("OK_PATH"), "OK_PATH must not be created");
+
+    let f = Fixture::new();
+    let o = f.run(
+        "/bin/false; $(/bin/false); if [ $? -eq 0 ]; then touch OK_PATH; else touch ERR_PATH; fi",
+    );
+    assert_eq!(o.status.code(), Some(0), "stderr={}", text(&o.stderr));
+    assert!(!f.exists("OK_PATH"));
+    assert!(f.exists("ERR_PATH"));
+
+    let status_cases = [
+        ("/bin/false; $(/bin/false); /bin/echo st=$?", "st=1\n"),
+        ("/bin/true; $(/bin/false); /bin/echo st=$?", "st=1\n"),
+        ("/bin/false; $(/bin/true); /bin/echo st=$?", "st=0\n"),
+        ("/bin/false; $(exit 42); /bin/echo st=$?", "st=42\n"),
+        ("/bin/false; $(/nonexistent_cmd_xyz); /bin/echo st=$?", "st=127\n"),
+        // The last substitution performed decides.
+        ("/bin/false; $(/bin/true) $(/bin/false); /bin/echo st=$?", "st=1\n"),
+        ("/bin/false; $(/bin/false) $(/bin/true); /bin/echo st=$?", "st=0\n"),
+        ("/bin/false; $(/bin/true; /bin/false); /bin/echo st=$?", "st=1\n"),
+        ("/bin/false; `/bin/false`; /bin/echo st=$?", "st=1\n"),
+        // Assignment prefixes: zsh and dash expand the words first and the
+        // prefixes afterwards, so a prefix substitution is the last one.
+        ("/bin/true; A=$(/bin/false) $(/bin/echo); /bin/echo st=$?", "st=1\n"),
+        ("A=$(/bin/false) $(/bin/true); /bin/echo st=$?", "st=1\n"),
+        (
+            "A=$(/bin/true) B=$(/bin/false) $(/bin/echo); /bin/echo st=$?",
+            "st=1\n",
+        ),
+        ("/bin/false; A=$(/bin/true) $(/bin/false); /bin/echo st=$?", "st=0\n"),
+        ("/bin/false; A=1 $(/bin/false); /bin/echo st=$?", "st=1\n"),
+        // Under `!`, the inverted value comes from the substitution status.
+        ("/bin/false; ! $(/bin/false); /bin/echo st=$?", "st=0\n"),
+        ("/bin/false; ! $(/bin/true); /bin/echo st=$?", "st=1\n"),
+        ("/bin/true; ! $(/bin/false); /bin/echo st=$?", "st=0\n"),
+        // Round 2 compound resets stay in place.
+        (
+            "/bin/false; if /bin/false; then /bin/echo A; fi; /bin/echo st=$?",
+            "st=0\n",
+        ),
+        (
+            "/bin/false; while /bin/false; do /bin/echo A; done; /bin/echo st=$?",
+            "st=0\n",
+        ),
+        (
+            "/bin/false; for i in; do /bin/echo $i; done; /bin/echo st=$?",
+            "st=0\n",
+        ),
+    ];
+    for (script, want) in status_cases {
+        let f = Fixture::new();
+        let o = f.run(script);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{script}: stderr={}",
+            text(&o.stderr)
+        );
+        assert_eq!(text(&o.stdout), want, "wrong status for: {script}");
+    }
+
+    // A background empty command reports the launch status 0.
+    let f = Fixture::new();
+    let o = f.run("/bin/false; $(/bin/false) &");
+    assert_eq!(o.status.code(), Some(0), "stderr={}", text(&o.stderr));
+
+    let branch_cases = [
+        (
+            "/bin/false; if ! $(/bin/false); then /bin/echo THEN; else /bin/echo ELSE; fi",
+            "THEN\n",
+        ),
+        (
+            "/bin/true; if ! $(/bin/false); then /bin/echo THEN; else /bin/echo ELSE; fi",
+            "THEN\n",
+        ),
+        (
+            "/bin/false; if ! $(/bin/true); then /bin/echo THEN; else /bin/echo ELSE; fi",
+            "ELSE\n",
+        ),
+        (
+            "/bin/false; if $(/bin/false); then /bin/echo T; else /bin/echo E; fi",
+            "E\n",
+        ),
+        ("/bin/false; $(/bin/false) || /bin/echo OR", "OR\n"),
+        (
+            "/bin/false; while $(/bin/false); do /bin/echo T; done; /bin/echo st=$?",
+            "st=0\n",
+        ),
+    ];
+    for (script, want) in branch_cases {
+        let f = Fixture::new();
+        let o = f.run(script);
+        assert_eq!(text(&o.stdout), want, "wrong branch for: {script}");
+    }
+}
+
+#[test]
 fn b2_negated_background_is_syntax_error_and_runs_nothing() {
     let bad_bg_cases = [
         "! /bin/false &",
@@ -423,6 +527,22 @@ fn differential_against_zsh_and_dash() {
         "/bin/false; while /bin/false; do /bin/echo A; done; /bin/echo $?",
         "/bin/false; for i in; do /bin/echo $i; done; /bin/echo $?",
         "/bin/false; $(/bin/true); /bin/echo $?",
+        // Round 3: empty expansion takes the last command substitution status.
+        "/bin/false; $(/bin/false); /bin/echo st=$?",
+        "/bin/true; $(/bin/false); /bin/echo st=$?",
+        "/bin/false; $(/bin/false) && /bin/echo AND",
+        "/bin/false; $(/bin/false) || /bin/echo OR",
+        "/bin/false; $(/bin/false); if [ $? -eq 0 ]; then /bin/echo OK_PATH; else /bin/echo ERR_PATH; fi",
+        "/bin/false; if ! $(/bin/false); then /bin/echo THEN; else /bin/echo ELSE; fi",
+        "/bin/true; if ! $(/bin/false); then /bin/echo THEN; else /bin/echo ELSE; fi",
+        "/bin/false; ! $(/bin/false); /bin/echo st=$?",
+        "/bin/false; $(exit 42); /bin/echo st=$?",
+        "/bin/false; $(/bin/true) $(/bin/false); /bin/echo st=$?",
+        "/bin/false; $(/bin/false) $(/bin/true); /bin/echo st=$?",
+        "/bin/false; `/bin/false`; /bin/echo st=$?",
+        "/bin/true; A=$(/bin/false) $(/bin/echo); /bin/echo st=$?",
+        "A=$(/bin/false) $(/bin/true); /bin/echo st=$?",
+        "/bin/false; if $(/bin/false); then /bin/echo T; else /bin/echo E; fi",
     ];
 
     for script in cases {

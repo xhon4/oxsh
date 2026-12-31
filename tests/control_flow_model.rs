@@ -9,7 +9,7 @@
 //! computes what oxsh must do: a static refusal anywhere runs nothing (rc 1);
 //! otherwise commands run in order with the per-list chain rule (#12), a
 //! condition's code is restored after it is tested, an `if` with no branch
-//! taken keeps `$?`, and a run-time refusal stops everything (rc 1). The test
+//! taken, or a `while` with zero iterations, sets `$?` to 0, and a run-time refusal stops everything (rc 1). The test
 //! runs `oxsh -c` on each statement in a fresh directory and compares exit
 //! code, stdout and the files left (markers, `a.txt`, `b.txt`).
 //!

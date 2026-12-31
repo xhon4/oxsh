@@ -538,8 +538,12 @@ simple     := one chain segment: every token up to the next ';' '&&' '||' or the
   legacy parse fails too, the strict error is reported. Legacy mode accepts only forms main accepted; it never changes
   how a strictly valid line parses.
 - Exit codes and `$?`: a statement's code is the code of the last body that ran; an `if` with no branch taken, a
-  `while` with zero iterations, a `for` over no items, and a command whose expansion is empty all set `$?` to `0`
-  (POSIX, zsh, and dash; updated in #34 so `!` never inverts a stale `$?`); a `while` that reaches
+  `while` with zero iterations, and a `for` over no items all set `$?` to `0`
+  (POSIX, zsh, and dash; updated in #34 so `!` never inverts a stale `$?`). A command whose expansion leaves no
+  command name (and no pipe or redirection) takes the status of the last command substitution performed while
+  expanding it, or `0` if none ran (POSIX 2.9.1, zsh, and dash); with assignment prefixes, zsh and dash expand the
+  words first and the prefixes afterwards, so a substitution in a prefix counts as the last one. Such a command run
+  in the background reports the launch status `0`. Under `!`, the inverted value comes from that status; a `while` that reaches
   `OXSH_MAX_ITERATIONS` is rc 1. `exit` in a
   body exits with its code; `exit` in a condition ends the shell with the previous status, as on main (debt, §11). Ctrl-C ends the line with rc 130.
 - `$?` is set before each command, as before.
