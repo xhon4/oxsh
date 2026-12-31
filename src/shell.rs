@@ -1010,6 +1010,10 @@ impl Shell {
                         return self.expand_failed(e);
                     }
                 }
+                if items.is_empty() {
+                    self.last_exit_code = 0;
+                    return Flow::Next;
+                }
                 for item in items {
                     self.shell_vars.set(var, item);
                     let flow = self.run_body(body);
@@ -1028,6 +1032,9 @@ impl Shell {
                         return f;
                     }
                     if cond_code != 0 {
+                        if iterations == 0 {
+                            self.last_exit_code = 0;
+                        }
                         return Flow::Next;
                     }
                     let flow = self.run_body(body);
@@ -1056,7 +1063,10 @@ impl Shell {
                 }
                 match else_body {
                     Some(e) => self.run_body(e),
-                    None => Flow::Next,
+                    None => {
+                        self.last_exit_code = 0;
+                        Flow::Next
+                    }
                 }
             }
         }
@@ -1171,6 +1181,7 @@ impl Shell {
             }
         }
         if !has_ops && cmds.iter().all(|c| c.args.is_empty()) {
+            self.last_exit_code = 0;
             return Flow::Next;
         }
 

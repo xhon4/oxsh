@@ -518,9 +518,13 @@ simple     := one chain segment: every token up to the next ';' '&&' '||' or the
   becomes `0`) on normal completion, updating `$?`. Refusals (`Flow::Stop`, such as D5 or unsupported `${...}`),
   `exit` (`Flow::Exit`), and Ctrl-C (`Flow::Abort`, rc 130) are preserved rather than inverted. Bare `!`, `! !`,
   `!` followed by a separator/pipe/background/closing keyword, and `!` immediately after `|` are syntax errors (rc 2,
-  nothing on the line runs), matching POSIX, dash, and zsh. Quoted/escaped/expanded `!`, attached forms like `!cmd`,
-  and `!` in argument positions are not reserved words, and interactive `!!`/`!$` history expansion runs before
-  parsing and does not trigger on `! `.
+  nothing on the line runs): `! !` and `|` followed by `!` are rejected by POSIX, dash, and zsh alike, while bare
+  `!` before `;`/`||`/`then` intentionally fails closed with rc 2 like POSIX/dash (zsh 5.9.2 treats bare `!` there
+  as status 1 and continues). Background `&` inside a negated pipeline (`! cmd &`, `! a | b &`, `if ! cmd &; then ...`)
+  is also rejected as a syntax error (rc 2, nothing on the line runs) until `&` is parsed as a real list separator;
+  plain `cmd &` and `! cmd` are unchanged. Quoted/escaped/expanded `!`, attached forms like `!cmd`, and `!` in
+  argument positions are not reserved words, and interactive `!!`/`!$` history expansion runs before parsing and does
+  not trigger on `! `.
 
 ### 12.2 Kept from main on purpose
 
@@ -533,8 +537,10 @@ simple     := one chain segment: every token up to the next ';' '&&' '||' or the
   and an unquoted `done`/`fi` that is the **last token of the line** also closes the innermost loop or `if`. If the
   legacy parse fails too, the strict error is reported. Legacy mode accepts only forms main accepted; it never changes
   how a strictly valid line parses.
-- Exit codes and `$?`: a statement's code is the code of the last body that ran; an `if` with no branch taken and a
-  `for` over no items leave `$?` as it was (main); a `while` that reaches `OXSH_MAX_ITERATIONS` is rc 1. `exit` in a
+- Exit codes and `$?`: a statement's code is the code of the last body that ran; an `if` with no branch taken, a
+  `while` with zero iterations, a `for` over no items, and a command whose expansion is empty all set `$?` to `0`
+  (POSIX, zsh, and dash; updated in #34 so `!` never inverts a stale `$?`); a `while` that reaches
+  `OXSH_MAX_ITERATIONS` is rc 1. `exit` in a
   body exits with its code; `exit` in a condition ends the shell with the previous status, as on main (debt, §11). Ctrl-C ends the line with rc 130.
 - `$?` is set before each command, as before.
 

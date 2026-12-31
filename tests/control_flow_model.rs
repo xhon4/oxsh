@@ -314,20 +314,32 @@ impl Model {
                 }
                 match els {
                     Some(e) => self.list(e),
-                    None => Ctl::Next,
+                    None => {
+                        self.last = 0;
+                        Ctl::Next
+                    }
                 }
             }
-            Cmd::While(c, b) => loop {
-                match self.cond(c) {
-                    None => return Ctl::Stop,
-                    Some(0) => {
-                        if let Ctl::Stop = self.list(b) {
-                            return Ctl::Stop;
+            Cmd::While(c, b) => {
+                let mut iterations = 0usize;
+                loop {
+                    match self.cond(c) {
+                        None => return Ctl::Stop,
+                        Some(0) => {
+                            if let Ctl::Stop = self.list(b) {
+                                return Ctl::Stop;
+                            }
+                            iterations += 1;
+                        }
+                        Some(_) => {
+                            if iterations == 0 {
+                                self.last = 0;
+                            }
+                            return Ctl::Next;
                         }
                     }
-                    Some(_) => return Ctl::Next,
                 }
-            },
+            }
             Cmd::For(b) => {
                 for _ in 0..2 {
                     if let Ctl::Stop = self.list(b) {

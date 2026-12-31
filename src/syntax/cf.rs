@@ -229,6 +229,12 @@ impl<'a> Parser<'a> {
                 if matches!(&inner, Command::Simple(t) if t.is_empty()) {
                     return err("expected command after `!`");
                 }
+                if matches!(
+                    &inner,
+                    Command::Simple(t) if t.iter().any(|tok| tok.op_kind() == Some(OpKind::Background))
+                ) {
+                    return err("background `&` in negated pipeline is not supported");
+                }
                 Ok(Command::Not(Box::new(inner)))
             }
         }
@@ -723,6 +729,10 @@ mod tests {
         assert_eq!(ok("test ! -f x"), "S(test ! -f x)");
         assert_eq!(ok("[ ! -f x ]"), "S([ ! -f x ])");
         assert_eq!(ok("for i in !; do echo $i; done"), "For[i in !: S(echo $i);]");
+        // Quoted & inside ! is an ordinary word, not background
+        assert_eq!(ok("! echo '&'"), "Not(S(echo &))");
+        // Plain background command without ! stays accepted
+        assert_eq!(ok("a &"), "S(a &)");
         // Syntax errors
         for s in [
             "!",
@@ -741,6 +751,11 @@ mod tests {
             "a | !",
             "! if a; then b; fi > f",
             "for ! in a; do b; done",
+            "! a &",
+            "! a | b &",
+            "if ! a &; then b; else c; fi",
+            "! a & | b",
+            "! a & b",
         ] {
             assert!(p(s).is_err(), "expected syntax error for: {s}");
         }

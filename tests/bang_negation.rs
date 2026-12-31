@@ -260,12 +260,137 @@ fn non_keyword_bang_positions_and_quoting() {
     assert_eq!(text(&o.stdout), "bfile\n");
 }
 
+/// A real zsh: `OXSH_TEST_ZSH`, else `zsh` on this process's PATH.
+/// Mirrors `tests/import_zsh.rs::real_zsh`: if `OXSH_TEST_ZSH` is set, a
+/// missing binary fails rather than silently skipping.
+fn real_zsh() -> Option<std::path::PathBuf> {
+    if let Some(z) = std::env::var_os("OXSH_TEST_ZSH") {
+        let z = std::path::PathBuf::from(z);
+        assert!(z.is_file(), "OXSH_TEST_ZSH={} is not a file", z.display());
+        return Some(z);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("zsh"))
+        .find(|c| c.is_file())
+}
+
+fn real_dash() -> Option<std::path::PathBuf> {
+    let fixed = std::path::PathBuf::from("/usr/bin/dash");
+    if fixed.is_file() {
+        return Some(fixed);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("dash"))
+        .find(|c| c.is_file())
+}
+
+#[test]
+fn b1_zero_body_compounds_and_empty_expansion_reset_status() {
+    let f = Fixture::new();
+
+    // Round 2 B1 repros: preceding /bin/false must not be inverted by !.
+    let negated_else_cases = [
+        "/bin/false; if ! if /bin/false; then /bin/echo A; fi; then /bin/echo THEN; else /bin/echo ELSE; fi",
+        "/bin/false; if ! while /bin/false; do /bin/echo A; done; then /bin/echo THEN; else /bin/echo ELSE; fi",
+        "/bin/false; if ! for i in; do /bin/echo $i; done; then /bin/echo THEN; else /bin/echo ELSE; fi",
+        "/bin/false; if ! $(/bin/true); then /bin/echo THEN; else /bin/echo ELSE; fi",
+    ];
+    for script in negated_else_cases {
+        let o = f.run(script);
+        assert_eq!(o.status.code(), Some(0), "{script}: stderr={}", text(&o.stderr));
+        assert_eq!(text(&o.stdout), "ELSE\n", "wrong branch for: {script}");
+    }
+
+    // Global POSIX $? semantics (without !): zero-body compound / empty expansion => 0.
+    let plain_zero_cases = [
+        "/bin/false; if /bin/false; then /bin/echo A; fi; /bin/echo $?",
+        "/bin/false; while /bin/false; do /bin/echo A; done; /bin/echo $?",
+        "/bin/false; for i in; do /bin/echo $i; done; /bin/echo $?",
+        "/bin/false; $(/bin/true); /bin/echo $?",
+    ];
+    for script in plain_zero_cases {
+        let o = f.run(script);
+        assert_eq!(o.status.code(), Some(0), "{script}: stderr={}", text(&o.stderr));
+        assert_eq!(text(&o.stdout), "0\n", "expected $?=0 for: {script}");
+    }
+
+    // A while loop with >= 1 iteration must still preserve the last body's exit code
+    // (not overwrite it with 0 when the condition later turns false).
+    let f2 = Fixture::new();
+    let o = f2.run("while ! test -f RAN; do touch RAN; /bin/false; done; /bin/echo $?");
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(text(&o.stdout), "1\n");
+
+    let f3 = Fixture::new();
+    let o = f3.run("! while ! test -f RAN; do touch RAN; /bin/false; done; /bin/echo $?");
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(text(&o.stdout), "0\n");
+}
+
+#[test]
+fn b2_negated_background_is_syntax_error_and_runs_nothing() {
+    let bad_bg_cases = [
+        "! /bin/false &",
+        "! /bin/true &",
+        "! touch M &",
+        "if ! touch M &; then touch A; else touch B; fi",
+        "if ! /bin/false &; then /bin/echo A; else /bin/echo B; fi",
+        "! /bin/true | touch M &",
+        "! touch M & | /bin/cat",
+        "touch M; ! /bin/false &",
+        "! touch M & touch N",
+    ];
+    for script in bad_bg_cases {
+        let f = Fixture::new();
+        let o = f.run(script);
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "{script}: expected rc 2, got {:?}\nstdout={:?}\nstderr={:?}",
+            o.status.code(),
+            text(&o.stdout),
+            text(&o.stderr)
+        );
+        assert!(
+            text(&o.stderr).contains("syntax error"),
+            "{script}: stderr={:?}",
+            text(&o.stderr)
+        );
+        assert!(text(&o.stdout).is_empty(), "{script}: stdout={:?}", text(&o.stdout));
+        // Give any accidental background job a moment? No — parse fails before exec,
+        // so no child is ever spawned. Still check all markers.
+        assert!(!f.exists("M"), "{script}: marker M must not be created");
+        assert!(!f.exists("N"), "{script}: marker N must not be created");
+        assert!(!f.exists("A"), "{script}: marker A must not be created");
+        assert!(!f.exists("B"), "{script}: marker B must not be created");
+    }
+
+    // Quoted '&' inside ! is a literal argument, not background.
+    let f = Fixture::new();
+    let o = f.run("! /bin/echo '&'");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(text(&o.stdout), "&\n");
+
+    // Plain background without ! stays accepted.
+    let f = Fixture::new();
+    let o = f.run("/bin/true &");
+    assert_eq!(o.status.code(), Some(0));
+}
+
 #[test]
 fn differential_against_zsh_and_dash() {
-    let zsh = std::env::var("OXSH_TEST_ZSH").ok();
-    let dash = std::path::Path::new("/usr/bin/dash")
-        .exists()
-        .then(|| "/usr/bin/dash".to_string());
+    let zsh = real_zsh();
+    if zsh.is_none() {
+        eprintln!("skipped: no zsh (set OXSH_TEST_ZSH)");
+    }
+    let dash = real_dash();
+    if dash.is_none() {
+        eprintln!("skipped: no dash");
+    }
 
     let cases = [
         "if ! /bin/false; then /bin/echo SAFE; else /bin/echo BAD; fi",
@@ -289,6 +414,15 @@ fn differential_against_zsh_and_dash() {
         "[ ! -f nonexistent ] && /bin/echo OK",
         "! if /bin/false; then /bin/true; fi",
         "! for i in 1; do /bin/false; done",
+        // Round 2 B1: zero-body compounds and empty expansions after /bin/false
+        "/bin/false; if ! if /bin/false; then /bin/echo A; fi; then /bin/echo THEN; else /bin/echo ELSE; fi",
+        "/bin/false; if ! while /bin/false; do /bin/echo A; done; then /bin/echo THEN; else /bin/echo ELSE; fi",
+        "/bin/false; if ! for i in; do /bin/echo $i; done; then /bin/echo THEN; else /bin/echo ELSE; fi",
+        "/bin/false; if ! $(/bin/true); then /bin/echo THEN; else /bin/echo ELSE; fi",
+        "/bin/false; if /bin/false; then /bin/echo A; fi; /bin/echo $?",
+        "/bin/false; while /bin/false; do /bin/echo A; done; /bin/echo $?",
+        "/bin/false; for i in; do /bin/echo $i; done; /bin/echo $?",
+        "/bin/false; $(/bin/true); /bin/echo $?",
     ];
 
     for script in cases {
@@ -320,6 +454,64 @@ fn differential_against_zsh_and_dash() {
                 (dout.status.code(), text(&dout.stdout).as_str()),
                 "mismatch vs dash for: {script}"
             );
+        }
+    }
+
+    // Syntax-error cases rejected by oxsh (rc 2), dash (rc 2), and zsh (rc 1).
+    let both_reject = [
+        "! ! /bin/true",
+        "! ! ! /bin/false",
+        "/bin/true | ! /bin/false",
+        "/bin/true | !",
+        "! | /bin/true",
+    ];
+    for script in both_reject {
+        let f = Fixture::new();
+        let ox = f.run(script);
+        assert_eq!(ox.status.code(), Some(2), "oxsh rc for: {script}");
+        assert!(text(&ox.stdout).is_empty(), "oxsh stdout for: {script}");
+
+        if let Some(ref z) = zsh {
+            let zout = std::process::Command::new(z)
+                .args(["-f", "-c", script])
+                .current_dir(f.dir.path())
+                .output()
+                .unwrap();
+            assert_ne!(zout.status.code(), Some(0), "zsh should reject: {script}");
+            assert!(text(&zout.stdout).is_empty(), "zsh stdout for: {script}");
+        }
+        if let Some(ref d) = dash {
+            let dout = std::process::Command::new(d)
+                .args(["-c", script])
+                .current_dir(f.dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(dout.status.code(), Some(2), "dash rc for: {script}");
+            assert!(text(&dout.stdout).is_empty(), "dash stdout for: {script}");
+        }
+    }
+
+    // Bare ! before ; / || / then: oxsh fails closed with rc 2 matching POSIX/dash
+    // (zsh 5.9.2 treats bare ! as status 1 and continues).
+    let dash_reject = [
+        "!; /bin/echo AFTER",
+        "! || /bin/echo AFTER",
+        "if !; then /bin/echo THEN; fi",
+    ];
+    for script in dash_reject {
+        let f = Fixture::new();
+        let ox = f.run(script);
+        assert_eq!(ox.status.code(), Some(2), "oxsh rc for: {script}");
+        assert!(text(&ox.stdout).is_empty(), "oxsh stdout for: {script}");
+
+        if let Some(ref d) = dash {
+            let dout = std::process::Command::new(d)
+                .args(["-c", script])
+                .current_dir(f.dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(dout.status.code(), Some(2), "dash rc for: {script}");
+            assert!(text(&dout.stdout).is_empty(), "dash stdout for: {script}");
         }
     }
 }
