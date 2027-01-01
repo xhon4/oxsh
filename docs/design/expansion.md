@@ -536,10 +536,12 @@ simple     := one chain segment: every token up to the next ';' '&&' '||' or the
   `for f in "a b" c` gives `"a`, `b"`, `c` (EC-Quote, unchanged). Making items real words is a separate semantic change.
 - **Legacy forms without `;`** (`for i in 1 2 3 do echo $i done`, cli `for_loop_without_semicolons_works`;
   `while cond do body done`; `if c; then x fi`): the line is parsed strictly first. Only if the strict parse fails, it
-  is parsed once more in **legacy mode**, where an unquoted `do` also ends a `for` item list or a `while` condition,
-  and an unquoted `done`/`fi` that is the **last token of the line** also closes the innermost loop or `if`. If the
-  legacy parse fails too, the strict error is reported. Legacy mode accepts only forms main accepted; it never changes
-  how a strictly valid line parses.
+  is parsed once more in **legacy mode**, where an unquoted `do` also ends a `for` item list or a single-command
+  `while` condition, and an unquoted `done`/`fi` that is the **last token of the line** also closes a single-command
+  body. Legacy clauses do not accept inner chain operators (`;`, `&&`, `||`), mixed strict/legacy delimiters (such as
+  `; do ... done` or `do ...; done`), or nested compound statements (issue #40: e.g. `for i in a.txt do echo $i; rm -f $i done`
+  is refused with rc 2 and runs nothing). If the legacy parse fails too, the strict error is reported. Legacy mode
+  accepts only unambiguous single-command forms main accepted; it never changes how a strictly valid line parses.
 - Exit codes and `$?`: a statement's code is the code of the last body that ran; an `if` with no branch taken, a
   `while` with zero iterations, and a `for` over no items all set `$?` to `0`
   (POSIX, zsh, and dash; updated in #34 so `!` never inverts a stale `$?`). A command whose expansion leaves no
