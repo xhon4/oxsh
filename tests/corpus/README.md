@@ -12,6 +12,7 @@ Versioned shell-behaviour cases for the lexer/expander (issue #10), run by
 | `refuter.jsonl` | 360 | adversarial refuter (invariant violations, I1–I6); `rfa-01xx` from the PR #33 round-1 review, `rfb-*` from round 2, `rfc-*` from round 3 |
 | `unsupported_params.jsonl` | 11 | issue #35: unsupported or malformed braced parameters fail closed |
 | `bang_negation.jsonl` | 17 | issue #34: POSIX `!` pipeline negation |
+| `legacy_loop_body.jsonl` | 20 | issue #40: legacy no-semicolon loop/if bodies refuse inner chain operators |
 | `pty/refuter.jsonl` | 13 | the refuter's round-1 Ctrl-C cases, run through a PTY by `tests/interactive_signals.rs` (`pty_corpus`), not by the corpus runner |
 
 ## Running

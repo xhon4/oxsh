@@ -141,7 +141,7 @@ impl<'a> Parser<'a> {
     }
 
     fn top(mut self) -> Result<List, ParseError> {
-        let list = self.list(&[])?;
+        let list = self.list(&[], false)?;
         match self.peek() {
             None => Ok(list),
             Some(t) => unexpected(t),
@@ -150,13 +150,18 @@ impl<'a> Parser<'a> {
 
     /// A list up to one of `ends` in command position (not consumed) or the
     /// end of the line.
-    fn list(&mut self, ends: &[&str]) -> Result<List, ParseError> {
+    ///
+    /// When `allow_legacy_end` is true (in legacy mode, §12.2), only the first
+    /// command of the list (no preceding `;`, `&&`, or `||`) may close at a
+    /// legacy keyword without a separator (issue #40).
+    fn list(&mut self, ends: &[&str], allow_legacy_end: bool) -> Result<List, ParseError> {
         let mut items = Vec::new();
         while let Some(t) = self.peek() {
             if keyword(t).is_some_and(|k| ends.contains(&k)) {
                 break;
             }
-            let cmd = self.command(ends)?;
+            let can_legacy_close = self.legacy && allow_legacy_end && items.is_empty();
+            let cmd = self.command(ends, can_legacy_close)?;
             let compound = is_compound(&cmd);
             let Some(t) = self.peek() else {
                 items.push((cmd, ChainOp::None));
@@ -189,30 +194,37 @@ impl<'a> Parser<'a> {
         Ok(List { items })
     }
 
-    fn command(&mut self, ends: &[&str]) -> Result<Command, ParseError> {
+    fn command(&mut self, ends: &[&str], legacy_end: bool) -> Result<Command, ParseError> {
         match self.peek_kw() {
-            Some("!") => self.negated(ends),
+            Some("!") => self.negated(ends, legacy_end, true),
             Some("if") => self.if_clause(),
             Some("while") => self.while_clause(),
             Some("for") => self.for_clause(),
             Some(k) => err(format!("unexpected `{k}`")),
-            None => self.simple(ends),
+            None => self.simple(ends, legacy_end),
         }
     }
 
     /// POSIX pipeline negation (`! command`). Rejects bare `!`, chained `! !`,
     /// `!` followed by a separator/pipe/background/closing keyword, or an empty
     /// command (rc 2, nothing runs).
-    fn negated(&mut self, ends: &[&str]) -> Result<Command, ParseError> {
+    fn negated(
+        &mut self,
+        ends: &[&str],
+        legacy_end: bool,
+        allow_compound: bool,
+    ) -> Result<Command, ParseError> {
         self.pos += 1;
         match self.peek() {
             None => err("expected command after `!`"),
             Some(t) if keyword(t) == Some("!") => err("unexpected `!` after `!`"),
-            Some(t) if keyword(t) == Some("if") => self.if_clause().map(|c| Command::Not(Box::new(c))),
-            Some(t) if keyword(t) == Some("while") => {
+            Some(t) if allow_compound && keyword(t) == Some("if") => {
+                self.if_clause().map(|c| Command::Not(Box::new(c)))
+            }
+            Some(t) if allow_compound && keyword(t) == Some("while") => {
                 self.while_clause().map(|c| Command::Not(Box::new(c)))
             }
-            Some(t) if keyword(t) == Some("for") => {
+            Some(t) if allow_compound && keyword(t) == Some("for") => {
                 self.for_clause().map(|c| Command::Not(Box::new(c)))
             }
             Some(t) if keyword(t).is_some() => {
@@ -225,7 +237,7 @@ impl<'a> Parser<'a> {
                 err(format!("unexpected `{}` after `!`", spelling(t)))
             }
             Some(_) => {
-                let inner = self.simple(ends)?;
+                let inner = self.simple(ends, legacy_end)?;
                 if matches!(&inner, Command::Simple(t) if t.is_empty()) {
                     return err("expected command after `!`");
                 }
@@ -240,10 +252,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// One chain segment. In legacy mode it also stops before a `do` that
-    /// ends a `while` condition, and before a closing `done`/`fi` that is
-    /// the last token of the line.
-    fn simple(&mut self, ends: &[&str]) -> Result<Command, ParseError> {
+    /// One chain segment. When `legacy_end` is true, it also stops before a
+    /// `do` that ends a single-command `while` condition, or before a closing
+    /// `done`/`fi` that is the last token of the line.
+    fn simple(&mut self, ends: &[&str], legacy_end: bool) -> Result<Command, ParseError> {
         let mut toks: Vec<Token> = Vec::new();
         while let Some(t) = self.peek() {
             if toks.last().and_then(Token::op_kind) == Some(OpKind::Pipe)
@@ -259,10 +271,12 @@ impl<'a> Parser<'a> {
             if t.op_kind().is_some_and(OpKind::is_chain) {
                 break;
             }
-            if self.legacy
+            if legacy_end
                 && !toks.is_empty()
                 && keyword(t).is_some_and(|k| {
-                    ends.contains(&k) && (k == "do" || self.pos + 1 == self.toks.len())
+                    ends.contains(&k)
+                        && (k == "do"
+                            || (matches!(k, "done" | "fi") && self.pos + 1 == self.toks.len()))
                 })
             {
                 break;
@@ -271,6 +285,25 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         Ok(Command::Simple(toks))
+    }
+
+    /// Parse a single simple (or negated simple) command that closes at
+    /// `end_kw` (the last token of the line) without `;`. Rejects chain
+    /// operators (`;`, `&&`, `||`) and compound statements inside a legacy
+    /// loop body (issue #40).
+    fn legacy_body(&mut self, end_kw: &'static str, empty_msg: &str) -> Result<List, ParseError> {
+        let cmd = match self.peek_kw() {
+            Some("!") => self.negated(&[end_kw], true, false)?,
+            Some(k) if k == end_kw => return err(empty_msg),
+            Some(k) => return err(format!("unexpected `{k}`")),
+            None => self.simple(&[end_kw], true)?,
+        };
+        if matches!(&cmd, Command::Simple(t) if t.is_empty()) {
+            return err(empty_msg);
+        }
+        Ok(List {
+            items: vec![(cmd, ChainOp::None)],
+        })
     }
 
     fn enter(&mut self) -> Result<(), ParseError> {
@@ -302,10 +335,10 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let mut arms = Vec::new();
         loop {
-            let cond = self.list(&["then"])?;
+            let cond = self.list(&["then"], false)?;
             non_empty(&cond, "empty `if` condition")?;
             self.expect("then", "if")?;
-            let body = self.list(&["elif", "else", "fi"])?;
+            let body = self.list(&["elif", "else", "fi"], true)?;
             non_empty(&body, "empty `then` body")?;
             arms.push((cond, body));
             if self.peek_kw() == Some("elif") {
@@ -316,7 +349,7 @@ impl<'a> Parser<'a> {
         }
         let else_body = if self.peek_kw() == Some("else") {
             self.pos += 1;
-            let b = self.list(&["fi"])?;
+            let b = self.list(&["fi"], true)?;
             non_empty(&b, "empty `else` body")?;
             Some(b)
         } else {
@@ -330,12 +363,22 @@ impl<'a> Parser<'a> {
     fn while_clause(&mut self) -> Result<Command, ParseError> {
         self.enter()?;
         self.pos += 1;
-        let cond = self.list(&["do"])?;
+        let cond = self.list(&["do"], true)?;
         // Main's message for `while  do … done` (cli test).
         non_empty(&cond, "while: empty condition")?;
         self.expect("do", "while")?;
-        let body = self.list(&["done"])?;
-        non_empty(&body, "empty loop body")?;
+        let legacy_do = self.legacy
+            && matches!(
+                cond.items.as_slice(),
+                [(cmd, ChainOp::None)] if !is_compound(cmd)
+            );
+        let body = if legacy_do {
+            self.legacy_body("done", "empty loop body")?
+        } else {
+            let b = self.list(&["done"], false)?;
+            non_empty(&b, "empty loop body")?;
+            b
+        };
         self.expect("done", "while")?;
         self.depth -= 1;
         Ok(Command::While { cond, body })
@@ -371,13 +414,13 @@ impl<'a> Parser<'a> {
                     let list_words = self.list_words(first, self.pos);
                     self.pos += 1;
                     self.expect("do", "for")?;
-                    return self.for_body(var, items, list_words);
+                    return self.for_body(var, items, list_words, false);
                 }
                 Some(t) if self.legacy && keyword(t) == Some("do") => {
                     let items = self.items(first, self.pos);
                     let list_words = self.list_words(first, self.pos);
                     self.pos += 1;
-                    return self.for_body(var, items, list_words);
+                    return self.for_body(var, items, list_words, true);
                 }
                 Some(Token::Word(_)) => self.pos += 1,
                 Some(t) => {
@@ -395,9 +438,15 @@ impl<'a> Parser<'a> {
         var: String,
         items: Vec<String>,
         list_words: Vec<super::lex::Word>,
+        legacy_clause: bool,
     ) -> Result<Command, ParseError> {
-        let body = self.list(&["done"])?;
-        non_empty(&body, "empty loop body")?;
+        let body = if legacy_clause {
+            self.legacy_body("done", "empty loop body")?
+        } else {
+            let b = self.list(&["done"], false)?;
+            non_empty(&b, "empty loop body")?;
+            b
+        };
         self.expect("done", "for")?;
         self.depth -= 1;
         Ok(Command::For {
@@ -641,8 +690,57 @@ mod tests {
         );
         assert_eq!(ok("while c do x done"), "While[S(c)?S(x)]");
         assert_eq!(ok("if c; then x fi"), "If[(S(c);?S(x))]");
+        assert_eq!(ok("if c; then x; else y fi"), "If[(S(c);?S(x);)else S(y)]");
+        assert_eq!(ok("for i in a do echo done done"), "For[i in a: S(echo done)]");
+        assert_eq!(ok("for i in a do ! false done"), "For[i in a: Not(S(false))]");
+        assert_eq!(ok("! for i in a do echo $i done"), "Not(For[i in a: S(echo $i)])");
         // A strictly valid line is never reparsed: `do` here is an argument.
         assert_eq!(ok("while echo do; do x; done"), "While[S(echo do);?S(x);]");
+    }
+
+    #[test]
+    fn legacy_forms_reject_inner_chain_ops_mixed_delimiters_and_nesting() {
+        for s in [
+            // Issue #40 exact repro & variants
+            "for i in a.txt do echo $i; rm -f $i done",
+            "for i in a.txt b.txt do echo $i; rm -f $i done",
+            "for i in a.txt do echo $i && rm -f $i done",
+            "for i in a.txt do echo $i || rm -f $i done",
+            "for i in a.txt do echo $i; rm -f $i; done",
+            "for i in a.txt; do echo $i; rm -f $i done",
+            "for i in a.txt do echo $i; done",
+            "for i in a.txt; do echo $i done",
+            "for i in a.txt do ; echo $i done",
+            // while variants
+            "while c do a; b done",
+            "while c do a && b done",
+            "while c do a || b done",
+            "while a; b do c done",
+            "while a && b do c done",
+            "while a || b do c done",
+            "while c; do a; b done",
+            "while c do a; b; done",
+            "while c; do a done",
+            "while c do a; done",
+            // if variants
+            "if c; then a; b fi",
+            "if c; then a && b fi",
+            "if c; then a || b fi",
+            "if c; then a; else b; d fi",
+            "if c; then a; elif d; then e; f fi",
+            "if c; then ; a fi",
+            // nested / compound inside legacy loop body
+            "for i in a do if c; then x; fi done",
+            "for i in a do ! if c; then x; fi done",
+            "for i in a do for j in b; do x; done done",
+            "while c do if a; then b; fi done",
+            // negated legacy errors stay syntax errors
+            "! for i in a.txt do echo $i; rm -f $i done",
+            "! while c do a; b done",
+            "! if c; then a; b fi",
+        ] {
+            assert!(p(s).is_err(), "expected syntax error for: {s}");
+        }
     }
 
     #[test]
