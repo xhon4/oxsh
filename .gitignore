@@ -5,9 +5,10 @@
 .vscode/
 .idea/
 
-# Local docs — only README and design docs are tracked
+# Local docs — only README, the installation reference and design docs are tracked
 *.md
 !README.md
+!docs/installation.md
 !docs/design/*.md
 
 # Claude Code local files
